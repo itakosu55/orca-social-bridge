@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "paths": {
+      "@orca-social-bridge/core": ["./packages/core/src/index.ts"],
+      "@orca-social-bridge/orca-sink": ["./packages/orca-sink/src/index.ts"],
+      "@orca-social-bridge/bridge-daemon": ["./packages/bridge-daemon/src/index.ts"],
+      "@orca-social-bridge/extension-core": ["./packages/extension-core/src/index.ts"],
+      "@orca-social-bridge/adapter-discord-cdp": ["./packages/adapters/discord-cdp/src/index.ts"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "packages/adapters/*/src/**/*.ts",
+    "apps/browser-extension/src/**/*.ts",
+    "test/**/*.ts"
+  ],
+  "exclude": ["node_modules", "**/dist/**"]
+}

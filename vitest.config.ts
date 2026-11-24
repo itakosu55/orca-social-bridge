@@ -1,0 +1,19 @@
+import { defineConfig } from 'vitest/config';
+import { resolve } from 'node:path';
+
+export default defineConfig({
+  resolve: {
+    alias: {
+      '@orca-social-bridge/core': resolve(__dirname, 'packages/core/src/index.ts'),
+      '@orca-social-bridge/orca-sink': resolve(__dirname, 'packages/orca-sink/src/index.ts'),
+      '@orca-social-bridge/bridge-daemon': resolve(__dirname, 'packages/bridge-daemon/src/index.ts'),
+      '@orca-social-bridge/extension-core': resolve(__dirname, 'packages/extension-core/src/index.ts'),
+      '@orca-social-bridge/adapter-discord-cdp': resolve(__dirname, 'packages/adapters/discord-cdp/src/index.ts'),
+    },
+  },
+  test: {
+    environment: 'node',
+    include: ['test/**/*.test.ts'],
+    testTimeout: 15_000,
+  },
+});

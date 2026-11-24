@@ -1,0 +1,14 @@
+{
+  "name": "@orca-social-bridge/browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs"
+  },
+  "dependencies": {
+    "@orca-social-bridge/core": "workspace:*",
+    "@orca-social-bridge/extension-core": "workspace:*",
+    "@orca-social-bridge/adapter-discord-cdp": "workspace:*"
+  }
+}

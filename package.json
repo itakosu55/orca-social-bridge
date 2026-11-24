@@ -1,0 +1,29 @@
+{
+  "name": "orca-social-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "マルチ SNS 対応の受動読み取りローカルブリッジおよび Orca Bot 連携モノレポ（Phase 1: Discord CDP）",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "pnpm run build:packages && pnpm run build:extension",
+    "build:packages": "tsc -b packages/core packages/orca-sink packages/bridge-daemon packages/extension-core packages/adapters/discord-cdp",
+    "build:extension": "pnpm --filter @orca-social-bridge/browser-extension run build",
+    "check:extension": "node --check apps/browser-extension/dist/service-worker.js && node --check apps/browser-extension/dist/sidepanel/sidepanel.js",
+    "test": "vitest run",
+    "test:e2e": "node test/e2e/extension-bridge.e2e.mjs",
+    "daemon": "node packages/bridge-daemon/dist/index.js",
+    "mcp": "node packages/orca-sink/dist/mcp-cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.2",
+    "playwright-core": "^1.52.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

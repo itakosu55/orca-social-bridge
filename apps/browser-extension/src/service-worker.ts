@@ -1,0 +1,575 @@
+// Manifest V3 Service Worker: chrome.debugger (CDP Network) 受動監視 + ローカルブリッジ連携コントローラ
+// 規約:
+// - すべてのリスナーをトップレベルで同期登録する
+// - CDP セッション状態は chrome.storage.session、ローカルブリッジ設定は chrome.storage.local に永続化する
+// - 完全に受動的な CDP コマンド（Network.enable / Network.getResponseBody）のみ発行する
+// - Discord 内部 API の直接呼び出し・自動送信は厳禁
+// - Authorization / Cookie / トークン / メール等の機密情報は一切ログ・UI スナップショットに出力しない
+
+import { sanitizeUrl, type NormalizedMessageEvent } from '@orca-social-bridge/core';
+import {
+  isDecompressionFormatSupported,
+  PassiveCdpSession,
+  type PassiveCdpSnapshot,
+} from '@orca-social-bridge/adapter-discord-cdp';
+import {
+  checkBridgeHealth,
+  createDefaultBridgeSettings,
+  createEmptyBridgeDeliveryStats,
+  normalizeBridgeSettings,
+  postEventsToBridge,
+  type BridgeClientSettings,
+  type BridgeDeliveryStats,
+} from '@orca-social-bridge/extension-core';
+
+const SESSION_STORAGE_KEY = 'orcaSocialBridgeSessionState';
+const BRIDGE_SETTINGS_KEY = 'orcaSocialBridgeSettings';
+const BRIDGE_STATS_KEY = 'orcaSocialBridgeDeliveryStats';
+const CDP_PROTOCOL_VERSION = '1.3';
+
+interface SafeBridgeSettingsView {
+  enabled: boolean;
+  bridgeUrl: string;
+  hasToken: boolean;
+}
+
+interface ExtensionEnvelope {
+  state: PassiveCdpSnapshot;
+  bridgeSettings: SafeBridgeSettingsView;
+  bridgeStats: BridgeDeliveryStats;
+}
+
+const uiPorts = new Set<chrome.runtime.Port>();
+
+let initPromise: Promise<void> | null = null;
+let persistScheduled = false;
+let persistRunning = false;
+
+let bridgeSettings: BridgeClientSettings = createDefaultBridgeSettings();
+let bridgeStats: BridgeDeliveryStats = createEmptyBridgeDeliveryStats();
+let bridgeSendQueue: Promise<void> = Promise.resolve();
+
+function toSafeBridgeSettingsView(settings: BridgeClientSettings): SafeBridgeSettingsView {
+  return {
+    enabled: settings.enabled,
+    bridgeUrl: settings.bridgeUrl,
+    hasToken: settings.token.trim().length > 0,
+  };
+}
+
+function getEnvelope(): ExtensionEnvelope {
+  return {
+    state: session.getSnapshot(),
+    bridgeSettings: toSafeBridgeSettingsView(bridgeSettings),
+    bridgeStats: { ...bridgeStats },
+  };
+}
+
+function broadcastUpdate(): void {
+  const envelope = getEnvelope();
+  for (const port of uiPorts) {
+    try {
+      port.postMessage({
+        type: 'STATE_UPDATED',
+        ...envelope,
+      });
+    } catch {
+      uiPorts.delete(port);
+    }
+  }
+}
+
+function schedulePersistAndBroadcast(): void {
+  broadcastUpdate();
+
+  if (persistRunning) {
+    persistScheduled = true;
+    return;
+  }
+
+  persistRunning = true;
+  void (async () => {
+    try {
+      do {
+        persistScheduled = false;
+        const latest = session.getSnapshot();
+        await chrome.storage.session.set({
+          [SESSION_STORAGE_KEY]: latest,
+          [BRIDGE_STATS_KEY]: bridgeStats,
+        });
+      } while (persistScheduled);
+    } catch (err) {
+      console.warn('[OrcaSocialBridge] session storage 保存失敗:', err);
+    } finally {
+      persistRunning = false;
+    }
+  })();
+}
+
+/**
+ * 捕捉した正規化イベントをローカル常駐ブリッジへ順序保証しながら非同期送信する。
+ */
+function enqueueBridgeDelivery(event: NormalizedMessageEvent): void {
+  if (!bridgeSettings.enabled || bridgeSettings.token.trim().length === 0) {
+    return;
+  }
+
+  const snapshotSettings: BridgeClientSettings = { ...bridgeSettings };
+  bridgeSendQueue = bridgeSendQueue
+    .then(async () => {
+      const res = await postEventsToBridge(snapshotSettings, [event]);
+      if (res.ok) {
+        bridgeStats.sentOk += 1;
+        bridgeStats.lastSentAt = new Date().toISOString();
+        bridgeStats.lastError = null;
+        if (bridgeStats.lastHealthStatus !== 'ok') {
+          bridgeStats.lastHealthStatus = 'ok';
+        }
+      } else {
+        bridgeStats.sentErrors += 1;
+        bridgeStats.lastError = res.error ?? 'ローカルブリッジへの送信に失敗しました';
+        if (res.httpStatus === 401 || res.httpStatus === 403) {
+          bridgeStats.lastHealthStatus = 'unauthorized';
+        }
+        session.addDiagnostic('warn', `ローカルブリッジ送信失敗: ${bridgeStats.lastError}`);
+      }
+      schedulePersistAndBroadcast();
+    })
+    .catch(() => {
+      // キュー全体が停止しないよう保護
+    });
+}
+
+async function fetchResponseBodyViaCdp(
+  tabId: number,
+  requestId: string,
+): Promise<{ body?: string; base64Encoded?: boolean }> {
+  const result = await chrome.debugger.sendCommand({ tabId }, 'Network.getResponseBody', { requestId });
+  return (result ?? {}) as { body?: string; base64Encoded?: boolean };
+}
+
+const session = new PassiveCdpSession({
+  getResponseBody: fetchResponseBodyViaCdp,
+  onStateChange: () => {
+    schedulePersistAndBroadcast();
+  },
+  onNormalizedMessage: (event) => {
+    enqueueBridgeDelivery(event);
+  },
+});
+
+async function updateActionBadge(status: 'idle' | 'attaching' | 'attached' | 'detaching'): Promise<void> {
+  try {
+    if (status === 'attached') {
+      await chrome.action.setBadgeText({ text: 'ON' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#16a34a' });
+    } else if (status === 'attaching' || status === 'detaching') {
+      await chrome.action.setBadgeText({ text: '...' });
+      await chrome.action.setBadgeBackgroundColor({ color: '#ca8a04' });
+    } else {
+      await chrome.action.setBadgeText({ text: '' });
+    }
+  } catch (err) {
+    console.warn('[OrcaSocialBridge] バッジ更新失敗:', err);
+  }
+}
+
+async function ensureInitialized(): Promise<void> {
+  if (initPromise) {
+    return initPromise;
+  }
+
+  initPromise = (async () => {
+    const [sessionStored, localStored] = await Promise.all([
+      chrome.storage.session.get([SESSION_STORAGE_KEY, BRIDGE_STATS_KEY]),
+      chrome.storage.local.get(BRIDGE_SETTINGS_KEY),
+    ]);
+
+    if (localStored?.[BRIDGE_SETTINGS_KEY]) {
+      const normalized = normalizeBridgeSettings(
+        localStored[BRIDGE_SETTINGS_KEY] as Partial<BridgeClientSettings>,
+      );
+      if (normalized.ok) {
+        bridgeSettings = normalized.settings;
+      }
+    }
+
+    if (sessionStored?.[BRIDGE_STATS_KEY] && typeof sessionStored[BRIDGE_STATS_KEY] === 'object') {
+      bridgeStats = {
+        ...createEmptyBridgeDeliveryStats(),
+        ...(sessionStored[BRIDGE_STATS_KEY] as Partial<BridgeDeliveryStats>),
+      };
+    }
+
+    if (sessionStored?.[SESSION_STORAGE_KEY]) {
+      session.hydrate(sessionStored[SESSION_STORAGE_KEY] as Partial<PassiveCdpSnapshot>);
+    }
+
+    try {
+      const targets = await chrome.debugger.getTargets();
+      const attachedTarget = targets.find((t) => t.attached && typeof t.tabId === 'number');
+
+      if (attachedTarget && typeof attachedTarget.tabId === 'number') {
+        const wasAttachedToSameTab =
+          session.state.status === 'attached' && session.state.attachedTab?.id === attachedTarget.tabId;
+
+        if (!wasAttachedToSameTab) {
+          session.setStatus('attached', {
+            tab: {
+              id: attachedTarget.tabId,
+              title: attachedTarget.title ?? '',
+              url: attachedTarget.url ?? '',
+            },
+            error: null,
+          });
+        } else {
+          session.updateAttachedTabInfo({
+            url: attachedTarget.url ?? '',
+            title: attachedTarget.title ?? '',
+          });
+          if (session.wsDecoders.size === 0 && session.state.sockets.some((s) => s.state === 'open')) {
+            session.addDiagnostic(
+              'warn',
+              'Service Worker が再起動されました。既存の zlib-stream 辞書状態はリセットされるため、WS 展開がエラーになる場合は対象タブを再読み込みしてください。',
+            );
+            schedulePersistAndBroadcast();
+          }
+        }
+        await updateActionBadge('attached');
+      } else if (session.state.status === 'attached' || session.state.status === 'attaching') {
+        await session.handleDetached('sw_resync_not_attached');
+        await updateActionBadge('idle');
+      } else {
+        await updateActionBadge('idle');
+      }
+    } catch (err) {
+      console.warn('[OrcaSocialBridge] getTargets 同期失敗:', err);
+    }
+  })();
+
+  return initPromise;
+}
+
+async function attachToTab(requestedTabId?: number) {
+  await ensureInitialized();
+
+  const currentStatus = session.state.status;
+  if (currentStatus === 'attaching' || currentStatus === 'detaching') {
+    return {
+      ok: false,
+      error: '現在アタッチ／デタッチ処理中です。少し待ってから再試行してください。',
+      ...getEnvelope(),
+    };
+  }
+
+  let targetTab: chrome.tabs.Tab | undefined;
+  if (typeof requestedTabId === 'number') {
+    targetTab = await chrome.tabs.get(requestedTabId);
+  } else {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    targetTab = activeTab;
+  }
+
+  if (!targetTab || typeof targetTab.id !== 'number') {
+    return { ok: false, error: '対象タブが見つかりませんでした。', ...getEnvelope() };
+  }
+
+  const tabUrl = targetTab.url ?? '';
+  if (
+    tabUrl.startsWith('chrome://') ||
+    tabUrl.startsWith('chrome-extension://') ||
+    tabUrl.startsWith('edge://') ||
+    tabUrl.startsWith('devtools://')
+  ) {
+    return {
+      ok: false,
+      error: `ブラウザ内部ページ (${sanitizeUrl(tabUrl)}) には chrome.debugger をアタッチできません。Discord または対象 Web ページのタブを選択してください。`,
+      ...getEnvelope(),
+    };
+  }
+
+  if (session.state.status === 'attached' && session.state.attachedTab) {
+    if (session.state.attachedTab.id === targetTab.id) {
+      return { ok: true, ...getEnvelope() };
+    }
+    await detachCurrentTab('switch_tab');
+  }
+
+  session.setStatus('attaching', {
+    tab: { id: targetTab.id, title: targetTab.title ?? '', url: tabUrl },
+    error: null,
+  });
+  await updateActionBadge('attaching');
+
+  const debuggee = { tabId: targetTab.id };
+  try {
+    await chrome.debugger.attach(debuggee, CDP_PROTOCOL_VERSION);
+    await chrome.debugger.sendCommand(debuggee, 'Network.enable', {});
+
+    session.setStatus('attached', {
+      tab: { id: targetTab.id, title: targetTab.title ?? '', url: tabUrl },
+      error: null,
+    });
+    session.addDiagnostic(
+      'info',
+      `アタッチ成功: tabId=${targetTab.id} (${sanitizeUrl(tabUrl)}) — CDP Network.enable 有効化完了`,
+    );
+    schedulePersistAndBroadcast();
+    await updateActionBadge('attached');
+
+    return { ok: true, ...getEnvelope() };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    try {
+      await chrome.debugger.detach(debuggee);
+    } catch {
+      // 未アタッチなら無視
+    }
+    session.setStatus('idle', { tab: null, error: `アタッチ失敗: ${message}` });
+    session.addDiagnostic('error', `アタッチ失敗: ${message}`);
+    schedulePersistAndBroadcast();
+    await updateActionBadge('idle');
+    return { ok: false, error: message, ...getEnvelope() };
+  }
+}
+
+async function detachCurrentTab(reason = 'user_requested') {
+  await ensureInitialized();
+
+  const attachedTabId = session.state.attachedTab?.id;
+  if (session.state.status === 'idle' || typeof attachedTabId !== 'number') {
+    await updateActionBadge('idle');
+    return { ok: true, ...getEnvelope() };
+  }
+
+  if (session.state.status === 'detaching') {
+    return { ok: false, error: 'デタッチ処理中です。', ...getEnvelope() };
+  }
+
+  session.setStatus('detaching');
+  await updateActionBadge('detaching');
+
+  try {
+    await chrome.debugger.detach({ tabId: attachedTabId });
+  } catch {
+    // 既にデタッチ済みなら続行
+  }
+
+  await session.handleDetached(reason);
+  await updateActionBadge('idle');
+  return { ok: true, ...getEnvelope() };
+}
+
+async function listCandidateTabs() {
+  const tabs = await chrome.tabs.query({});
+  return tabs
+    .filter((t) => typeof t.id === 'number')
+    .map((t) => {
+      const safeUrl = sanitizeUrl(t.url ?? '');
+      const isDiscord =
+        safeUrl.startsWith('https://discord.com/') ||
+        safeUrl.startsWith('https://ptb.discord.com/') ||
+        safeUrl.startsWith('https://canary.discord.com/');
+      const isLocalMock =
+        safeUrl.startsWith('http://127.0.0.1') || safeUrl.startsWith('http://localhost');
+      return {
+        id: t.id!,
+        title: t.title ?? '(無題のタブ)',
+        url: safeUrl,
+        active: Boolean(t.active),
+        windowId: t.windowId,
+        isDiscord,
+        isLocalMock,
+      };
+    });
+}
+
+function getBrowserCapabilities() {
+  return {
+    deflateStream: isDecompressionFormatSupported('deflate'),
+    deflateRawStream: isDecompressionFormatSupported('deflate-raw'),
+    gzipStream: isDecompressionFormatSupported('gzip'),
+    zstdStream: isDecompressionFormatSupported('zstd'),
+  };
+}
+
+// --- Chrome イベントリスナーをトップレベルで同期登録 ---
+
+chrome.runtime.onInstalled.addListener(() => {
+  void (async () => {
+    try {
+      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    } catch (err) {
+      console.warn('[OrcaSocialBridge] setPanelBehavior 設定失敗:', err);
+    }
+    await ensureInitialized();
+  })();
+});
+
+void (async () => {
+  try {
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  } catch (err) {
+    console.warn('[OrcaSocialBridge] setPanelBehavior 初期化失敗:', err);
+  }
+})();
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  void (async () => {
+    await ensureInitialized();
+    if (typeof source.tabId !== 'number') return;
+    await session.handleCdpEvent(source.tabId, method, params ?? {});
+  })();
+});
+
+chrome.debugger.onDetach.addListener((source, reason) => {
+  void (async () => {
+    await ensureInitialized();
+    if (session.state.attachedTab && source.tabId === session.state.attachedTab.id) {
+      await session.handleDetached(reason || 'detached');
+      await updateActionBadge('idle');
+    }
+  })();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void (async () => {
+    await ensureInitialized();
+    if (session.state.attachedTab && session.state.attachedTab.id === tabId) {
+      await session.handleDetached('tab_closed');
+      await updateActionBadge('idle');
+    }
+  })();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  void (async () => {
+    await ensureInitialized();
+    if (session.state.attachedTab && session.state.attachedTab.id === tabId) {
+      const nextUrl = typeof changeInfo.url === 'string' ? changeInfo.url : tab?.url;
+      const nextTitle = typeof changeInfo.title === 'string' ? changeInfo.title : tab?.title;
+      if (typeof nextUrl === 'string' || typeof nextTitle === 'string') {
+        session.updateAttachedTabInfo({ url: nextUrl, title: nextTitle });
+      }
+    }
+  })();
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'sidepanel-live') return;
+  uiPorts.add(port);
+  port.onDisconnect.addListener(() => {
+    uiPorts.delete(port);
+  });
+
+  void (async () => {
+    await ensureInitialized();
+    try {
+      port.postMessage({
+        type: 'STATE_UPDATED',
+        ...getEnvelope(),
+        capabilities: getBrowserCapabilities(),
+      });
+    } catch {
+      uiPorts.delete(port);
+    }
+  })();
+});
+
+chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
+  void (async () => {
+    try {
+      await ensureInitialized();
+      const message = (rawMessage ?? {}) as Record<string, unknown>;
+      switch (message.type) {
+        case 'GET_STATE':
+          sendResponse({
+            ok: true,
+            ...getEnvelope(),
+            capabilities: getBrowserCapabilities(),
+          });
+          break;
+        case 'LIST_TABS': {
+          const tabs = await listCandidateTabs();
+          sendResponse({ ok: true, tabs });
+          break;
+        }
+        case 'ATTACH_TAB': {
+          const tabId = typeof message.tabId === 'number' ? message.tabId : undefined;
+          const result = await attachToTab(tabId);
+          sendResponse(result);
+          break;
+        }
+        case 'DETACH_TAB': {
+          const result = await detachCurrentTab('user_requested');
+          sendResponse(result);
+          break;
+        }
+        case 'CLEAR_DATA': {
+          session.clearCapturedData();
+          bridgeStats = createEmptyBridgeDeliveryStats();
+          schedulePersistAndBroadcast();
+          sendResponse({ ok: true, ...getEnvelope() });
+          break;
+        }
+        case 'SAVE_BRIDGE_SETTINGS': {
+          const incomingToken = typeof message.token === 'string' ? message.token.trim() : '';
+          const clearToken = Boolean(message.clearToken);
+          const effectiveToken = clearToken ? '' : incomingToken.length > 0 ? incomingToken : bridgeSettings.token;
+          const normalized = normalizeBridgeSettings({
+            enabled: Boolean(message.enabled),
+            bridgeUrl: typeof message.bridgeUrl === 'string' ? message.bridgeUrl : bridgeSettings.bridgeUrl,
+            token: effectiveToken,
+          });
+          if (!normalized.ok) {
+            sendResponse({ ok: false, error: normalized.error, ...getEnvelope() });
+            break;
+          }
+          bridgeSettings = normalized.settings;
+          await chrome.storage.local.set({ [BRIDGE_SETTINGS_KEY]: bridgeSettings });
+          session.addDiagnostic(
+            'info',
+            `ローカルブリッジ設定を保存しました (enabled=${bridgeSettings.enabled}, url=${bridgeSettings.bridgeUrl})`,
+          );
+          schedulePersistAndBroadcast();
+          sendResponse({ ok: true, ...getEnvelope() });
+          break;
+        }
+        case 'TEST_BRIDGE_CONNECTION': {
+          const candidateUrl =
+            typeof message.bridgeUrl === 'string' && message.bridgeUrl.trim().length > 0
+              ? message.bridgeUrl.trim()
+              : bridgeSettings.bridgeUrl;
+          const candidateToken =
+            typeof message.token === 'string' && message.token.trim().length > 0
+              ? message.token.trim()
+              : bridgeSettings.token;
+          const normalized = normalizeBridgeSettings({
+            enabled: bridgeSettings.enabled,
+            bridgeUrl: candidateUrl,
+            token: candidateToken,
+          });
+          if (!normalized.ok) {
+            sendResponse({ ok: false, error: normalized.error, ...getEnvelope() });
+            break;
+          }
+          const health = await checkBridgeHealth(normalized.settings);
+          bridgeStats.lastHealthStatus = health.status;
+          bridgeStats.lastHealthCheckedAt = new Date().toISOString();
+          bridgeStats.lastError = health.ok ? null : health.detail;
+          schedulePersistAndBroadcast();
+          sendResponse({ ok: health.ok, health, ...getEnvelope() });
+          break;
+        }
+        default:
+          sendResponse({ ok: false, error: `未対応メッセージ種別: ${String(message.type)}` });
+      }
+    } catch (err) {
+      sendResponse({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+  return true;
+});

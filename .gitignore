@@ -1,0 +1,16 @@
+# 依存関係・ビルド出力
+node_modules/
+**/dist/
+*.tsbuildinfo
+
+# 環境変数・機密・ローカル実行データ
+.env
+.env.*
+!.env.example
+data/
+*.local.json
+
+# OS・エディタ
+.DS_Store
+Thumbs.db
+*.log

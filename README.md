@@ -1,2 +1,106 @@
 # orca-social-bridge
-Multi-SNS passive bridge and Orca Bot integration
+
+マルチ SNS 対応の**完全受動読み取りローカルブリッジ**および **Orca Bot 連携**モノレポです（Phase 1: Discord CDP → ローカルブリッジ → Orca `連絡対応` Bot 連携）。
+
+- **SNS 非依存コア + アダプタ分離**: 今後の LINE 等の SNS 追加を見据え、共通イベントスキーマ・フィルタ・デバウンス・履歴ストア（`@orca-social-bridge/core`）と SNS 固有アダプタ（`@orca-social-bridge/adapter-discord-cdp`）を分離しています。
+- **完全受動読み取り・機密非漏洩**: Chrome 拡張（Manifest V3）は `chrome.debugger`（CDP `Network.enable` / `Network.getResponseBody`）による受動監視のみを行い、Discord 内部 API の直接呼び出しや自動送信は一切行いません。`Authorization`・Cookie・トークン・セッション ID・メール・電話番号・署名付き添付 URL は保存・送信・表示しません。
+- **Phase 1 返信候補提示フロー**: 捕捉した全メッセージはローカル履歴ストアに保持しつつ、Orca Bot への Webhook 通知は **「DM・自分宛てメンション・明示許可チャンネル（allowlist）」のリアルタイム新着（自分以外）」** に限定します。短時間の連投はチャンネル単位でデバウンス集約し、待機中にオーナー自身が返信した場合は自動キャンセルします。
+
+---
+
+## ディレクトリ構成
+
+```text
+orca-social-bridge/
+├── pnpm-workspace.yaml
+├── package.json
+├── .env.example
+├── docs/
+│   ├── architecture.md            # 全体構成・共通スキーマ・セキュリティ原則・他 SNS 追加手順
+│   └── setup-orca-bot.md          # 連絡対応 Bot 等への導入手順（Copy URL 手順含む）
+├── packages/
+│   ├── core/                      # スキーマ・サニタイズ・フィルタ・デバウンス・ローカル履歴ストア
+│   ├── orca-sink/                 # Orca Webhook クライアント・読み取り専用 MCP サーバー
+│   ├── bridge-daemon/             # ローカル常駐ブリッジ（127.0.0.1 限定バインド・Bearer 認証）
+│   ├── extension-core/            # 拡張機能向けローカルブリッジ送信クライアント・設定管理
+│   └── adapters/
+│       └── discord-cdp/           # Discord Web v9 CDP 受動アダプタ（zlib-stream / REST / 転送 / 添付メタ）
+├── apps/
+│   └── browser-extension/         # Chrome MV3 拡張機能（`pnpm run build` で `dist/` へロード可能出力）
+├── orca/
+│   ├── skills/social-reply-assistant/SKILL.md
+│   ├── templates/                 # Automation プロンプト雛形・フィルタ設定例
+│   └── scripts/install-to-bot.mjs # Bot 導入補助スクリプト（--dry-run 対応）
+└── test/                          # Vitest 単体・結合テスト + 実 Chromium Playwright E2E
+```
+
+---
+
+## クイックスタート
+
+### 前提条件
+
+- **Node.js 20 以上**（推奨: Node.js 22+）
+- **pnpm 10 以上**
+- Google Chrome または Chromium
+
+### 1. 依存インストールとビルド
+
+```bash
+pnpm install
+pnpm run build
+```
+
+ビルドが完了すると、Chrome にそのまま読み込める拡張機能が `apps/browser-extension/dist/` に生成されます。
+
+### 2. `.env` の準備とローカルブリッジ起動
+
+```bash
+cp .env.example .env
+# PowerShell の場合: Copy-Item .env.example .env
+```
+
+`.env` に以下を設定します（`ORCA_WEBHOOK_URL` が空または `DRY_RUN=1` の場合は送信せずログ出力のみ行います）。
+
+- `BRIDGE_TOKEN`: Chrome 拡張とローカルブリッジ間の認証トークン（任意の長いランダム文字列）
+- `ORCA_WEBHOOK_URL`: Orca の Bot Automation 作成後に「Copy URL」で取得した Webhook URL（手順は [docs/setup-orca-bot.md](docs/setup-orca-bot.md) を参照）
+- `ALLOWED_CHANNEL_IDS`: DM・自分宛てメンション以外に追加監視したいチャンネル ID（カンマ区切り・任意）
+
+ローカルブリッジを起動します（`127.0.0.1:48731` のみ待受）：
+
+```bash
+pnpm run daemon
+```
+
+### 3. Chrome 拡張機能の読み込み
+
+1. Chrome で `chrome://extensions/` を開き、右上の **「デベロッパー モード」** を ON にします。
+2. **「パッケージ化されていない拡張機能を読み込む」** をクリックし、`apps/browser-extension/dist` フォルダを選択します。
+3. ツールバーの拡張アイコンをクリックして Side Panel を開きます。
+4. **「ローカルブリッジ連携」** パネルに以下を入力し、**「設定を保存」→「接続テスト」** で正常接続を確認します。
+   - 連携チェックボックス: ON
+   - Bridge URL: `http://127.0.0.1:48731`
+   - ローカル認証トークン: `.env` の `BRIDGE_TOKEN`
+5. 対象タブ一覧から Discord タブを選択して **「監視開始 (Attach)」** をクリックします（既に開いていたタブの場合は一度 F5 で再読み込みすると、Gateway `READY` から自分のユーザー ID と全チャンネル対応表が初回から捕捉されます）。
+
+### 4. Orca Bot（`連絡対応` Bot 等）への導入
+
+詳細は [docs/setup-orca-bot.md](docs/setup-orca-bot.md) を参照してください。まずは `--dry-run` で導入内容を確認できます：
+
+```bash
+node orca/scripts/install-to-bot.mjs --bot "連絡対応" --dry-run
+```
+
+---
+
+## 開発・検証コマンド
+
+| コマンド | 内容 |
+| --- | --- |
+| `pnpm run typecheck` | 全ワークスペースおよびテストの TypeScript 型チェック |
+| `pnpm run build` | 全パッケージの TypeScript ビルド + Chrome 拡張機能の esbuild バンドル |
+| `pnpm run check:extension` | ビルド済み拡張機能 JS ファイルの構文チェック（`node --check`） |
+| `pnpm test` | Vitest 単体・結合テストの実行 |
+| `pnpm run test:e2e` | 実 Chromium（Playwright）による拡張 → ローカルブリッジ → モック Orca Webhook 一気通貫 E2E |
+| `pnpm run daemon` | ローカル常駐ブリッジの起動（`127.0.0.1` 限定） |
+| `pnpm run mcp` | 読み取り専用 MCP サーバー（stdio / JSON-RPC）の単体起動 |
