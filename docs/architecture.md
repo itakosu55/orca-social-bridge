@@ -134,4 +134,4 @@ Orca の `where=` / `subject-from=` / `pick=` でそのまま参照しやすい�
    - `scope`: `"dm"` / `"group"`
    - `message.isSelf` / `message.mentionsSelf` / `message.forwards` / `message.attachments`
 3. 変換したイベントを既存の `POST http://127.0.0.1:48731/v1/events` へ送信します（Chrome 拡張アダプタなら `@orca-social-bridge/extension-core` の `postEventsToBridge` をそのまま再利用可能）。
-4. Orca 側の Webhook ルールに新プラットフォームを含めたい場合は、`where=platform==discord,line` のように条件を追加するだけで連携できます。
+4. Orca 側の Webhook ルールに新プラットフォームを含めたい場合は、`where="body.platform in discord,line"` のように条件を追加するだけで連携できます。

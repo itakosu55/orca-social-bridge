@@ -12,7 +12,7 @@
     "MAX_WAIT_MS": 15000
   },
   "orcaWebhookRuleExamples": {
-    "allDiscordEvents": "webhook.call where=platform==discord subject-from=conversationKey pick=platform,scope,reason,guild.name,channel.name,messages,recentContext",
-    "dmAndMentionsOnly": "webhook.call where=reason==dm,mention subject-from=conversationKey pick=platform,scope,reason,guild.name,channel.name,messages,recentContext"
+    "allDiscordEvents": "webhook.call where=\"body.platform = discord\" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext",
+    "dmAndMentionsOnly": "webhook.call where=\"body.reason in dm,mention\" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext"
   }
 }
