@@ -24,6 +24,7 @@ import {
 import {
   buildOrcaWebhookPayload,
   createWebhookDeliverer,
+  extractSecretValuesForRedaction,
   type WebhookDeliverer,
 } from '@orca-social-bridge/orca-sink';
 import type { BridgeDaemonConfig } from './config.js';
@@ -120,12 +121,18 @@ export interface BridgeServerHandle {
  */
 export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const { config } = deps;
+  const secretRedactions = extractSecretValuesForRedaction(config.orcaWebhookSecret);
   const logger =
     deps.logger ??
-    createSafeLogger([config.bridgeToken, config.orcaWebhookUrl].filter((s) => s.length > 0));
+    createSafeLogger(
+      [config.bridgeToken, config.orcaWebhookUrl, ...secretRedactions].filter((s) => s.length > 0),
+    );
   logger.registerSecret(config.bridgeToken);
   if (config.orcaWebhookUrl) {
     logger.registerSecret(config.orcaWebhookUrl);
+  }
+  for (const secretVal of secretRedactions) {
+    logger.registerSecret(secretVal);
   }
 
   const startedAtMs = Date.now();
@@ -145,6 +152,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     deps.deliver ??
     createWebhookDeliverer({
       url: config.orcaWebhookUrl,
+      secret: config.orcaWebhookSecret,
       dryRun: config.dryRun,
       maxAttempts: config.webhookMaxAttempts,
       logger,
@@ -245,6 +253,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       history: store.getStats(),
       webhook: {
         configured: config.orcaWebhookUrl.length > 0 && !config.dryRun,
+        signed: config.orcaWebhookSecret.length > 0,
         dryRun: config.dryRun || config.orcaWebhookUrl.length === 0,
         delivered: webhookDelivered,
         failed: webhookFailed,

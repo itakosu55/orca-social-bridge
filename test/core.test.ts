@@ -113,13 +113,18 @@ describe('core: sanitize & loopback validation', () => {
     expect(sanitized).toContain('token=%5BREDACTED%5D');
   });
 
-  it('テキスト中の登録機密や Bearer トークンをマスクし、絵文字を壊さず切り詰めること', () => {
-    const masked = maskSecretsInText('Authorization: Bearer secret_token_123456 url=https://hook.test/xyz', [
-      'https://hook.test/xyz',
-    ]);
+  it('テキスト中の登録機密や Bearer トークン、Standard Webhooks シークレット／署名をマスクし、絵文字を壊さず切り詰めること', () => {
+    const masked = maskSecretsInText(
+      'Authorization: Bearer secret_token_123456 url=https://hook.test/xyz secret=whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw sig=v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=',
+      ['https://hook.test/xyz'],
+    );
     expect(masked).not.toContain('secret_token_123456');
     expect(masked).not.toContain('https://hook.test/xyz');
+    expect(masked).not.toContain('MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw');
+    expect(masked).not.toContain('g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=');
     expect(masked).toContain('Bearer [REDACTED]');
+    expect(masked).toContain('whsec_[REDACTED]');
+    expect(masked).toContain('v1,[REDACTED]');
 
     expect(safeTruncate('😀😁😂😃', 2)).toBe('😀😁…');
   });

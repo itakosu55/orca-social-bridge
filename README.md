@@ -64,6 +64,7 @@ cp .env.example .env
 
 - `BRIDGE_TOKEN`: Chrome 拡張とローカルブリッジ間の認証トークン（任意の長いランダム文字列）
 - `ORCA_WEBHOOK_URL`: Orca の Bot Automation 作成後に「Copy URL」で取得した Webhook URL（手順は [docs/setup-orca-bot.md](docs/setup-orca-bot.md) を参照）
+- `ORCA_WEBHOOK_SECRET`: 任意。Orca の Automation 側で Standard Webhooks 署名検証（`standard signature`）を有効化している場合に、Orca UI で生成・コピーしたシークレット（`whsec_...`）を設定します。設定時のみ `webhook-id` / `webhook-timestamp` / `webhook-signature` ヘッダを自動付与します（**機密情報のためチャット・ログ・Git 等へ絶対に貼り付けないでください**）。
 - `ALLOWED_CHANNEL_IDS`: DM・自分宛てメンション以外に追加監視したいチャンネル ID（カンマ区切り・任意）
 
 ローカルブリッジを起動します（`127.0.0.1:48731` のみ待受）：

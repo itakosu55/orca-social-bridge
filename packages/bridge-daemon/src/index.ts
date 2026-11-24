@@ -26,7 +26,7 @@ async function main(): Promise<void> {
   }
 
   handle.logger.info(
-    `orca-social-bridge ローカルブリッジを起動しました (${info.url}, dryRun=${config.dryRun || !config.orcaWebhookUrl}, debounceMs=${config.debounceMs})`,
+    `orca-social-bridge ローカルブリッジを起動しました (${info.url}, dryRun=${config.dryRun || !config.orcaWebhookUrl}, webhookSigned=${config.orcaWebhookSecret.length > 0}, debounceMs=${config.debounceMs})`,
   );
 
   const shutdown = async (signal: string) => {

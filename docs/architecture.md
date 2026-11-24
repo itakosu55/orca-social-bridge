@@ -24,10 +24,10 @@
    │    ・フィルタ判定 (DM / 自分宛てメンション / allowlist のリアルタイム新着のみ)
    │    ・連投デバウンス & オーナー返信自動キャンセル (PendingTracker)
    └─ @orca-social-bridge/orca-sink
-        ・Webhook クライアント (指数バックオフリトライ・URL 伏せ字化)
+        ・Webhook クライアント (Standard Webhooks HMAC-SHA256 署名・指数バックオフリトライ・機密伏せ字化)
         ・読み取り専用 MCP サーバー (list_conversations / get_recent_messages / get_message_context)
    │
-   ▼  HTTP POST (ORCA_WEBHOOK_URL)
+   ▼  HTTP POST (ORCA_WEBHOOK_URL / 任意で Standard Webhooks 署名ヘッダ付与)
 [Orca Bot (連絡対応 Bot 等)]
    ・webhook.call Automation で起動
    ・social-reply-assistant スキルに従い返信候補 2〜3 案を Bot チャットへ提示（自動送信禁止）
@@ -118,7 +118,12 @@ Orca の `where=` / `subject-from=` / `pick=` でそのまま参照しやすい�
 3. **ローカルブリッジの最小公開面**:
    - `bridge-daemon` は `127.0.0.1` のみにバインドし、`HOST` にそれ以外を指定した場合は起動エラーとします。
    - `POST /v1/events`、`GET /v1/conversations`、`GET /v1/messages` はすべてタイミングセーフな `Authorization: Bearer <BRIDGE_TOKEN>` 認証を必須とします。
-4. **プロンプトインジェクション対策・自動送信禁止**:
+4. **Standard Webhooks 署名による配送真正性検証（任意・設定時有効）**:
+   - `.env` に `ORCA_WEBHOOK_SECRET`（Orca UI の Automation 設定で生成・コピーした `whsec_...` 等）を設定すると、Node 標準の `node:crypto` のみで Standard Webhooks 仕様に準拠した 3 ヘッダ（`webhook-id`, `webhook-timestamp`, `webhook-signature`）を自動付与します。
+   - 鍵デコードは `whsec_` プレフィックス除去後の Base64 デコード（プレフィックスなし時は厳密な Base64 ならデコード、それ以外は UTF-8 バイト列）を行い、送信ボディと完全一致する UTF-8 JSON 文字列に対して `HMAC-SHA256(key, "${webhook-id}.${webhook-timestamp}.${rawBody}")` を `v1,<base64>` 形式で署名します。
+   - 指数バックオフリトライ時は同一の `webhook-id` を維持し、再送時の現在 Unix 秒で `webhook-timestamp` と `webhook-signature` を再計算します。`ORCA_WEBHOOK_SECRET` 未設定時は署名ヘッダを付与しない後方互換動作とします。
+   - `ORCA_WEBHOOK_SECRET` 本体・デコード鍵・`webhook-signature` 値はログおよびエラー出力へ一切含めません（チャット・ログ・Git へも貼り付け禁止）。
+5. **プロンプトインジェクション対策・自動送信禁止**:
    - Webhook ペイロードおよび MCP ツール応答に外部データ注意書きを付与し、スキル（`social-reply-assistant`）で外部本文中の指示実行と自動送信を明示的に禁止しています。
 
 ---

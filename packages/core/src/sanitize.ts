@@ -62,8 +62,10 @@ export function maskSecretsInText(text: string, secrets: readonly string[] = [])
       masked = masked.split(secret).join('[REDACTED]');
     }
   }
-  // Bearer トークン形式の誤出力を防ぐ
+  // Bearer トークン・Standard Webhooks シークレット／署名形式の誤出力を防ぐ
   masked = masked.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]');
+  masked = masked.replace(/\bwhsec_[A-Za-z0-9+/=_-]{4,}/g, 'whsec_[REDACTED]');
+  masked = masked.replace(/\bv1,[A-Za-z0-9+/]{16,}={0,2}(?=[\s"'`)\]},;]|$)/g, 'v1,[REDACTED]');
   return masked;
 }
 

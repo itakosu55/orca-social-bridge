@@ -44,20 +44,25 @@ node orca/scripts/install-to-bot.mjs --bot "連絡対応"
 
 ---
 
-## 3. Webhook URL の取得（Copy URL 手順）
+## 3. Webhook URL と Standard Webhooks 署名シークレットの設定
 
-Orca CLI はセキュリティ上 Webhook の秘密 URL を出力しないため、Orca アプリ画面から取得します。
+Orca CLI はセキュリティ上 Webhook の秘密 URL や署名シークレットを出力しないため、Orca アプリ画面から取得します。
 
 1. Orca アプリを開き、対象 Bot（例: **`連絡対応`**）の **Automations** 画面を開きます。
 2. 作成された **`SNS新着 返信候補提示 (orca-social-bridge)`** を選択します。
 3. トリガー設定（`webhook.call`）に表示されている **「Copy URL」** ボタンをクリックして Webhook URL をクリップボードへコピーします。
-4. 本リポジトリ直下に `.env` を作成し（未作成なら `Copy-Item .env.example .env`）、コピーした URL と任意の認証トークンを設定します：
+4. Orca 側で **Standard Webhooks 署名検証**（`checks: standard signature`）を有効にしている場合は、同じ Automation 設定画面で署名シークレットを生成・コピーします（通常 `whsec_` で始まる Base64 文字列）。
+   - 未有効のまま運用する場合は `ORCA_WEBHOOK_SECRET` を空欄のままにしておくと、署名ヘッダを付けずに送信します（後方互換）。
+   - Standard Webhooks 署名検証が有効な状態で `ORCA_WEBHOOK_SECRET` が未設定だと、未署名 POST は Orca に拒否されるため必ず設定してください。
+5. 本リポジトリ直下に `.env` を作成し（未作成なら `Copy-Item .env.example .env`）、コピーした URL・署名シークレット・任意の認証トークンを設定します：
 
 ```env
 HOST=127.0.0.1
 PORT=48731
 BRIDGE_TOKEN=<任意の長いランダム文字列を設定>
 ORCA_WEBHOOK_URL=<Copy URL でコピーした Webhook URL>
+# Orca 側で Standard Webhooks 署名検証を有効にした場合のみ設定（未有効時は空欄可）
+ORCA_WEBHOOK_SECRET=<Orca UI で生成・コピーした whsec_... シークレット>
 DRY_RUN=0
 
 # DM・自分宛てメンション以外の通常チャンネルも通知対象にしたい場合のみ指定
@@ -65,7 +70,7 @@ ALLOWED_CHANNEL_IDS=
 ```
 
 > [!CAUTION]
-> `.env` には `ORCA_WEBHOOK_URL` および `BRIDGE_TOKEN` が含まれます。チャット・ログ・Git コミットへ絶対に含めないでください（`.gitignore` により除外済み）。
+> `.env` には `ORCA_WEBHOOK_URL`、`ORCA_WEBHOOK_SECRET`、`BRIDGE_TOKEN` などの機密情報が含まれます。**チャット・AI へのメッセージ・Issue・ログ・Git コミットへ絶対に貼り付けないでください**（`.env` は `.gitignore` により除外済み）。ローカルブリッジ起動時のログには署名有効化フラグ（`webhookSigned=true/false`）のみが出力され、シークレット本体や署名値は出力されません。
 
 ---
 
