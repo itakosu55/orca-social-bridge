@@ -1,8 +1,8 @@
-// ローカル常駐ブリッジ設定ローダー（.env 読み込み・ループバック強制・トークン管理）
+// ローカル常駐ブリッジ設定ローダー（.env 読み込み・ループバック強制・トークン・SQLite 設定管理）
 
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import type { FilterConfig } from '@orca-social-bridge/core';
 import { decodeWebhookSecret } from '@orca-social-bridge/orca-sink';
 
@@ -26,6 +26,11 @@ export interface BridgeDaemonConfig {
   filter: FilterConfig;
   debounceMs: number;
   maxWaitMs: number;
+  /** Phase 2 SQLite データベースファイルパス（null 時はインメモリ ':memory:'） */
+  dbFile: string | null;
+  /** SQLite メッセージ保持日数（0 = 無制限保持） */
+  dbRetentionDays: number;
+  /** Phase 1 互換・自動移行元 JSON ファイルパス（任意） */
   historyFile: string | null;
   pendingFile: string | null;
   historyMaxPerConversation: number;
@@ -152,7 +157,23 @@ export function loadBridgeConfig(
   const debounceMs = parseNonNegInt(merged.DEBOUNCE_MS, 5000, 'DEBOUNCE_MS');
   const maxWaitMs = Math.max(debounceMs, parseNonNegInt(merged.MAX_WAIT_MS, 15000, 'MAX_WAIT_MS'));
 
+  const hasExplicitDbFile = merged.DB_FILE !== undefined;
+  const hasExplicitHistoryFile = merged.HISTORY_FILE !== undefined;
   const historyFileRaw = (merged.HISTORY_FILE ?? './data/history.json').trim();
+  const resolvedHistoryFile = historyFileRaw ? resolve(cwd, historyFileRaw) : null;
+
+  let resolvedDbFile: string | null;
+  if (hasExplicitDbFile) {
+    const dbRaw = (merged.DB_FILE ?? '').trim();
+    resolvedDbFile = dbRaw ? (dbRaw === ':memory:' ? ':memory:' : resolve(cwd, dbRaw)) : null;
+  } else if (hasExplicitHistoryFile && resolvedHistoryFile) {
+    // レガシー設定（HISTORY_FILE のみ指定）では同一ディレクトリに bridge.sqlite を配置し自動移行させる
+    resolvedDbFile = resolve(dirname(resolvedHistoryFile), 'bridge.sqlite');
+  } else {
+    resolvedDbFile = resolve(cwd, './data/bridge.sqlite');
+  }
+
+  const dbRetentionDays = parseNonNegInt(merged.DB_RETENTION_DAYS, 0, 'DB_RETENTION_DAYS');
   const pendingFileRaw = (merged.PENDING_FILE ?? './data/pending.json').trim();
 
   return {
@@ -172,12 +193,27 @@ export function loadBridgeConfig(
     },
     debounceMs,
     maxWaitMs,
-    historyFile: historyFileRaw ? resolve(cwd, historyFileRaw) : null,
+    dbFile: resolvedDbFile,
+    dbRetentionDays,
+    historyFile: resolvedHistoryFile,
     pendingFile: pendingFileRaw ? resolve(cwd, pendingFileRaw) : null,
-    historyMaxPerConversation: Math.max(1, parseNonNegInt(merged.HISTORY_MAX_PER_CONVERSATION, 100, 'HISTORY_MAX_PER_CONVERSATION')),
-    historyMaxConversations: Math.max(1, parseNonNegInt(merged.HISTORY_MAX_CONVERSATIONS, 200, 'HISTORY_MAX_CONVERSATIONS')),
+    historyMaxPerConversation: Math.max(
+      1,
+      parseNonNegInt(merged.HISTORY_MAX_PER_CONVERSATION, 100, 'HISTORY_MAX_PER_CONVERSATION'),
+    ),
+    historyMaxConversations: Math.max(
+      1,
+      parseNonNegInt(merged.HISTORY_MAX_CONVERSATIONS, 200, 'HISTORY_MAX_CONVERSATIONS'),
+    ),
     webhookMaxAttempts: Math.max(1, parseNonNegInt(merged.WEBHOOK_MAX_ATTEMPTS, 5, 'WEBHOOK_MAX_ATTEMPTS')),
-    webhookContextMaxMessages: parseNonNegInt(merged.WEBHOOK_CONTEXT_MAX_MESSAGES, 12, 'WEBHOOK_CONTEXT_MAX_MESSAGES'),
-    webhookContextMaxChars: Math.max(100, parseNonNegInt(merged.WEBHOOK_CONTEXT_MAX_CHARS, 3000, 'WEBHOOK_CONTEXT_MAX_CHARS')),
+    webhookContextMaxMessages: parseNonNegInt(
+      merged.WEBHOOK_CONTEXT_MAX_MESSAGES,
+      12,
+      'WEBHOOK_CONTEXT_MAX_MESSAGES',
+    ),
+    webhookContextMaxChars: Math.max(
+      100,
+      parseNonNegInt(merged.WEBHOOK_CONTEXT_MAX_CHARS, 3000, 'WEBHOOK_CONTEXT_MAX_CHARS'),
+    ),
   };
 }

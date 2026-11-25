@@ -5,7 +5,7 @@
   "description": "マルチ SNS 対応の受動読み取りローカルブリッジおよび Orca Bot 連携モノレポ（Phase 1: Discord CDP）",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -1,6 +1,10 @@
 // Chrome 拡張機能からローカル常駐ブリッジ（127.0.0.1）へ安全にイベント配送・接続確認するクライアント
 
-import { isLoopbackUrl, type NormalizedMessageEvent } from '@orca-social-bridge/core';
+import {
+  isLoopbackUrl,
+  type IngestBatchPayload,
+  type NormalizedMessageEvent,
+} from '@orca-social-bridge/core';
 import type { BridgeClientSettings } from './settings.js';
 
 export interface BridgeHealthResult {
@@ -95,15 +99,23 @@ export async function checkBridgeHealth(
 }
 
 /**
- * 正規化イベントをローカルブリッジ `POST /v1/events` へ送信する。
+ * メッセージ群・削除・カバレッジ観測・セッション・ディレクトリ更新を
+ * ローカルブリッジ `POST /v1/events` へ原子バッチとして送信する。
  * Authorization トークンや機密文字列はエラーメッセージへ絶対に含めない。
  */
-export async function postEventsToBridge(
+export async function postIngestBatchToBridge(
   settings: BridgeClientSettings,
-  events: readonly NormalizedMessageEvent[],
+  batch: IngestBatchPayload,
   deps: BridgeClientDeps = {},
 ): Promise<BridgePostResult> {
-  if (events.length === 0) {
+  const hasPayload =
+    (batch.events && batch.events.length > 0) ||
+    (batch.deletions && batch.deletions.length > 0) ||
+    (batch.coverageObservations && batch.coverageObservations.length > 0) ||
+    (batch.sessionEvents && batch.sessionEvents.length > 0) ||
+    Boolean(batch.directory && ((batch.directory.spaces?.length ?? 0) > 0 || (batch.directory.channels?.length ?? 0) > 0));
+
+  if (!hasPayload) {
     return { ok: true, accepted: 0 };
   }
   if (!isLoopbackUrl(settings.bridgeUrl)) {
@@ -121,7 +133,7 @@ export async function postEventsToBridge(
         'content-type': 'application/json',
         Authorization: `Bearer ${settings.token.trim()}`,
       },
-      body: JSON.stringify({ events }),
+      body: JSON.stringify(batch),
       signal: AbortSignal.timeout(deps.timeoutMs ?? 8000),
     });
 
@@ -136,7 +148,7 @@ export async function postEventsToBridge(
     return {
       ok: true,
       httpStatus: res.status,
-      accepted: typeof body.accepted === 'number' ? body.accepted : events.length,
+      accepted: typeof body.accepted === 'number' ? body.accepted : (batch.events?.length ?? 0),
     };
   } catch (err) {
     return {
@@ -144,4 +156,18 @@ export async function postEventsToBridge(
       error: `通信エラー: ${err instanceof Error ? err.name : 'UnknownError'}`,
     };
   }
+}
+
+/**
+ * 正規化イベントをローカルブリッジ `POST /v1/events` へ送信する（単発配列用ラッパー）。
+ */
+export async function postEventsToBridge(
+  settings: BridgeClientSettings,
+  events: readonly NormalizedMessageEvent[],
+  deps: BridgeClientDeps = {},
+): Promise<BridgePostResult> {
+  if (events.length === 0) {
+    return { ok: true, accepted: 0 };
+  }
+  return postIngestBatchToBridge(settings, { events: [...events] }, deps);
 }

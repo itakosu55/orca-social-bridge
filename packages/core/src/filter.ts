@@ -97,7 +97,7 @@ export function evaluateMessageEvent(
     ...config,
   };
 
-  // REST 履歴取得や編集イベントは文脈ストア保存のみ（Webhook 通知は発火しない）
+  // REST 履歴取得（backfill）・検索結果（search）・編集イベントは文脈ストア保存のみ（Webhook 通知は発火しない）
   if (event.deliveryMode !== 'realtime' || event.eventType !== 'message_create') {
     return {
       action: 'store_only',

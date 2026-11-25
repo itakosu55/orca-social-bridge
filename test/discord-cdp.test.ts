@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { constants as zlibConstants, createDeflate, deflateSync, zstdCompressSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
-import type { NormalizedMessageEvent } from '@orca-social-bridge/core';
+import type { IngestBatchPayload, NormalizedMessageEvent } from '@orca-social-bridge/core';
 import {
   extractFromGatewayPayload,
   extractMessagesFromRestBody,
@@ -389,6 +389,229 @@ describe('discord-cdp: READY selfUserId・mentionsSelf・転送・添付メタ�
     expect(matchDiscordMetaRestUrl('https://discord.com/api/v9/channels/123').matched).toBe(true);
     expect(parseDiscordChannelRouteUrl('https://discord.com/channels/10/20/threads/30')?.threadId).toBe('30');
     expect(extractMessagesFromRestBody('[]')).toEqual([]);
+
+    producer.close();
+  });
+
+  it('Phase 2: 削除・RESUMED・部分 MESSAGE_UPDATE・リプライ・DM検索・REST GET/POST 判別・d.session_id 非漏洩を正しく処理すること', async () => {
+    const producer = createZlibStreamProducer();
+    const batches: IngestBatchPayload[] = [];
+
+    // 1) URL パーサ（DM 検索・クエリパラメータ）
+    const dmSearchMatch = matchDiscordMessageRestUrl(
+      'https://discord.com/api/v9/channels/dm-777/messages/search?content=test',
+    );
+    expect(dmSearchMatch.matched).toBe(true);
+    expect(dmSearchMatch.kind).toBe('channel_search');
+    expect(dmSearchMatch.channelIdFromUrl).toBe('dm-777');
+
+    const histQueryMatch = matchDiscordMessageRestUrl(
+      'https://discord.com/api/v9/channels/ch-10/messages?before=1310000000000000050&limit=30',
+    );
+    expect(histQueryMatch.kind).toBe('channel_messages');
+    expect(histQueryMatch.queryParams).toEqual({
+      before: '1310000000000000050',
+      after: null,
+      around: null,
+      limit: 30,
+    });
+
+    // 2) 部分 MESSAGE_UPDATE（Embed 展開で content 欠落）とテキスト編集の判別
+    const partialUpd = normalizeDiscordMessage(
+      {
+        id: '1310000000000000010',
+        channel_id: 'ch-10',
+        guild_id: 'g-10',
+        embeds: [{ title: '展開されたリンク', url: 'https://example.com/?token=SECRET_EMB' }],
+      },
+      { source: 'WS', eventType: 'MESSAGE_UPDATE' },
+    );
+    expect(partialUpd?.partialUpdate).toBe(true);
+    expect(partialUpd?.presentFields.content).toBe(false);
+    expect(partialUpd?.presentFields.embeds).toBe(true);
+    expect(partialUpd?.content).toBe('');
+    expect(partialUpd?.embeds[0]?.url).toContain('token=%5BREDACTED%5D');
+
+    // 3) リプライ構造化抽出 + 転送 sourceJumpUrl
+    const replyMsg = normalizeDiscordMessage(
+      {
+        id: '1310000000000000020',
+        channel_id: 'ch-10',
+        guild_id: 'g-10',
+        author: { id: 'u-bob', username: 'bob', global_name: 'ボブ' },
+        content: 'それ賛成です',
+        message_reference: {
+          type: 0,
+          message_id: '1310000000000000010',
+          channel_id: 'ch-10',
+          guild_id: 'g-10',
+        },
+        referenced_message: {
+          id: '1310000000000000010',
+          channel_id: 'ch-10',
+          author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
+          content: '明日の案で進めますか？',
+          timestamp: '2026-11-24T10:00:00.000Z',
+        },
+        timestamp: '2026-11-24T10:01:00.000Z',
+      },
+      { source: 'WS', eventType: 'MESSAGE_CREATE' },
+    );
+    expect(replyMsg?.referenceType).toBe('reply');
+    expect(replyMsg?.replyTo).toMatchObject({
+      messageId: '1310000000000000010',
+      authorName: 'アリス (@alice)',
+      contentPreview: '明日の案で進めますか？',
+      jumpUrl: 'https://discord.com/channels/g-10/ch-10/1310000000000000010',
+    });
+
+    // 4) PassiveCdpSession での GET/POST 判別・検索結果非カバレッジ・DELETE/RESUMED・d.session_id 非漏洩
+    const getResponseBody = vi.fn(async (_tabId: number, requestId: string) => {
+      if (requestId === 'req-get-hist') {
+        return {
+          body: JSON.stringify([
+            {
+              id: '1310000000000000040',
+              channel_id: 'ch-10',
+              guild_id: 'g-10',
+              author: { id: 'u-1', username: 'a' },
+              content: 'GET履歴メッセージ',
+              timestamp: '2026-11-24T10:00:00.000Z',
+            },
+          ]),
+        };
+      }
+      if (requestId === 'req-post-send') {
+        return {
+          body: JSON.stringify({
+            id: '1310000000000000045',
+            channel_id: 'ch-10',
+            guild_id: 'g-10',
+            author: { id: 'me-1', username: 'owner' },
+            content: 'POST送信応答',
+            timestamp: '2026-11-24T10:02:00.000Z',
+          }),
+        };
+      }
+      if (requestId === 'req-dm-search') {
+        return {
+          body: JSON.stringify({
+            total_results: 1,
+            messages: [
+              [
+                {
+                  id: '1310000000000000099',
+                  channel_id: 'dm-777',
+                  author: { id: 'u-2', username: 'bob' },
+                  content: 'DM検索ヒット本文',
+                  hit: true,
+                  timestamp: '2026-11-20T10:00:00.000Z',
+                },
+              ],
+            ],
+          }),
+        };
+      }
+      return { body: '[]' };
+    });
+
+    const session = new PassiveCdpSession({
+      getResponseBody,
+      onIngestBatch: (b) => batches.push(b),
+      now: () => '2026-11-24T12:00:00.000Z',
+      generateSessionId: () => 'local-uuid-safe-001',
+    });
+    session.setStatus('attached', { tab: { id: 1, title: 'Discord', url: 'https://discord.com/channels/g-10/ch-10' } });
+
+    // WS READY (d.session_id は絶対漏洩しないこと) + MESSAGE_DELETE + MESSAGE_DELETE_BULK + RESUMED
+    await session.handleCdpEvent(1, 'Network.webSocketCreated', {
+      requestId: 'ws-p2',
+      url: 'wss://gateway.discord.gg/?encoding=json&v=9&compress=zlib-stream',
+    });
+    for (const payload of [
+      {
+        op: 0,
+        t: 'READY',
+        s: 1,
+        d: {
+          session_id: 'DISCORD_SECRET_SESSION_DO_NOT_STORE',
+          user: { id: 'me-1' },
+          guilds: [{ id: 'g-10', properties: { name: '開発サーバー' }, channels: [{ id: 'ch-10', type: 0, name: 'dev' }] }],
+          private_channels: [{ id: 'dm-777', type: 1 }],
+        },
+      },
+      { op: 0, t: 'RESUMED', s: 2, d: {} },
+      { op: 0, t: 'MESSAGE_DELETE', s: 3, d: { id: '1310000000000000040', channel_id: 'ch-10', guild_id: 'g-10' } },
+      {
+        op: 0,
+        t: 'MESSAGE_DELETE_BULK',
+        s: 4,
+        d: { ids: ['1310000000000000041', '1310000000000000042'], channel_id: 'ch-10', guild_id: 'g-10' },
+      },
+    ]) {
+      const buf = await producer.pushJson(payload);
+      await session.handleCdpEvent(1, 'Network.webSocketFrameReceived', {
+        requestId: 'ws-p2',
+        response: { opcode: 2, payloadData: buf.toString('base64') },
+      });
+    }
+
+    // REST GET /messages -> カバレッジ観測あり
+    await session.handleCdpEvent(1, 'Network.requestWillBeSent', {
+      requestId: 'req-get-hist',
+      request: { url: 'https://discord.com/api/v9/channels/ch-10/messages?before=1310000000000000050&limit=50', method: 'GET' },
+    });
+    await session.handleCdpEvent(1, 'Network.responseReceived', {
+      requestId: 'req-get-hist',
+      response: { url: 'https://discord.com/api/v9/channels/ch-10/messages?before=1310000000000000050&limit=50', status: 200 },
+    });
+    await session.handleCdpEvent(1, 'Network.loadingFinished', { requestId: 'req-get-hist' });
+
+    // REST POST /messages -> カバレッジ観測なし！
+    await session.handleCdpEvent(1, 'Network.requestWillBeSent', {
+      requestId: 'req-post-send',
+      request: { url: 'https://discord.com/api/v9/channels/ch-10/messages', method: 'POST' },
+    });
+    await session.handleCdpEvent(1, 'Network.responseReceived', {
+      requestId: 'req-post-send',
+      response: { url: 'https://discord.com/api/v9/channels/ch-10/messages', status: 200 },
+    });
+    await session.handleCdpEvent(1, 'Network.loadingFinished', { requestId: 'req-post-send' });
+
+    // REST DM 検索 -> deliveryMode='search' かつ カバレッジ観測なし！
+    await session.handleCdpEvent(1, 'Network.requestWillBeSent', {
+      requestId: 'req-dm-search',
+      request: { url: 'https://discord.com/api/v9/channels/dm-777/messages/search?content=test', method: 'GET' },
+    });
+    await session.handleCdpEvent(1, 'Network.responseReceived', {
+      requestId: 'req-dm-search',
+      response: { url: 'https://discord.com/api/v9/channels/dm-777/messages/search?content=test', status: 200 },
+    });
+    await session.handleCdpEvent(1, 'Network.loadingFinished', { requestId: 'req-dm-search' });
+
+    const allCoverage = batches.flatMap((b) => b.coverageObservations ?? []);
+    expect(allCoverage).toHaveLength(1);
+    expect(allCoverage[0]).toMatchObject({
+      conversationKey: 'discord:channel:ch-10',
+      queryKind: 'before',
+      anchorMessageId: '1310000000000000050',
+      requestedLimit: 50,
+      returnedCount: 1,
+    });
+
+    const allDeletions = batches.flatMap((b) => b.deletions ?? []);
+    expect(allDeletions).toHaveLength(2);
+    expect(allDeletions[0]?.messageIds).toEqual(['1310000000000000040']);
+    expect(allDeletions[1]?.messageIds).toEqual(['1310000000000000041', '1310000000000000042']);
+
+    const searchEv = batches.flatMap((b) => b.events ?? []).find((e) => e.message.id === '1310000000000000099');
+    expect(searchEv?.deliveryMode).toBe('search');
+    expect(searchEv?.eventType).toBe('search_result');
+
+    const sessEvents = batches.flatMap((b) => b.sessionEvents ?? []);
+    expect(sessEvents[0]?.sessionId).toBe('local-uuid-safe-001');
+    expect(sessEvents[0]?.action).toBe('start');
+    expect(JSON.stringify(batches)).not.toContain('DISCORD_SECRET_SESSION_DO_NOT_STORE');
 
     producer.close();
   });

@@ -1,4 +1,4 @@
-// マルチ SNS 共通イベントスキーマおよび Orca Webhook ペイロード定義・バリデーション
+// マルチ SNS 共通イベントスキーマおよび Orca Webhook・検索・カバレッジ型定義・バリデーション
 
 import { safeTruncate, sanitizeUrl } from './sanitize.js';
 
@@ -6,8 +6,21 @@ export const SCHEMA_VERSION = '1' as const;
 
 export type ConversationScope = 'dm' | 'guild' | 'group' | 'unknown';
 export type ForwardReason = 'dm' | 'mention' | 'allowed_channel';
-export type MessageEventType = 'message_create' | 'message_update' | 'history_message';
-export type DeliveryMode = 'realtime' | 'backfill';
+export type MessageEventType =
+  | 'message_create'
+  | 'message_update'
+  | 'history_message'
+  | 'search_result';
+export type DeliveryMode = 'realtime' | 'backfill' | 'search';
+export type MessageReferenceType = 'reply' | 'forward';
+export type MessageCaptureOrigin =
+  | 'ws_create'
+  | 'ws_update'
+  | 'rest_history'
+  | 'rest_search'
+  | 'referenced_stub'
+  | 'migration_v1'
+  | 'ws_delete';
 
 /**
  * 添付ファイルの非機密メタ情報のみを保持する型。
@@ -24,7 +37,7 @@ export interface AttachmentMeta {
 }
 
 /**
- * 転送メッセージ内 Embed の安全な要約。
+ * メッセージ／転送メッセージ内 Embed の安全な要約。
  */
 export interface ForwardEmbedSummary {
   title: string | null;
@@ -43,6 +56,32 @@ export interface ForwardSnapshot {
   sourceChannelId: string | null;
   sourceGuildId: string | null;
   sourceMessageId: string | null;
+  sourceJumpUrl?: string | null;
+}
+
+/**
+ * リプライ参照先メッセージの正規化メタ情報。
+ */
+export interface MessageReplyRef {
+  messageId: string;
+  channelId: string | null;
+  guildId: string | null;
+  authorId: string | null;
+  authorName: string | null;
+  contentPreview: string | null;
+  timestamp: string | null;
+  jumpUrl: string | null;
+}
+
+/**
+ * 部分 MESSAGE_UPDATE 等でペイロードに明示的に含まれていたフィールドを示すフラグ。
+ */
+export interface MessagePresentFields {
+  content?: boolean;
+  author?: boolean;
+  attachments?: boolean;
+  embeds?: boolean;
+  forwards?: boolean;
 }
 
 export interface GuildRef {
@@ -69,7 +108,17 @@ export interface NormalizedMessageBody {
   forwards: ForwardSnapshot[];
   attachments: AttachmentMeta[];
   embedCount: number;
+  embeds?: ForwardEmbedSummary[];
+  referenceType?: MessageReferenceType | null;
+  replyTo?: MessageReplyRef | null;
+  partialUpdate?: boolean;
+  presentFields?: MessagePresentFields;
   timestamp: string | null;
+  editedTimestamp?: string | null;
+  editCount?: number;
+  isDeleted?: boolean;
+  deletedAt?: string | null;
+  captureOrigin?: MessageCaptureOrigin;
   capturedAt: string;
   jumpUrl: string | null;
 }
@@ -90,6 +139,81 @@ export interface NormalizedMessageEvent {
   message: NormalizedMessageBody;
 }
 
+/**
+ * メッセージ削除イベント（MESSAGE_DELETE / MESSAGE_DELETE_BULK）。
+ */
+export interface NormalizedMessageDeleteEvent {
+  schemaVersion: typeof SCHEMA_VERSION;
+  platform: string;
+  source: string;
+  eventType: 'message_delete' | 'message_delete_bulk';
+  conversationKey: string;
+  channelId: string;
+  guildId: string | null;
+  messageIds: string[];
+  deletedAt: string;
+}
+
+export type CoverageQueryKind = 'latest' | 'before' | 'after' | 'around';
+
+/**
+ * REST GET /channels/{id}/messages の連続取得観測メタ情報。
+ * 検索 API（/messages/search）からは絶対に生成しない。
+ */
+export interface CoverageObservation {
+  schemaVersion: typeof SCHEMA_VERSION;
+  platform: string;
+  conversationKey: string;
+  queryKind: CoverageQueryKind;
+  anchorMessageId: string | null;
+  requestedLimit: number;
+  returnedCount: number;
+  oldestMessageId: string | null;
+  newestMessageId: string | null;
+  observedAt: string;
+}
+
+/**
+ * WebSocket オンライン観測セッションのライフサイクルイベント。
+ * sessionId は拡張側でローカル生成したランダム UUID であり、Discord の session_id は絶対に含めない。
+ */
+export interface OnlineSessionEvent {
+  schemaVersion: typeof SCHEMA_VERSION;
+  platform: string;
+  sessionId: string;
+  action: 'start' | 'heartbeat' | 'end';
+  reason?: string | null;
+  at: string;
+  hadDecodeGap?: boolean;
+}
+
+/**
+ * Guild（スペース）・チャンネル名のディレクトリ同期ペイロード。
+ */
+export interface DirectoryUpdatePayload {
+  platform: string;
+  source: string;
+  spaces?: Array<{ id: string; name: string | null }>;
+  channels?: Array<{
+    id: string;
+    guildId: string | null;
+    scope: ConversationScope;
+    name: string | null;
+    parentId: string | null;
+  }>;
+}
+
+/**
+ * 拡張機能 → bridge-daemon (`POST /v1/events`) への原子バッチ送信ペイロード。
+ */
+export interface IngestBatchPayload {
+  events?: NormalizedMessageEvent[];
+  deletions?: NormalizedMessageDeleteEvent[];
+  coverageObservations?: CoverageObservation[];
+  sessionEvents?: OnlineSessionEvent[];
+  directory?: DirectoryUpdatePayload;
+}
+
 export interface OrcaWebhookMessageItem {
   id: string;
   authorId: string | null;
@@ -97,6 +221,8 @@ export interface OrcaWebhookMessageItem {
   authorIsBot: boolean;
   mentionsSelf: boolean;
   content: string;
+  referenceType?: MessageReferenceType | null;
+  replyTo?: MessageReplyRef | null;
   forwards: ForwardSnapshot[];
   attachments: AttachmentMeta[];
   timestamp: string | null;
@@ -153,13 +279,180 @@ export interface ConversationSummary {
   lastMessageAt: string;
   lastAuthorName: string;
   lastPreview: string;
+  reachedBeginning?: boolean;
+  earliestMessageAt?: string | null;
+  coverageIntervalCount?: number;
+}
+
+export interface CoverageIntervalRecord {
+  startSortKey: string;
+  endSortKey: string;
+  startMessageId: string | null;
+  endMessageId: string | null;
+  startTimestamp: string | null;
+  endTimestamp: string | null;
+  includesBeginning: boolean;
+  sourceKind: string;
+  observedAt: string;
+}
+
+export interface OnlineSessionRecord {
+  sessionId: string;
+  platform: string;
+  startedAt: string;
+  lastSeenAt: string;
+  endedAt: string | null;
+  startReason: string;
+  endReason: string | null;
+  hadDecodeGap: boolean;
+}
+
+export interface CoverageGap {
+  from: string | null;
+  to: string | null;
+  reason: 'before_earliest_capture' | 'between_intervals' | 'ws_offline' | 'decode_gap' | 'no_coverage';
+}
+
+export interface ChannelCoverageReport {
+  conversationKey: string;
+  platform: string;
+  scope: ConversationScope;
+  guild: GuildRef | null;
+  channel: { id: string; name: string | null; parentId: string | null } | null;
+  reachedBeginning: boolean;
+  messageCount: number;
+  earliestMessageAt: string | null;
+  latestMessageAt: string | null;
+  coverageIntervals: CoverageIntervalRecord[];
+  onlineSessions: OnlineSessionRecord[];
+  possibleGaps: CoverageGap[];
+  channelJumpUrl: string | null;
+}
+
+export type SearchSortOrder = 'newest' | 'oldest' | 'relevance';
+
+export interface SearchMessagesOptions {
+  query?: string;
+  platform?: string;
+  scope?: ConversationScope;
+  guildId?: string;
+  guildName?: string;
+  channelId?: string;
+  channelName?: string;
+  conversationKey?: string;
+  authorId?: string;
+  authorName?: string;
+  after?: string;
+  before?: string;
+  hasAttachments?: boolean;
+  hasForwards?: boolean;
+  includeDeleted?: boolean;
+  sort?: SearchSortOrder;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SearchMessageHit {
+  conversationKey: string;
+  platform: string;
+  scope: ConversationScope;
+  guild: GuildRef | null;
+  channel: { id: string; name: string | null; parentId: string | null };
+  message: NormalizedMessageBody & { snippet?: string | null };
+  score?: number | null;
+}
+
+export interface SearchMessagesResult {
+  queryMeta: {
+    effectiveQuery: string;
+    mode: 'filter_only' | 'fts5_trigram' | 'like_fallback' | 'hybrid';
+    ftsTerms: string[];
+    likeTerms: string[];
+    totalMatched: number;
+    returnedCount: number;
+    hasMore: boolean;
+  };
+  results: SearchMessageHit[];
+  coverageNotice: {
+    indexedConversationsCount: number;
+    indexedMessagesCount: number;
+    channelCoverage: ChannelCoverageReport | null;
+    disclaimer: string;
+  };
+}
+
+export interface ResolvedReplyReference {
+  foundInLocalDb: boolean;
+  messageId: string;
+  conversationKey: string | null;
+  message: NormalizedMessageEvent | null;
+  jumpUrl: string | null;
+}
+
+export interface ResolvedForwardSource {
+  foundInLocalDb: boolean;
+  sourceGuildId: string | null;
+  sourceChannelId: string | null;
+  sourceMessageId: string | null;
+  surroundingAvailable: boolean;
+  message: NormalizedMessageEvent | null;
+  jumpUrl: string | null;
+}
+
+export interface MessageContextCoverage {
+  targetFound: boolean;
+  beforeComplete: boolean;
+  afterComplete: boolean;
+  hasBeforeGap: boolean;
+  hasAfterGap: boolean;
+  reachedBeginning: boolean;
+  contiguousIntervalContainingTarget: {
+    startMessageId: string | null;
+    endMessageId: string | null;
+    startTimestamp: string | null;
+    endTimestamp: string | null;
+  } | null;
+  suggestedJumpUrl: string | null;
+  captureHint: string | null;
+}
+
+export interface MessageContextResult {
+  conversationKey: string;
+  messageId: string;
+  guild: GuildRef | null;
+  channel: { id: string; name: string | null; parentId: string | null } | null;
+  target: NormalizedMessageEvent | null;
+  targetJumpUrl: string | null;
+  before: NormalizedMessageEvent[];
+  after: NormalizedMessageEvent[];
+  resolvedReferences?: {
+    replyTarget?: ResolvedReplyReference | null;
+    forwardSources?: ResolvedForwardSource[];
+  };
+  coverage?: MessageContextCoverage;
 }
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 const VALID_SCOPES = new Set<ConversationScope>(['dm', 'guild', 'group', 'unknown']);
-const VALID_EVENT_TYPES = new Set<MessageEventType>(['message_create', 'message_update', 'history_message']);
-const VALID_DELIVERY_MODES = new Set<DeliveryMode>(['realtime', 'backfill']);
+const VALID_EVENT_TYPES = new Set<MessageEventType>([
+  'message_create',
+  'message_update',
+  'history_message',
+  'search_result',
+]);
+const VALID_DELIVERY_MODES = new Set<DeliveryMode>(['realtime', 'backfill', 'search']);
+const VALID_CAPTURE_ORIGINS = new Set<MessageCaptureOrigin>([
+  'ws_create',
+  'ws_update',
+  'rest_history',
+  'rest_search',
+  'referenced_stub',
+  'migration_v1',
+  'ws_delete',
+]);
+const VALID_COVERAGE_KINDS = new Set<CoverageQueryKind>(['latest', 'before', 'after', 'around']);
+const VALID_SESSION_ACTIONS = new Set<'start' | 'heartbeat' | 'end'>(['start', 'heartbeat', 'end']);
 
 function asNonEmptyString(value: unknown, maxLength = 200): string | null {
   if (typeof value !== 'string') return null;
@@ -193,6 +486,25 @@ export function sanitizeAttachmentMeta(raw: unknown): AttachmentMeta | null {
 }
 
 /**
+ * Embed 要約配列のホワイトリスト正規化。URL は必ず sanitizeUrl を通す。
+ */
+export function sanitizeEmbedSummaries(raw: unknown): ForwardEmbedSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const embeds: ForwardEmbedSummary[] = [];
+  for (const item of raw.slice(0, 10)) {
+    if (!item || typeof item !== 'object') continue;
+    const e = item as Record<string, unknown>;
+    const title = asNonEmptyString(e.title, 200);
+    const description = asNonEmptyString(e.description, 500);
+    const rawUrl = typeof e.url === 'string' && e.url.trim().length > 0 ? sanitizeUrl(e.url.trim()) : null;
+    if (title || description || rawUrl) {
+      embeds.push({ title, description, url: rawUrl });
+    }
+  }
+  return embeds;
+}
+
+/**
  * 転送スナップショットのホワイトリスト正規化。
  */
 export function sanitizeForwardSnapshot(raw: unknown): ForwardSnapshot | null {
@@ -209,21 +521,13 @@ export function sanitizeForwardSnapshot(raw: unknown): ForwardSnapshot | null {
     }
   }
 
-  const embeds: ForwardEmbedSummary[] = [];
-  if (Array.isArray(obj.embeds)) {
-    for (const item of obj.embeds.slice(0, 10)) {
-      if (!item || typeof item !== 'object') continue;
-      const e = item as Record<string, unknown>;
-      const title = asNonEmptyString(e.title, 200);
-      const description = asNonEmptyString(e.description, 500);
-      const rawUrl = typeof e.url === 'string' && e.url.trim().length > 0 ? sanitizeUrl(e.url.trim()) : null;
-      if (title || description || rawUrl) {
-        embeds.push({ title, description, url: rawUrl });
-      }
-    }
-  }
+  const embeds = sanitizeEmbedSummaries(obj.embeds);
+  const rawSourceJumpUrl =
+    typeof obj.sourceJumpUrl === 'string' && obj.sourceJumpUrl.trim().length > 0
+      ? sanitizeUrl(obj.sourceJumpUrl.trim())
+      : null;
 
-  return {
+  const snapshot: ForwardSnapshot = {
     content,
     timestamp,
     attachments,
@@ -231,6 +535,34 @@ export function sanitizeForwardSnapshot(raw: unknown): ForwardSnapshot | null {
     sourceChannelId: asNonEmptyString(obj.sourceChannelId, 120),
     sourceGuildId: asNonEmptyString(obj.sourceGuildId, 120),
     sourceMessageId: asNonEmptyString(obj.sourceMessageId, 120),
+  };
+  if (rawSourceJumpUrl !== null) {
+    snapshot.sourceJumpUrl = rawSourceJumpUrl;
+  }
+  return snapshot;
+}
+
+/**
+ * リプライ参照先情報のホワイトリスト正規化。
+ */
+export function sanitizeMessageReplyRef(raw: unknown): MessageReplyRef | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const messageId = asNonEmptyString(obj.messageId, 120);
+  if (!messageId) return null;
+
+  const rawJumpUrl =
+    typeof obj.jumpUrl === 'string' && obj.jumpUrl.trim().length > 0 ? sanitizeUrl(obj.jumpUrl.trim()) : null;
+
+  return {
+    messageId,
+    channelId: asNonEmptyString(obj.channelId, 120),
+    guildId: asNonEmptyString(obj.guildId, 120),
+    authorId: asNonEmptyString(obj.authorId, 120),
+    authorName: asNonEmptyString(obj.authorName, 120),
+    contentPreview: typeof obj.contentPreview === 'string' ? safeTruncate(obj.contentPreview, 300) : null,
+    timestamp: asNonEmptyString(obj.timestamp, 64),
+    jumpUrl: rawJumpUrl,
   };
 }
 
@@ -344,7 +676,62 @@ export function parseNormalizedMessageEvent(input: unknown): ValidationResult<No
     }
   }
 
-  const rawJumpUrl = typeof m.jumpUrl === 'string' && m.jumpUrl.trim().length > 0 ? sanitizeUrl(m.jumpUrl.trim()) : null;
+  const embeds = sanitizeEmbedSummaries(m.embeds);
+  const replyTo = sanitizeMessageReplyRef(m.replyTo);
+  const referenceType: MessageReferenceType | null | undefined =
+    m.referenceType === 'reply' || m.referenceType === 'forward'
+      ? m.referenceType
+      : m.referenceType === null
+        ? null
+        : undefined;
+
+  let presentFields: MessagePresentFields | undefined;
+  if (m.presentFields && typeof m.presentFields === 'object') {
+    const pf = m.presentFields as Record<string, unknown>;
+    presentFields = {
+      ...(typeof pf.content === 'boolean' ? { content: pf.content } : {}),
+      ...(typeof pf.author === 'boolean' ? { author: pf.author } : {}),
+      ...(typeof pf.attachments === 'boolean' ? { attachments: pf.attachments } : {}),
+      ...(typeof pf.embeds === 'boolean' ? { embeds: pf.embeds } : {}),
+      ...(typeof pf.forwards === 'boolean' ? { forwards: pf.forwards } : {}),
+    };
+  }
+
+  const captureOrigin =
+    typeof m.captureOrigin === 'string' && VALID_CAPTURE_ORIGINS.has(m.captureOrigin as MessageCaptureOrigin)
+      ? (m.captureOrigin as MessageCaptureOrigin)
+      : undefined;
+
+  const rawJumpUrl =
+    typeof m.jumpUrl === 'string' && m.jumpUrl.trim().length > 0 ? sanitizeUrl(m.jumpUrl.trim()) : null;
+
+  const message: NormalizedMessageBody = {
+    id: messageId,
+    authorId: asNonEmptyString(m.authorId, 120),
+    authorName,
+    authorIsBot: Boolean(m.authorIsBot),
+    isSelf: Boolean(m.isSelf),
+    mentionsSelf: Boolean(m.mentionsSelf),
+    mentionedUserIds,
+    repliedToUserId: asNonEmptyString(m.repliedToUserId, 120),
+    content,
+    forwards,
+    attachments,
+    embedCount: asNullableNumber(m.embedCount) ?? embeds.length,
+    timestamp: asNonEmptyString(m.timestamp, 64),
+    capturedAt,
+    jumpUrl: rawJumpUrl,
+  };
+
+  if (embeds.length > 0) message.embeds = embeds;
+  if (referenceType !== undefined) message.referenceType = referenceType;
+  if (replyTo) message.replyTo = replyTo;
+  if (typeof m.partialUpdate === 'boolean') message.partialUpdate = m.partialUpdate;
+  if (presentFields) message.presentFields = presentFields;
+  if (m.editedTimestamp !== undefined) message.editedTimestamp = asNonEmptyString(m.editedTimestamp, 64);
+  if (typeof m.isDeleted === 'boolean') message.isDeleted = m.isDeleted;
+  if (m.deletedAt !== undefined) message.deletedAt = asNonEmptyString(m.deletedAt, 64);
+  if (captureOrigin) message.captureOrigin = captureOrigin;
 
   return {
     ok: true,
@@ -358,23 +745,195 @@ export function parseNormalizedMessageEvent(input: unknown): ValidationResult<No
       scope,
       guild,
       channel,
-      message: {
-        id: messageId,
-        authorId: asNonEmptyString(m.authorId, 120),
-        authorName,
-        authorIsBot: Boolean(m.authorIsBot),
-        isSelf: Boolean(m.isSelf),
-        mentionsSelf: Boolean(m.mentionsSelf),
-        mentionedUserIds,
-        repliedToUserId: asNonEmptyString(m.repliedToUserId, 120),
-        content,
-        forwards,
-        attachments,
-        embedCount: asNullableNumber(m.embedCount) ?? 0,
-        timestamp: asNonEmptyString(m.timestamp, 64),
-        capturedAt,
-        jumpUrl: rawJumpUrl,
-      },
+      message,
+    },
+  };
+}
+
+/**
+ * メッセージ削除イベントのホワイトリスト検証。
+ */
+export function parseNormalizedMessageDeleteEvent(
+  input: unknown,
+): ValidationResult<NormalizedMessageDeleteEvent> {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: '削除イベントは JSON オブジェクトである必要があります' };
+  }
+  const obj = input as Record<string, unknown>;
+  if (obj.schemaVersion !== SCHEMA_VERSION) {
+    return { ok: false, error: `未対応の schemaVersion です: ${String(obj.schemaVersion)}` };
+  }
+  const platform = asNonEmptyString(obj.platform, 40);
+  const source = asNonEmptyString(obj.source, 60);
+  const conversationKey = asNonEmptyString(obj.conversationKey, 180);
+  const channelId = asNonEmptyString(obj.channelId, 120);
+  const eventType = obj.eventType;
+  if (eventType !== 'message_delete' && eventType !== 'message_delete_bulk') {
+    return { ok: false, error: `不正な削除 eventType です: ${String(eventType)}` };
+  }
+  if (!platform || !source || !conversationKey || !channelId) {
+    return { ok: false, error: '削除イベントの必須項目が不足しています' };
+  }
+
+  const messageIds: string[] = [];
+  if (Array.isArray(obj.messageIds)) {
+    for (const rawId of obj.messageIds.slice(0, 500)) {
+      const id = asNonEmptyString(rawId, 120);
+      if (id && !messageIds.includes(id)) {
+        messageIds.push(id);
+      }
+    }
+  }
+  if (messageIds.length === 0) {
+    return { ok: false, error: '削除対象の messageIds が空です' };
+  }
+
+  return {
+    ok: true,
+    value: {
+      schemaVersion: SCHEMA_VERSION,
+      platform,
+      source,
+      eventType,
+      conversationKey,
+      channelId,
+      guildId: asNonEmptyString(obj.guildId, 120),
+      messageIds,
+      deletedAt: asNonEmptyString(obj.deletedAt, 64) ?? new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * カバレッジ観測メタ情報のホワイトリスト検証。
+ */
+export function parseCoverageObservation(input: unknown): ValidationResult<CoverageObservation> {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: 'カバレッジ観測は JSON オブジェクトである必要があります' };
+  }
+  const obj = input as Record<string, unknown>;
+  if (obj.schemaVersion !== SCHEMA_VERSION) {
+    return { ok: false, error: `未対応の schemaVersion です: ${String(obj.schemaVersion)}` };
+  }
+  const platform = asNonEmptyString(obj.platform, 40);
+  const conversationKey = asNonEmptyString(obj.conversationKey, 180);
+  const queryKind = obj.queryKind as CoverageQueryKind;
+  if (!platform || !conversationKey || !VALID_COVERAGE_KINDS.has(queryKind)) {
+    return { ok: false, error: 'カバレッジ観測の必須項目が不正です' };
+  }
+  const requestedLimit = asNullableNumber(obj.requestedLimit);
+  const returnedCount = asNullableNumber(obj.returnedCount);
+  if (requestedLimit === null || requestedLimit < 1 || returnedCount === null) {
+    return { ok: false, error: 'requestedLimit または returnedCount が不正です' };
+  }
+
+  return {
+    ok: true,
+    value: {
+      schemaVersion: SCHEMA_VERSION,
+      platform,
+      conversationKey,
+      queryKind,
+      anchorMessageId: asNonEmptyString(obj.anchorMessageId, 120),
+      requestedLimit: Math.min(200, Math.floor(requestedLimit)),
+      returnedCount: Math.floor(returnedCount),
+      oldestMessageId: asNonEmptyString(obj.oldestMessageId, 120),
+      newestMessageId: asNonEmptyString(obj.newestMessageId, 120),
+      observedAt: asNonEmptyString(obj.observedAt, 64) ?? new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * WebSocket オンラインセッションイベントのホワイトリスト検証。
+ */
+export function parseOnlineSessionEvent(input: unknown): ValidationResult<OnlineSessionEvent> {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: 'セッションイベントは JSON オブジェクトである必要があります' };
+  }
+  const obj = input as Record<string, unknown>;
+  if (obj.schemaVersion !== SCHEMA_VERSION) {
+    return { ok: false, error: `未対応の schemaVersion です: ${String(obj.schemaVersion)}` };
+  }
+  const platform = asNonEmptyString(obj.platform, 40);
+  const sessionId = asNonEmptyString(obj.sessionId, 120);
+  const action = obj.action as 'start' | 'heartbeat' | 'end';
+  if (!platform || !sessionId || !VALID_SESSION_ACTIONS.has(action)) {
+    return { ok: false, error: 'セッションイベントの必須項目が不正です' };
+  }
+
+  return {
+    ok: true,
+    value: {
+      schemaVersion: SCHEMA_VERSION,
+      platform,
+      sessionId,
+      action,
+      reason: asNonEmptyString(obj.reason, 80),
+      at: asNonEmptyString(obj.at, 64) ?? new Date().toISOString(),
+      hadDecodeGap: typeof obj.hadDecodeGap === 'boolean' ? obj.hadDecodeGap : undefined,
+    },
+  };
+}
+
+/**
+ * ディレクトリ更新ペイロードのホワイトリスト検証。
+ */
+export function parseDirectoryUpdate(input: unknown): ValidationResult<DirectoryUpdatePayload> {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: 'ディレクトリ更新は JSON オブジェクトである必要があります' };
+  }
+  const obj = input as Record<string, unknown>;
+  const platform = asNonEmptyString(obj.platform, 40);
+  const source = asNonEmptyString(obj.source, 60);
+  if (!platform || !source) {
+    return { ok: false, error: 'ディレクトリ更新の platform / source が必須です' };
+  }
+
+  const spaces: Array<{ id: string; name: string | null }> = [];
+  if (Array.isArray(obj.spaces)) {
+    for (const s of obj.spaces.slice(0, 500)) {
+      if (!s || typeof s !== 'object') continue;
+      const so = s as Record<string, unknown>;
+      const id = asNonEmptyString(so.id, 120);
+      if (id) {
+        spaces.push({ id, name: asNonEmptyString(so.name, 120) });
+      }
+    }
+  }
+
+  const channels: Array<{
+    id: string;
+    guildId: string | null;
+    scope: ConversationScope;
+    name: string | null;
+    parentId: string | null;
+  }> = [];
+  if (Array.isArray(obj.channels)) {
+    for (const ch of obj.channels.slice(0, 5000)) {
+      if (!ch || typeof ch !== 'object') continue;
+      const co = ch as Record<string, unknown>;
+      const id = asNonEmptyString(co.id, 120);
+      const scope = co.scope as ConversationScope;
+      if (id && VALID_SCOPES.has(scope)) {
+        channels.push({
+          id,
+          guildId: asNonEmptyString(co.guildId, 120),
+          scope,
+          name: asNonEmptyString(co.name, 120),
+          parentId: asNonEmptyString(co.parentId, 120),
+        });
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      platform,
+      source,
+      spaces,
+      channels,
     },
   };
 }

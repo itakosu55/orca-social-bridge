@@ -385,6 +385,18 @@ function renderMessages(messages: DiscordCapturedMessage[]): void {
       mentionTag.textContent = '@自分';
       header.appendChild(mentionTag);
     }
+    if (msg.editedTimestamp) {
+      const editTag = document.createElement('span');
+      editTag.className = 'tag';
+      editTag.textContent = '編集済';
+      header.appendChild(editTag);
+    }
+    if (msg.isDeleted) {
+      const delTag = document.createElement('span');
+      delTag.className = 'tag tag-unknown';
+      delTag.textContent = '削除済';
+      header.appendChild(delTag);
+    }
 
     const authorSpan = document.createElement('span');
     authorSpan.className = 'message-author';
@@ -396,11 +408,29 @@ function renderMessages(messages: DiscordCapturedMessage[]): void {
     metaSpan.textContent = `${channelLabel} • ${formatTime(msg.timestamp || msg.capturedAt)}`;
     header.appendChild(metaSpan);
 
+    li.appendChild(header);
+
+    if (msg.replyTo) {
+      const replyDiv = document.createElement('div');
+      replyDiv.className = 'attachment-item';
+      const who = msg.replyTo.authorName ? `${msg.replyTo.authorName}: ` : '';
+      const preview = msg.replyTo.contentPreview ?? `msg:${msg.replyTo.messageId}`;
+      replyDiv.textContent = `↩ 返信先 ${who}${preview}`;
+      li.appendChild(replyDiv);
+    }
+
     const bodyP = document.createElement('p');
     bodyP.className = 'message-content';
-    bodyP.textContent = msg.content;
+    if (msg.content.trim().length > 0) {
+      bodyP.textContent = msg.content;
+    } else {
+      const fallbackParts: string[] = [];
+      if (msg.forwards.length > 0) fallbackParts.push(`転送メッセージ ${msg.forwards.length} 件`);
+      if (msg.attachmentCount > 0) fallbackParts.push(`添付ファイル ${msg.attachmentCount} 件`);
+      if (msg.embedCount > 0) fallbackParts.push(`埋め込み ${msg.embedCount} 件`);
+      bodyP.textContent = fallbackParts.length > 0 ? `[${fallbackParts.join(' / ')}]` : '(本文なし)';
+    }
 
-    li.appendChild(header);
     li.appendChild(bodyP);
 
     if (msg.attachments.length > 0) {

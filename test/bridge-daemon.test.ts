@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -443,5 +443,155 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
     } finally {
       await new Promise<void>((r) => webhookServer.close(() => r()));
     }
+  });
+
+  it('Phase 2: 原子バッチ取込・/v1/search・/v1/coverage・保留削除キャンセル・.sqlite/.sqlite-wal 機密非漏洩を検証すること', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osb-daemon-p2-test-'));
+    tempDirs.push(dir);
+    const dbFile = join(dir, 'bridge.sqlite');
+    const webhookSecret = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw';
+    const bridgeToken = 'p2-secret-bridge-token-987654';
+    const receivedWebhooks: OrcaWebhookPayload[] = [];
+
+    const config = loadBridgeConfig(
+      {
+        HOST: '127.0.0.1',
+        PORT: '0',
+        BRIDGE_TOKEN: bridgeToken,
+        ORCA_WEBHOOK_URL: 'http://127.0.0.1:9999/secret-hook-path',
+        ORCA_WEBHOOK_SECRET: webhookSecret,
+        DRY_RUN: '1',
+        DEBOUNCE_MS: '120',
+        MAX_WAIT_MS: '300',
+        DB_FILE: dbFile,
+        PENDING_FILE: join(dir, 'pending.json'),
+      },
+      { envFile: '__nonexistent__.env' },
+    );
+
+    const bridge = createBridgeServer({
+      config,
+      onWebhookPayload: (p) => receivedWebhooks.push(p),
+    });
+    handles.push(bridge);
+    const { url } = await bridge.start();
+
+    // 1) 原子バッチ投入（メッセージ + カバレッジ観測 + セッション + ディレクトリ）
+    const batchRes = await fetch(`${url}/v1/events`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+      body: JSON.stringify({
+        directory: {
+          platform: 'discord',
+          source: 'browser-cdp',
+          spaces: [{ id: 'g-p2', name: 'プロジェクトA' }],
+          channels: [{ id: 'ch-p2', guildId: 'g-p2', scope: 'guild', name: '仕様議論', parentId: null }],
+        },
+        sessionEvents: [
+          {
+            schemaVersion: SCHEMA_VERSION,
+            platform: 'discord',
+            sessionId: 'local-session-uuid-1',
+            action: 'start',
+            reason: 'ready',
+            at: '2026-11-24T12:00:00.000Z',
+          },
+        ],
+        events: [
+          makeEvent({
+            conversationKey: 'discord:channel:ch-p2',
+            scope: 'guild',
+            guild: { id: 'g-p2', name: 'プロジェクトA' },
+            channel: { id: 'ch-p2', name: '仕様議論', parentId: null },
+            deliveryMode: 'backfill',
+            eventType: 'history_message',
+            message: {
+              id: '1310000000000000601',
+              content: 'データベース設計書を共有します',
+              timestamp: '2026-11-24T11:50:00.000Z',
+              jumpUrl: 'https://discord.com/channels/g-p2/ch-p2/1310000000000000601',
+            },
+          }),
+          // 保留デバウンスに入る DM → 直後に削除イベントを送ってキャンセル確認
+          makeEvent({
+            conversationKey: 'discord:channel:dm-del',
+            scope: 'dm',
+            guild: null,
+            channel: { id: 'dm-del', name: null, parentId: null },
+            message: {
+              id: '1310000000000000602',
+              content: '誤送信しました（すぐ消します）',
+              timestamp: '2026-11-24T12:00:01.000Z',
+            },
+          }),
+        ],
+        coverageObservations: [
+          {
+            schemaVersion: SCHEMA_VERSION,
+            platform: 'discord',
+            conversationKey: 'discord:channel:ch-p2',
+            queryKind: 'latest',
+            anchorMessageId: null,
+            requestedLimit: 50,
+            returnedCount: 1,
+            oldestMessageId: '1310000000000000601',
+            newestMessageId: '1310000000000000601',
+            observedAt: '2026-11-24T12:00:05.000Z',
+          },
+        ],
+      }),
+    });
+    expect(batchRes.status).toBe(202);
+
+    // 2) デバウンス待機中の DM を削除 → Webhook 発火せず論理削除のみ反映
+    const delRes = await fetch(`${url}/v1/events`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${bridgeToken}` },
+      body: JSON.stringify({
+        deletions: [
+          {
+            schemaVersion: SCHEMA_VERSION,
+            platform: 'discord',
+            source: 'browser-cdp',
+            eventType: 'message_delete',
+            conversationKey: 'discord:channel:dm-del',
+            channelId: 'dm-del',
+            guildId: null,
+            messageIds: ['1310000000000000602'],
+            deletedAt: '2026-11-24T12:00:02.000Z',
+          },
+        ],
+      }),
+    });
+    expect(delRes.status).toBe(202);
+
+    await new Promise((r) => setTimeout(r, 220));
+    await bridge.tracker.whenIdle();
+    expect(receivedWebhooks).toHaveLength(0);
+
+    // 3) GET /v1/search & GET /v1/coverage
+    const searchRes = await fetch(`${url}/v1/search?q=${encodeURIComponent('設計書')}`, {
+      headers: { Authorization: `Bearer ${bridgeToken}` },
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as { results: Array<{ message: { id: string } }> };
+    expect(searchJson.results.map((r) => r.message.id)).toEqual(['1310000000000000601']);
+
+    const covRes = await fetch(`${url}/v1/coverage?conversationKey=${encodeURIComponent('discord:channel:ch-p2')}`, {
+      headers: { Authorization: `Bearer ${bridgeToken}` },
+    });
+    expect(covRes.status).toBe(200);
+    const covJson = (await covRes.json()) as { reachedBeginning: boolean; coverageIntervals: unknown[] };
+    expect(covJson.reachedBeginning).toBe(true);
+    expect(covJson.coverageIntervals).toHaveLength(1);
+
+    // 4) SQLite 生ファイル・WAL にトークンやシークレットが 1 バイトも混入していないこと
+    const dbBytes = readFileSync(dbFile).toString('latin1');
+    const walPath = `${dbFile}-wal`;
+    const walBytes = existsSync(walPath) ? readFileSync(walPath).toString('latin1') : '';
+    const combined = `${dbBytes}\n${walBytes}`;
+    expect(combined).not.toContain(bridgeToken);
+    expect(combined).not.toContain(webhookSecret);
+    expect(combined).not.toContain('secret-hook-path');
   });
 });

@@ -1,23 +1,41 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { LocalHistoryStore, SCHEMA_VERSION, type NormalizedMessageEvent } from '@orca-social-bridge/core';
 import {
+  LocalHistoryStore,
+  SCHEMA_VERSION,
+  SqliteHistoryStore,
+  timestampMsToSnowflake,
+  type NormalizedMessageEvent,
+} from '@orca-social-bridge/core';
+import {
+  createSqliteDataProvider,
   createStoreDataProvider,
   McpHistoryServer,
   startStdioMcpServer,
 } from '@orca-social-bridge/orca-sink';
 
-function makeEvent(id: string, content: string, ts: string, conversationKey = 'discord:channel:dm-42'): NormalizedMessageEvent {
+function makeEvent(
+  id: string,
+  content: string,
+  ts: string,
+  conversationKey = 'discord:channel:dm-42',
+  overrides: Partial<Omit<NormalizedMessageEvent, 'message'>> & {
+    message?: Partial<NormalizedMessageEvent['message']>;
+  } = {},
+): NormalizedMessageEvent {
   return {
     schemaVersion: SCHEMA_VERSION,
     platform: 'discord',
     source: 'browser-cdp',
-    eventType: 'message_create',
-    deliveryMode: 'realtime',
+    eventType: overrides.eventType ?? 'message_create',
+    deliveryMode: overrides.deliveryMode ?? 'realtime',
     conversationKey,
-    scope: 'dm',
-    guild: null,
-    channel: { id: 'dm-42', name: null, parentId: null },
+    scope: overrides.scope ?? 'dm',
+    guild: overrides.guild !== undefined ? overrides.guild : null,
+    channel: overrides.channel ?? { id: 'dm-42', name: null, parentId: null },
     message: {
       id,
       authorId: 'u-1',
@@ -34,12 +52,13 @@ function makeEvent(id: string, content: string, ts: string, conversationKey = 'd
       timestamp: ts,
       capturedAt: ts,
       jumpUrl: `https://discord.com/channels/@me/dm-42/${id}`,
+      ...overrides.message,
     },
   };
 }
 
 describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', () => {
-  it('initialize / tools/list / list_conversations / get_recent_messages / get_message_context が動作すること', async () => {
+  it('initialize / tools/list (読み取り専用5ツール) / list_conversations / get_recent_messages / get_message_context が動作すること', async () => {
     const store = new LocalHistoryStore();
     store.upsert(makeEvent('m1', '最初のメッセージ', '2026-11-24T10:00:00.000Z'));
     store.upsert(makeEvent('m2', '2件目のメッセージ', '2026-11-24T10:01:00.000Z'));
@@ -47,7 +66,6 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
 
     const server = new McpHistoryServer(createStoreDataProvider(store));
 
-    // initialize
     const initRes = await server.handleMessage({
       jsonrpc: '2.0',
       id: 1,
@@ -59,16 +77,17 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
       serverInfo: { name: 'orca-social-bridge-mcp' },
     });
 
-    // tools/list: 読み取り専用 3 ツールのみ公開（送信・削除系ツールが存在しないこと）
+    // tools/list: 読み取り専用 5 ツールのみ公開（送信・削除系ツールが存在しないこと）
     const listRes = await server.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const tools = (listRes?.result as { tools: Array<{ name: string }> }).tools;
     expect(tools.map((t) => t.name)).toEqual([
       'list_conversations',
       'get_recent_messages',
       'get_message_context',
+      'search_messages',
+      'get_channel_coverage',
     ]);
 
-    // list_conversations
     const convCall = await server.handleMessage({
       jsonrpc: '2.0',
       id: 3,
@@ -76,12 +95,15 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
       params: { name: 'list_conversations', arguments: { platform: 'discord', limit: 10 } },
     });
     const convText = (convCall?.result as { content: Array<{ text: string }> }).content[0]!.text;
-    const convData = JSON.parse(convText) as { count: number; conversations: Array<{ conversationKey: string }>; note: string };
+    const convData = JSON.parse(convText) as {
+      count: number;
+      conversations: Array<{ conversationKey: string }>;
+      note: string;
+    };
     expect(convData.count).toBe(1);
     expect(convData.conversations[0]?.conversationKey).toBe('discord:channel:dm-42');
     expect(convData.note).toContain('自動送信は禁止');
 
-    // get_recent_messages
     const recentCall = await server.handleMessage({
       jsonrpc: '2.0',
       id: 4,
@@ -93,7 +115,6 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
     ) as { messages: NormalizedMessageEvent[] };
     expect(recentData.messages.map((m) => m.message.id)).toEqual(['m2', 'm3']);
 
-    // get_message_context
     const ctxCall = await server.handleMessage({
       jsonrpc: '2.0',
       id: 5,
@@ -113,6 +134,163 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
     expect(ctxData.target?.message.id).toBe('m2');
     expect(ctxData.before.map((m) => m.message.id)).toEqual(['m1']);
     expect(ctxData.after.map((m) => m.message.id)).toEqual(['m3']);
+  });
+
+  it('Phase 2: SqliteHistoryStore 直接読取プロバイダで search_messages・get_message_context(欠損→around補完/参照解決)・get_channel_coverage が動作すること', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osb-mcp-sqlite-'));
+    const dbPath = join(dir, 'bridge.sqlite');
+    const writer = new SqliteHistoryStore({ dbPath });
+    const reader = new SqliteHistoryStore({ dbPath, readOnly: true });
+
+    try {
+      const baseMs = Date.parse('2026-11-24T12:00:00.000Z');
+      const sf1 = timestampMsToSnowflake(baseMs + 10_000);
+      const sf2 = timestampMsToSnowflake(baseMs + 20_000);
+      const sf3 = timestampMsToSnowflake(baseMs + 30_000);
+
+      // 検索結果単発として sf2 を格納（前後未取得）
+      writer.ingestBatch({
+        events: [
+          makeEvent(sf2, '重要案件の予算を確定しました', '2026-11-24T12:00:20.000Z', 'discord:channel:ch-biz', {
+            scope: 'guild',
+            guild: { id: 'g-biz', name: '経営サーバー' },
+            channel: { id: 'ch-biz', name: '予算', parentId: null },
+            deliveryMode: 'search',
+            eventType: 'search_result',
+            message: {
+              captureOrigin: 'rest_search',
+              jumpUrl: `https://discord.com/channels/g-biz/ch-biz/${sf2}`,
+              referenceType: 'reply',
+              replyTo: {
+                messageId: sf1,
+                channelId: 'ch-biz',
+                guildId: 'g-biz',
+                authorId: 'u-bob',
+                authorName: 'ボブ',
+                contentPreview: '予算どうなりましたか？',
+                timestamp: '2026-11-24T12:00:10.000Z',
+                jumpUrl: `https://discord.com/channels/g-biz/ch-biz/${sf1}`,
+              },
+            },
+          }),
+        ],
+      });
+
+      const server = new McpHistoryServer(createSqliteDataProvider(reader));
+
+      // 1) search_messages (FTS5)
+      const searchCall = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 20,
+        method: 'tools/call',
+        params: { name: 'search_messages', arguments: { query: '重要案件', guildName: '経営' } },
+      });
+      const searchData = JSON.parse(
+        (searchCall?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as {
+        note: string;
+        queryMeta: { mode: string; totalMatched: number };
+        results: Array<{ message: { id: string } }>;
+        coverageNotice: { disclaimer: string };
+      };
+      expect(searchData.note).toContain('自動送信は禁止');
+      expect(searchData.queryMeta.mode).toBe('fts5_trigram');
+      expect(searchData.results.map((r) => r.message.id)).toEqual([sf2]);
+      expect(searchData.coverageNotice.disclaimer).toContain('受動記録済み');
+
+      // 2) get_message_context（検索単発なので前後ギャップあり＋suggestedJumpUrl 返却）
+      const ctxBeforeCall = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'get_message_context', arguments: { channelId: 'ch-biz', messageId: sf2, before: 1, after: 1 } },
+      });
+      const ctxBefore = JSON.parse(
+        (ctxBeforeCall?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as {
+        coverage: { hasBeforeGap: boolean; hasAfterGap: boolean; suggestedJumpUrl: string | null };
+        resolvedReferences: { replyTarget: { foundInLocalDb: boolean; jumpUrl: string | null } };
+      };
+      expect(ctxBefore.coverage.hasBeforeGap).toBe(true);
+      expect(ctxBefore.coverage.hasAfterGap).toBe(true);
+      expect(ctxBefore.coverage.suggestedJumpUrl).toBe(`https://discord.com/channels/g-biz/ch-biz/${sf2}`);
+      expect(ctxBefore.resolvedReferences.replyTarget.foundInLocalDb).toBe(false);
+
+      // 3) around 取得を反映 → 再照会で欠損解消・リプライ元も DB 解決済みに変化
+      writer.ingestBatch({
+        events: [
+          makeEvent(sf1, '予算どうなりましたか？', '2026-11-24T12:00:10.000Z', 'discord:channel:ch-biz', {
+            scope: 'guild',
+            guild: { id: 'g-biz', name: '経営サーバー' },
+            channel: { id: 'ch-biz', name: '予算', parentId: null },
+            deliveryMode: 'backfill',
+            eventType: 'history_message',
+            message: { jumpUrl: `https://discord.com/channels/g-biz/ch-biz/${sf1}` },
+          }),
+          makeEvent(sf3, '了解しました！', '2026-11-24T12:00:30.000Z', 'discord:channel:ch-biz', {
+            scope: 'guild',
+            guild: { id: 'g-biz', name: '経営サーバー' },
+            channel: { id: 'ch-biz', name: '予算', parentId: null },
+            deliveryMode: 'backfill',
+            eventType: 'history_message',
+            message: { jumpUrl: `https://discord.com/channels/g-biz/ch-biz/${sf3}` },
+          }),
+        ],
+        coverageObservations: [
+          {
+            schemaVersion: SCHEMA_VERSION,
+            platform: 'discord',
+            conversationKey: 'discord:channel:ch-biz',
+            queryKind: 'around',
+            anchorMessageId: sf2,
+            requestedLimit: 50,
+            returnedCount: 3,
+            oldestMessageId: sf1,
+            newestMessageId: sf3,
+            observedAt: '2026-11-24T12:05:00.000Z',
+          },
+        ],
+      });
+
+      const ctxAfterCall = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 22,
+        method: 'tools/call',
+        params: { name: 'get_message_context', arguments: { channelId: 'ch-biz', messageId: sf2, before: 1, after: 1 } },
+      });
+      const ctxAfter = JSON.parse(
+        (ctxAfterCall?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as {
+        before: NormalizedMessageEvent[];
+        after: NormalizedMessageEvent[];
+        coverage: { hasBeforeGap: boolean; hasAfterGap: boolean; suggestedJumpUrl: string | null };
+        resolvedReferences: { replyTarget: { foundInLocalDb: boolean } };
+      };
+      expect(ctxAfter.before.map((m) => m.message.id)).toEqual([sf1]);
+      expect(ctxAfter.after.map((m) => m.message.id)).toEqual([sf3]);
+      expect(ctxAfter.coverage.hasBeforeGap).toBe(false);
+      expect(ctxAfter.coverage.hasAfterGap).toBe(false);
+      expect(ctxAfter.coverage.suggestedJumpUrl).toBeNull();
+      expect(ctxAfter.resolvedReferences.replyTarget.foundInLocalDb).toBe(true);
+
+      // 4) get_channel_coverage
+      const covCall = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 23,
+        method: 'tools/call',
+        params: { name: 'get_channel_coverage', arguments: { channelId: 'ch-biz' } },
+      });
+      const covData = JSON.parse(
+        (covCall?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as { messageCount: number; coverageIntervals: unknown[]; channelJumpUrl: string };
+      expect(covData.messageCount).toBe(3);
+      expect(covData.coverageIntervals).toHaveLength(1);
+      expect(covData.channelJumpUrl).toBe('https://discord.com/channels/g-biz/ch-biz');
+    } finally {
+      reader.close(false);
+      writer.close(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('stdio ストリーム上で改行区切り JSON-RPC 2.0 応答を返せること', async () => {

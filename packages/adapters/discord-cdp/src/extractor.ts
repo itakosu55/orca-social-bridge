@@ -1,13 +1,20 @@
 // Discord の WebSocket ペイロードおよび REST レスポンスから
-// 非機密なメッセージ・転送スナップショット・添付メタ・ディレクトリ・selfUserId を安全に抽出するモジュール
+// 非機密なメッセージ・リプライ・転送スナップショット・添付メタ・削除・ディレクトリ・selfUserId を安全に抽出するモジュール
 
 import {
+  buildDiscordJumpUrl,
+  isSnowflakeId,
   safeTruncate,
   sanitizeAttachmentMeta,
+  sanitizeEmbedSummaries,
   sanitizeUrl,
   type AttachmentMeta,
   type ForwardEmbedSummary,
   type ForwardSnapshot,
+  type MessageCaptureOrigin,
+  type MessagePresentFields,
+  type MessageReferenceType,
+  type MessageReplyRef,
 } from '@orca-social-bridge/core';
 
 const DISCORD_API_HOSTS = new Set([
@@ -19,8 +26,9 @@ const DISCORD_API_HOSTS = new Set([
 
 const LOCAL_MOCK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
-const CHANNEL_MESSAGES_PATH_PATTERN = /^\/api\/(?:v\d+\/)?channels\/([^/]+)\/messages(?:\/[^/]+)?$/i;
+const CHANNEL_MESSAGES_PATH_PATTERN = /^\/api\/(?:v\d+\/)?channels\/([^/]+)\/messages(?:\/([^/]+))?$/i;
 const GUILD_SEARCH_PATH_PATTERN = /^\/api\/(?:v\d+\/)?guilds\/([^/]+)\/messages\/search$/i;
+const CHANNEL_SEARCH_PATH_PATTERN = /^\/api\/(?:v\d+\/)?channels\/([^/]+)\/messages\/search$/i;
 const CHANNEL_META_PATH_PATTERN = /^\/api\/(?:v\d+\/)?channels\/([^/]+)\/?$/i;
 const GUILD_CHANNELS_PATH_PATTERN = /^\/api\/(?:v\d+\/)?guilds\/([^/]+)\/channels\/?$/i;
 const GUILD_THREADS_PATH_PATTERN = /^\/api\/(?:v\d+\/)?guilds\/([^/]+)\/threads\/[^/]+\/?$/i;
@@ -86,18 +94,42 @@ export interface DiscordCapturedMessage {
   attachments: AttachmentMeta[];
   attachmentCount: number;
   embedCount: number;
+  embeds: ForwardEmbedSummary[];
+  referenceType: MessageReferenceType | null;
+  replyTo: MessageReplyRef | null;
+  partialUpdate: boolean;
+  presentFields: MessagePresentFields;
   timestamp: string | null;
+  editedTimestamp: string | null;
+  isDeleted?: boolean;
+  captureOrigin?: MessageCaptureOrigin;
   source: 'WS' | 'REST';
   eventType: string;
   capturedAt: string;
-  jumpUrl: string;
+  jumpUrl: string | null;
+}
+
+export interface DiscordMessageDeletion {
+  eventType: 'MESSAGE_DELETE' | 'MESSAGE_DELETE_BULK';
+  channelId: string;
+  guildId: string | null;
+  messageIds: string[];
+  deletedAt: string;
+}
+
+export interface DiscordMessagesQueryParams {
+  before: string | null;
+  after: string | null;
+  around: string | null;
+  limit: number;
 }
 
 export interface RestUrlMatch {
   matched: boolean;
-  kind: 'channel_messages' | 'guild_search' | null;
+  kind: 'channel_messages' | 'channel_message_single' | 'guild_search' | 'channel_search' | null;
   channelIdFromUrl: string | null;
   guildIdFromUrl: string | null;
+  queryParams?: DiscordMessagesQueryParams;
 }
 
 export interface MetaRestUrlMatch {
@@ -107,13 +139,22 @@ export interface MetaRestUrlMatch {
   guildIdFromUrl: string | null;
 }
 
+export interface GatewaySessionSignal {
+  kind: 'ready' | 'resumed' | 'heartbeat_ack';
+  at: string;
+}
+
 export interface GatewayExtractionResult {
   op: number | null;
   eventType: string | null;
   seq: number | null;
-  /** READY の d.user.id のみを受動抽出（email / phone / token 等は一切保持しない） */
+  /** READY の d.user.id のみを受動抽出（email / phone / token / session_id 等は一切保持しない） */
   selfUserId: string | null;
   messages: DiscordCapturedMessage[];
+  /** リプライ内 referenced_message から抽出した参照元スタブ（カバレッジ対象外・Webhook 対象外） */
+  referencedMessages: DiscordCapturedMessage[];
+  deletions: DiscordMessageDeletion[];
+  sessionSignal: GatewaySessionSignal | null;
   guilds: SafeGuildInfo[];
   channels: SafeChannelInfo[];
   dmCandidateChannelIds: string[];
@@ -129,6 +170,19 @@ function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
+function parseSnowflakeParam(value: string | null): string | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  return isSnowflakeId(trimmed) ? trimmed : null;
+}
+
+function parseLimitParam(value: string | null): number {
+  if (!value) return 50;
+  const num = Number(value.trim());
+  if (!Number.isInteger(num) || num < 1) return 50;
+  return Math.min(num, 100);
+}
+
 export function matchDiscordMessageRestUrl(rawUrl: string): RestUrlMatch {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0) {
     return { matched: false, kind: null, channelIdFromUrl: null, guildIdFromUrl: null };
@@ -138,15 +192,43 @@ export function matchDiscordMessageRestUrl(rawUrl: string): RestUrlMatch {
     if (!isAllowedDiscordOrMockHost(url.hostname)) {
       return { matched: false, kind: null, channelIdFromUrl: null, guildIdFromUrl: null };
     }
+
+    // DM・単一チャンネル検索（/channels/{id}/messages/search）は /messages/{id} より先に判定
+    const channelSearchMatch = CHANNEL_SEARCH_PATH_PATTERN.exec(url.pathname);
+    if (channelSearchMatch) {
+      return {
+        matched: true,
+        kind: 'channel_search',
+        channelIdFromUrl: channelSearchMatch[1] ?? null,
+        guildIdFromUrl: null,
+      };
+    }
+
     const channelMatch = CHANNEL_MESSAGES_PATH_PATTERN.exec(url.pathname);
     if (channelMatch) {
+      const messageIdSegment = channelMatch[2] ?? null;
+      if (messageIdSegment) {
+        return {
+          matched: true,
+          kind: 'channel_message_single',
+          channelIdFromUrl: channelMatch[1] ?? null,
+          guildIdFromUrl: null,
+        };
+      }
       return {
         matched: true,
         kind: 'channel_messages',
         channelIdFromUrl: channelMatch[1] ?? null,
         guildIdFromUrl: null,
+        queryParams: {
+          before: parseSnowflakeParam(url.searchParams.get('before')),
+          after: parseSnowflakeParam(url.searchParams.get('after')),
+          around: parseSnowflakeParam(url.searchParams.get('around')),
+          limit: parseLimitParam(url.searchParams.get('limit')),
+        },
       };
     }
+
     const searchMatch = GUILD_SEARCH_PATH_PATTERN.exec(url.pathname);
     if (searchMatch) {
       return {
@@ -343,9 +425,6 @@ function collectGuildAndNestedChannels(
   }
 }
 
-/**
- * 添付配列から安全なメタ情報のみホワイトリスト抽出する（url / proxy_url は除外）。
- */
 function extractSafeAttachments(rawAttachments: unknown): AttachmentMeta[] {
   if (!Array.isArray(rawAttachments)) return [];
   const result: AttachmentMeta[] = [];
@@ -358,32 +437,46 @@ function extractSafeAttachments(rawAttachments: unknown): AttachmentMeta[] {
   return result;
 }
 
-/**
- * Embed 配列から安全な要約（title / description / サニタイズ済み url）を抽出する。
- */
 function extractSafeEmbedSummaries(rawEmbeds: unknown): ForwardEmbedSummary[] {
-  if (!Array.isArray(rawEmbeds)) return [];
-  const result: ForwardEmbedSummary[] = [];
-  for (const item of rawEmbeds.slice(0, 10)) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Record<string, unknown>;
-    const title = typeof obj.title === 'string' && obj.title.trim() ? safeTruncate(obj.title.trim(), 200) : null;
-    const description =
-      typeof obj.description === 'string' && obj.description.trim()
-        ? safeTruncate(obj.description.trim(), 500)
-        : null;
-    const url = typeof obj.url === 'string' && obj.url.trim() ? sanitizeUrl(obj.url.trim()) : null;
-    if (title || description || url) {
-      result.push({ title, description, url });
-    }
-  }
-  return result;
+  return sanitizeEmbedSummaries(rawEmbeds);
+}
+
+function formatAuthorDisplayName(authorRaw: Record<string, unknown> | null): {
+  authorId: string | null;
+  authorName: string;
+  authorIsBot: boolean;
+  hasAuthor: boolean;
+} {
+  const authorId = nonEmptyString(authorRaw?.id);
+  const globalName =
+    typeof authorRaw?.global_name === 'string' && authorRaw.global_name.trim()
+      ? authorRaw.global_name.trim()
+      : null;
+  const username =
+    typeof authorRaw?.username === 'string' && authorRaw.username.trim()
+      ? authorRaw.username.trim()
+      : null;
+  const hasAuthor = Boolean(authorRaw && (authorId || globalName || username));
+  const authorName =
+    globalName && username && globalName !== username
+      ? `${globalName} (@${username})`
+      : globalName ?? username ?? (authorId ? `user:${authorId}` : '(不明な送信者)');
+
+  return {
+    authorId,
+    authorName: safeTruncate(authorName, 120),
+    authorIsBot: Boolean(authorRaw?.bot),
+    hasAuthor,
+  };
 }
 
 /**
  * Discord の message_snapshots（転送メッセージ）から安全なスナップショット一覧を抽出する。
  */
-function extractForwardSnapshots(rawObj: Record<string, unknown>): ForwardSnapshot[] {
+function extractForwardSnapshots(
+  rawObj: Record<string, unknown>,
+  fallbackScope: 'guild' | 'dm' | 'unknown',
+): ForwardSnapshot[] {
   const rawSnapshots = rawObj.message_snapshots;
   if (!Array.isArray(rawSnapshots) || rawSnapshots.length === 0) {
     return [];
@@ -396,6 +489,15 @@ function extractForwardSnapshots(rawObj: Record<string, unknown>): ForwardSnapsh
   const sourceChannelId = nonEmptyString(refObj?.channel_id);
   const sourceGuildId = nonEmptyString(refObj?.guild_id);
   const sourceMessageId = nonEmptyString(refObj?.message_id);
+  const sourceJumpUrl =
+    sourceChannelId && sourceMessageId
+      ? buildDiscordJumpUrl({
+          guildId: sourceGuildId,
+          scope: sourceGuildId ? 'guild' : fallbackScope === 'dm' && !sourceGuildId ? 'dm' : null,
+          channelId: sourceChannelId,
+          messageId: sourceMessageId,
+        })
+      : null;
 
   const forwards: ForwardSnapshot[] = [];
   for (const snap of rawSnapshots.slice(0, 10)) {
@@ -419,14 +521,74 @@ function extractForwardSnapshots(rawObj: Record<string, unknown>): ForwardSnapsh
       sourceChannelId,
       sourceGuildId,
       sourceMessageId,
+      sourceJumpUrl,
     });
   }
   return forwards;
 }
 
 /**
- * メッセージ本文や mentions 配列からメンション対象ユーザー ID を重複なく収集する。
+ * リプライ参照（message_reference + referenced_message）を構造化抽出する。
  */
+function extractReplyReference(
+  rawObj: Record<string, unknown>,
+  ctx: { channelId: string; guildId: string | null; scope: 'guild' | 'dm' | 'unknown' },
+): { referenceType: MessageReferenceType | null; replyTo: MessageReplyRef | null; repliedToUserId: string | null } {
+  const refObj =
+    rawObj.message_reference && typeof rawObj.message_reference === 'object'
+      ? (rawObj.message_reference as Record<string, unknown>)
+      : null;
+  const refTypeNum = typeof refObj?.type === 'number' ? refObj.type : 0;
+  const hasSnapshots = Array.isArray(rawObj.message_snapshots) && rawObj.message_snapshots.length > 0;
+
+  if (refTypeNum === 1 || hasSnapshots) {
+    return { referenceType: 'forward', replyTo: null, repliedToUserId: null };
+  }
+
+  const refMsg =
+    rawObj.referenced_message && typeof rawObj.referenced_message === 'object'
+      ? (rawObj.referenced_message as Record<string, unknown>)
+      : null;
+
+  const targetMessageId = nonEmptyString(refObj?.message_id) ?? nonEmptyString(refMsg?.id);
+  if (!targetMessageId) {
+    return { referenceType: null, replyTo: null, repliedToUserId: null };
+  }
+
+  const targetChannelId = nonEmptyString(refObj?.channel_id) ?? nonEmptyString(refMsg?.channel_id) ?? ctx.channelId;
+  const targetGuildId = nonEmptyString(refObj?.guild_id) ?? nonEmptyString(refMsg?.guild_id) ?? ctx.guildId;
+  const refAuthorRaw =
+    refMsg?.author && typeof refMsg.author === 'object'
+      ? (refMsg.author as Record<string, unknown>)
+      : null;
+  const refAuthor = formatAuthorDisplayName(refAuthorRaw);
+  const rawPreview = typeof refMsg?.content === 'string' && refMsg.content.trim().length > 0
+    ? safeTruncate(refMsg.content.trim(), 300)
+    : null;
+  const targetTimestamp = nonEmptyString(refMsg?.timestamp);
+  const jumpUrl = buildDiscordJumpUrl({
+    guildId: targetGuildId,
+    scope: targetGuildId ? 'guild' : ctx.scope,
+    channelId: targetChannelId,
+    messageId: targetMessageId,
+  });
+
+  return {
+    referenceType: 'reply',
+    repliedToUserId: refAuthor.authorId,
+    replyTo: {
+      messageId: targetMessageId,
+      channelId: targetChannelId,
+      guildId: targetGuildId,
+      authorId: refAuthor.authorId,
+      authorName: refAuthor.hasAuthor ? refAuthor.authorName : null,
+      contentPreview: rawPreview,
+      timestamp: targetTimestamp,
+      jumpUrl,
+    },
+  };
+}
+
 function extractMentionedUserIds(obj: Record<string, unknown>, rawContent: string): string[] {
   const ids = new Set<string>();
   if (Array.isArray(obj.mentions)) {
@@ -440,7 +602,6 @@ function extractMentionedUserIds(obj: Record<string, unknown>, rawContent: strin
     }
   }
 
-  // 本文中の <@123456> / <@!123456> も補完的に抽出
   const pattern = /<@!?(\d{5,30})>/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(rawContent)) !== null) {
@@ -449,9 +610,6 @@ function extractMentionedUserIds(obj: Record<string, unknown>, rawContent: strin
   return [...ids];
 }
 
-/**
- * selfUserId を踏まえて isSelf と mentionsSelf を算出する。
- */
 export function computeSelfFlags(
   msg: Pick<DiscordCapturedMessage, 'authorId' | 'mentionedUserIds' | 'repliedToUserId'>,
   selfUserId: string | null,
@@ -469,6 +627,7 @@ export function computeSelfFlags(
 export interface NormalizeMessageMeta {
   source: 'WS' | 'REST';
   eventType: string;
+  captureOrigin?: MessageCaptureOrigin;
   fallbackChannelId?: string | null;
   fallbackGuildId?: string | null;
   fallbackScope?: 'guild' | 'dm' | 'unknown' | null;
@@ -482,6 +641,8 @@ export interface NormalizeMessageMeta {
 
 /**
  * Discord メッセージオブジェクトから安全なフィールドだけをホワイトリスト抽出する。
+ * 部分 MESSAGE_UPDATE（Embed 展開等で content が欠落）時に既存本文を破壊しないよう、
+ * presentFields と partialUpdate を厳密に付与し、ダミー文字列は本文へ合成しない。
  */
 export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta): DiscordCapturedMessage | null {
   if (!raw || typeof raw !== 'object') {
@@ -496,19 +657,7 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
   }
 
   const authorRaw = obj.author && typeof obj.author === 'object' ? (obj.author as Record<string, unknown>) : null;
-  const authorId = nonEmptyString(authorRaw?.id);
-  const globalName =
-    typeof authorRaw?.global_name === 'string' && authorRaw.global_name.trim()
-      ? authorRaw.global_name.trim()
-      : null;
-  const username =
-    typeof authorRaw?.username === 'string' && authorRaw.username.trim()
-      ? authorRaw.username.trim()
-      : null;
-  const authorName =
-    globalName && username && globalName !== username
-      ? `${globalName} (@${username})`
-      : globalName ?? username ?? (authorId ? `user:${authorId}` : '(不明な送信者)');
+  const author = formatAuthorDisplayName(authorRaw);
 
   const guildId = nonEmptyString(obj.guild_id) ?? meta.fallbackGuildId ?? null;
   const scope: 'guild' | 'dm' | 'unknown' = guildId
@@ -517,40 +666,37 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
       ? 'dm'
       : 'unknown';
 
-  const attachments = extractSafeAttachments(obj.attachments);
-  const attachmentCount = Array.isArray(obj.attachments) ? obj.attachments.length : attachments.length;
-  const embedCount = Array.isArray(obj.embeds) ? obj.embeds.length : 0;
-  const forwards = extractForwardSnapshots(obj);
+  const hasContent = typeof obj.content === 'string';
+  const hasAttachments = Array.isArray(obj.attachments);
+  const hasEmbeds = Array.isArray(obj.embeds);
+  const hasForwards = Array.isArray(obj.message_snapshots);
+  const partialUpdate = meta.eventType === 'MESSAGE_UPDATE' && !hasContent;
 
-  const rawContent = typeof obj.content === 'string' ? obj.content : '';
+  const attachments = extractSafeAttachments(obj.attachments);
+  const attachmentCount = hasAttachments ? (obj.attachments as unknown[]).length : attachments.length;
+  const embeds = extractSafeEmbedSummaries(obj.embeds);
+  const embedCount = hasEmbeds ? (obj.embeds as unknown[]).length : embeds.length;
+  const forwards = extractForwardSnapshots(obj, scope);
+
+  const rawContent = hasContent ? (obj.content as string) : '';
   const mentionedUserIds = extractMentionedUserIds(obj, rawContent);
 
-  const refMsg =
-    obj.referenced_message && typeof obj.referenced_message === 'object'
-      ? (obj.referenced_message as Record<string, unknown>)
-      : null;
-  const refAuthor =
-    refMsg?.author && typeof refMsg.author === 'object'
-      ? (refMsg.author as Record<string, unknown>)
-      : null;
-  const repliedToUserId = nonEmptyString(refAuthor?.id);
+  const { referenceType, replyTo, repliedToUserId } = extractReplyReference(obj, {
+    channelId,
+    guildId,
+    scope,
+  });
 
   const { isSelf, mentionsSelf } = computeSelfFlags(
-    { authorId, mentionedUserIds, repliedToUserId },
+    { authorId: author.authorId, mentionedUserIds, repliedToUserId },
     meta.selfUserId ?? null,
   );
 
-  let displayContent = safeTruncate(rawContent, 1500);
-  if (!displayContent) {
-    const parts: string[] = [];
-    if (forwards.length > 0) parts.push(`転送メッセージ ${forwards.length} 件`);
-    if (attachmentCount > 0) parts.push(`添付ファイル ${attachmentCount} 件`);
-    if (embedCount > 0) parts.push(`埋め込み ${embedCount} 件`);
-    displayContent = parts.length > 0 ? `[${parts.join(' / ')}]` : '(本文なし)';
-  }
-
-  const timestamp = nonEmptyString(obj.timestamp) ?? nonEmptyString(obj.edited_timestamp);
-  const jumpUrl = `https://discord.com/channels/${guildId ?? '@me'}/${channelId}/${id}`;
+  // 本文は実際のテキストのみ保持（"(本文なし)" 等の合成文字列は FTS5・部分更新保護のため入れない）
+  const content = hasContent ? safeTruncate(rawContent, 2000) : '';
+  const timestamp = nonEmptyString(obj.timestamp);
+  const editedTimestamp = nonEmptyString(obj.edited_timestamp);
+  const jumpUrl = buildDiscordJumpUrl({ guildId, scope, channelId, messageId: id });
 
   return {
     id,
@@ -561,19 +707,32 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
     channelName: typeof meta.channelName === 'string' && meta.channelName ? safeTruncate(meta.channelName, 80) : null,
     scope,
     isDm: scope === 'dm',
-    authorId,
-    authorName: safeTruncate(authorName, 120),
-    authorIsBot: Boolean(authorRaw?.bot),
+    authorId: author.authorId,
+    authorName: author.authorName,
+    authorIsBot: author.authorIsBot,
     isSelf,
     mentionsSelf,
     mentionedUserIds,
     repliedToUserId,
-    content: displayContent,
+    content,
     forwards,
     attachments,
     attachmentCount,
     embedCount,
+    embeds,
+    referenceType,
+    replyTo,
+    partialUpdate,
+    presentFields: {
+      content: hasContent,
+      author: author.hasAuthor,
+      attachments: hasAttachments,
+      embeds: hasEmbeds,
+      forwards: hasForwards,
+    },
     timestamp,
+    editedTimestamp,
+    captureOrigin: meta.captureOrigin,
     source: meta.source,
     eventType: meta.eventType,
     capturedAt: meta.capturedAt ?? new Date().toISOString(),
@@ -582,7 +741,36 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
 }
 
 /**
- * Discord Gateway JSON ペイロードからメッセージ・ディレクトリ・selfUserId を安全に抽出する。
+ * メッセージ内の referenced_message（リプライ元）が存在すれば参照元スタブとして抽出する。
+ * カバレッジ対象外・Webhook 通知対象外でローカル DB 検索／文脈取得に活かす。
+ */
+function extractEmbeddedReferencedMessage(
+  raw: unknown,
+  parentMeta: NormalizeMessageMeta,
+  parentResolved: { channelId: string; guildId: string | null; scope: 'guild' | 'dm' | 'unknown' },
+): DiscordCapturedMessage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const refMsg = obj.referenced_message;
+  if (!refMsg || typeof refMsg !== 'object') return null;
+
+  return normalizeDiscordMessage(refMsg, {
+    source: 'REST',
+    eventType: 'REST_MESSAGES',
+    captureOrigin: 'referenced_stub',
+    fallbackChannelId: parentResolved.channelId,
+    fallbackGuildId: parentResolved.guildId,
+    fallbackScope: parentResolved.scope,
+    guildName: parentMeta.guildName,
+    channelName: parentMeta.channelName,
+    parentChannelId: parentMeta.parentChannelId,
+    selfUserId: parentMeta.selfUserId,
+    capturedAt: parentMeta.capturedAt,
+  });
+}
+
+/**
+ * Discord Gateway JSON ペイロードからメッセージ・削除・セッションシグナル・ディレクトリ・selfUserId を安全に抽出する。
  * READY イベントの session_id / token / email / phone 等の機密項目は絶対に読み取らない。
  */
 export function extractFromGatewayPayload(
@@ -600,6 +788,9 @@ export function extractFromGatewayPayload(
     seq: null,
     selfUserId: null,
     messages: [],
+    referencedMessages: [],
+    deletions: [],
+    sessionSignal: null,
     guilds,
     channels,
     dmCandidateChannelIds,
@@ -638,13 +829,24 @@ export function extractFromGatewayPayload(
       if (threadInfo) channels.push(threadInfo);
     }
 
-    const msg = normalizeDiscordMessage(data, {
+    const msgMeta: NormalizeMessageMeta = {
       source: 'WS',
       eventType,
+      captureOrigin: eventType === 'MESSAGE_UPDATE' ? 'ws_update' : 'ws_create',
       fallbackScope: eventType === 'MESSAGE_CREATE' && !rawGuildId ? 'dm' : null,
       selfUserId: meta.selfUserId ?? null,
       capturedAt,
-    });
+    };
+    const msg = normalizeDiscordMessage(data, msgMeta);
+    const referencedMessages: DiscordCapturedMessage[] = [];
+    if (msg) {
+      const refStub = extractEmbeddedReferencedMessage(data, msgMeta, {
+        channelId: msg.channelId,
+        guildId: msg.guildId,
+        scope: msg.scope,
+      });
+      if (refStub) referencedMessages.push(refStub);
+    }
 
     return {
       op,
@@ -652,12 +854,56 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId: null,
       messages: msg ? [msg] : [],
+      referencedMessages,
+      deletions: [],
+      sessionSignal: null,
       guilds,
       channels,
       dmCandidateChannelIds,
       summaryNote: msg
         ? `WS ${eventType}: ch=${msg.channelId} (${msg.scope === 'dm' ? 'DM' : msg.guildId ? `guild=${msg.guildId}` : 'Guild未特定'})`
         : null,
+    };
+  }
+
+  // MESSAGE_DELETE / MESSAGE_DELETE_BULK
+  if (op === 0 && (eventType === 'MESSAGE_DELETE' || eventType === 'MESSAGE_DELETE_BULK') && data && typeof data === 'object') {
+    const delObj = data as Record<string, unknown>;
+    const channelId = nonEmptyString(delObj.channel_id);
+    const guildId = nonEmptyString(delObj.guild_id);
+    const ids: string[] = [];
+
+    if (eventType === 'MESSAGE_DELETE') {
+      const id = nonEmptyString(delObj.id);
+      if (id) ids.push(id);
+    } else if (Array.isArray(delObj.ids)) {
+      for (const rawId of delObj.ids.slice(0, 500)) {
+        const id = nonEmptyString(rawId);
+        if (id && !ids.includes(id)) ids.push(id);
+      }
+    }
+
+    const deletions: DiscordMessageDeletion[] =
+      channelId && ids.length > 0
+        ? [{ eventType, channelId, guildId, messageIds: ids, deletedAt: capturedAt }]
+        : [];
+
+    return {
+      op,
+      eventType,
+      seq,
+      selfUserId: null,
+      messages: [],
+      referencedMessages: [],
+      deletions,
+      sessionSignal: null,
+      guilds,
+      channels,
+      dmCandidateChannelIds,
+      summaryNote:
+        deletions.length > 0
+          ? `WS ${eventType}: ch=${channelId} (${ids.length} 件削除)`
+          : null,
     };
   }
 
@@ -668,7 +914,7 @@ export function extractFromGatewayPayload(
       readyData.user && typeof readyData.user === 'object'
         ? (readyData.user as Record<string, unknown>)
         : null;
-    // ユーザーIDのみを受動取得（email / phone / global_name / session_id 等は取得しない）
+    // ユーザーIDのみを受動取得（email / phone / global_name / session_id 等は一切取得しない）
     const selfUserId = nonEmptyString(rawUser?.id);
 
     const rawGuilds = Array.isArray(readyData.guilds) ? readyData.guilds : [];
@@ -688,10 +934,30 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId,
       messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: { kind: 'ready', at: capturedAt },
       guilds,
       channels,
       dmCandidateChannelIds,
       summaryNote: `Gateway READY 受信 (guilds=${rawGuilds.length}, private_channels=${rawPrivateChannels.length}${selfUserId ? ', selfUserId取得済' : ''})`,
+    };
+  }
+
+  if (op === 0 && eventType === 'RESUMED') {
+    return {
+      op,
+      eventType,
+      seq,
+      selfUserId: null,
+      messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: { kind: 'resumed', at: capturedAt },
+      guilds,
+      channels,
+      dmCandidateChannelIds,
+      summaryNote: 'Gateway RESUMED 受信（オンライン観測を継続）',
     };
   }
 
@@ -707,6 +973,9 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId: null,
       messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: null,
       guilds,
       channels,
       dmCandidateChannelIds,
@@ -722,6 +991,9 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId: null,
       messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: null,
       guilds,
       channels,
       dmCandidateChannelIds,
@@ -759,6 +1031,9 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId: null,
       messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: null,
       guilds,
       channels,
       dmCandidateChannelIds,
@@ -791,6 +1066,9 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId: null,
       messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: null,
       guilds,
       channels,
       dmCandidateChannelIds,
@@ -816,6 +1094,9 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId: null,
       messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: null,
       guilds,
       channels,
       dmCandidateChannelIds,
@@ -832,10 +1113,30 @@ export function extractFromGatewayPayload(
       seq,
       selfUserId: null,
       messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: null,
       guilds,
       channels,
       dmCandidateChannelIds,
       summaryNote: heartbeat ? `Gateway HELLO 受信 (heartbeat=${heartbeat}ms)` : 'Gateway HELLO 受信',
+    };
+  }
+
+  if (op === 11) {
+    return {
+      op,
+      eventType: 'HEARTBEAT_ACK',
+      seq,
+      selfUserId: null,
+      messages: [],
+      referencedMessages: [],
+      deletions: [],
+      sessionSignal: { kind: 'heartbeat_ack', at: capturedAt },
+      guilds,
+      channels,
+      dmCandidateChannelIds,
+      summaryNote: null,
     };
   }
 
@@ -845,6 +1146,9 @@ export function extractFromGatewayPayload(
     seq,
     selfUserId: null,
     messages: [],
+    referencedMessages: [],
+    deletions: [],
+    sessionSignal: null,
     guilds,
     channels,
     dmCandidateChannelIds,
@@ -852,35 +1156,43 @@ export function extractFromGatewayPayload(
   };
 }
 
-export function extractMessagesFromRestBody(
+export interface ExtractRestMessagesResult {
+  messages: DiscordCapturedMessage[];
+  referencedMessages: DiscordCapturedMessage[];
+  isArrayResponse: boolean;
+}
+
+export function extractMessagesFromRestBodyDetailed(
   bodyText: string,
   meta: {
     channelIdFromUrl?: string | null;
     guildIdFromUrl?: string | null;
     fallbackScope?: 'guild' | 'dm' | 'unknown' | null;
     isDm?: boolean;
+    isSearchResult?: boolean;
     guildName?: string | null;
     channelName?: string | null;
     parentChannelId?: string | null;
     selfUserId?: string | null;
     capturedAt?: string;
   } = {},
-): DiscordCapturedMessage[] {
+): ExtractRestMessagesResult {
   if (typeof bodyText !== 'string' || bodyText.trim().length === 0) {
-    return [];
+    return { messages: [], referencedMessages: [], isArrayResponse: false };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(bodyText);
   } catch {
-    return [];
+    return { messages: [], referencedMessages: [], isArrayResponse: false };
   }
 
   const capturedAt = meta.capturedAt ?? new Date().toISOString();
   const baseMeta: NormalizeMessageMeta = {
     source: 'REST',
-    eventType: 'REST_MESSAGES',
+    eventType: meta.isSearchResult ? 'REST_SEARCH' : 'REST_MESSAGES',
+    captureOrigin: meta.isSearchResult ? 'rest_search' : 'rest_history',
     fallbackChannelId: meta.channelIdFromUrl ?? null,
     fallbackGuildId: meta.guildIdFromUrl ?? null,
     fallbackScope: meta.fallbackScope ?? (meta.isDm === true ? 'dm' : null),
@@ -893,6 +1205,7 @@ export function extractMessagesFromRestBody(
   };
 
   const candidates: unknown[] = [];
+  const isArrayResponse = Array.isArray(parsed);
   if (Array.isArray(parsed)) {
     candidates.push(...parsed);
   } else if (parsed && typeof parsed === 'object') {
@@ -911,11 +1224,44 @@ export function extractMessagesFromRestBody(
   }
 
   const messages: DiscordCapturedMessage[] = [];
+  const referencedMessages: DiscordCapturedMessage[] = [];
+  const seenPrimaryIds = new Set<string>();
+
   for (const item of candidates) {
     const normalized = normalizeDiscordMessage(item, baseMeta);
-    if (normalized) messages.push(normalized);
+    if (!normalized) continue;
+    messages.push(normalized);
+    seenPrimaryIds.add(`${normalized.channelId}:${normalized.id}`);
+    const refStub = extractEmbeddedReferencedMessage(item, baseMeta, {
+      channelId: normalized.channelId,
+      guildId: normalized.guildId,
+      scope: normalized.scope,
+    });
+    if (refStub) {
+      referencedMessages.push(refStub);
+    }
   }
-  return messages;
+
+  const dedupedRefs = referencedMessages.filter((r) => !seenPrimaryIds.has(`${r.channelId}:${r.id}`));
+  return { messages, referencedMessages: dedupedRefs, isArrayResponse };
+}
+
+export function extractMessagesFromRestBody(
+  bodyText: string,
+  meta: {
+    channelIdFromUrl?: string | null;
+    guildIdFromUrl?: string | null;
+    fallbackScope?: 'guild' | 'dm' | 'unknown' | null;
+    isDm?: boolean;
+    isSearchResult?: boolean;
+    guildName?: string | null;
+    channelName?: string | null;
+    parentChannelId?: string | null;
+    selfUserId?: string | null;
+    capturedAt?: string;
+  } = {},
+): DiscordCapturedMessage[] {
+  return extractMessagesFromRestBodyDetailed(bodyText, meta).messages;
 }
 
 export function extractChannelMetadataFromRestBody(

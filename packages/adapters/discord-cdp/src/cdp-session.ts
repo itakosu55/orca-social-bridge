@@ -1,23 +1,44 @@
 // CDP (Chrome DevTools Protocol) の Network イベントを受動的に処理し、
-// 統計情報・WebSocket 状態・ディレクトリ・selfUserId・抽出メッセージを管理するセッションコントローラ。
+// 統計情報・WebSocket 状態・ディレクトリ・selfUserId・抽出メッセージ・削除・カバレッジ観測・
+// オンラインセッションを管理するセッションコントローラ。
 // chrome.* API に直接依存しない純粋設計とし、単体テスト可能にしている。
 
-import { safeTruncate, sanitizeUrl, type NormalizedMessageEvent } from '@orca-social-bridge/core';
+import {
+  buildDiscordJumpUrl,
+  isSnowflakeId,
+  safeTruncate,
+  sanitizeUrl,
+  SCHEMA_VERSION,
+  snowflakeToSortKey,
+  type CoverageObservation,
+  type CoverageQueryKind,
+  type DirectoryUpdatePayload,
+  type IngestBatchPayload,
+  type NormalizedMessageEvent,
+  type OnlineSessionEvent,
+} from '@orca-social-bridge/core';
 import { WsConnectionDecoder, base64ToBytes } from './decoder.js';
 import {
   computeSelfFlags,
   extractChannelMetadataFromRestBody,
   extractFromGatewayPayload,
-  extractMessagesFromRestBody,
+  extractMessagesFromRestBodyDetailed,
   matchDiscordMessageRestUrl,
   matchDiscordMetaRestUrl,
   parseDiscordChannelRouteUrl,
   type DiscordCapturedMessage,
+  type DiscordMessagesQueryParams,
   type ParsedDiscordRoute,
   type SafeChannelInfo,
   type SafeGuildInfo,
 } from './extractor.js';
-import { toNormalizedMessageEvent } from './normalize.js';
+import {
+  buildDiscordConversationKey,
+  DISCORD_CDP_SOURCE,
+  DISCORD_PLATFORM,
+  toNormalizedMessageDeleteEvent,
+  toNormalizedMessageEvent,
+} from './normalize.js';
 
 const MAX_MESSAGES = 200;
 const MAX_DIAGNOSTICS = 60;
@@ -25,6 +46,7 @@ const MAX_SOCKETS = 30;
 const MAX_GUILDS = 500;
 const MAX_CHANNELS = 5000;
 const MAX_PENDING_ROUTES = 300;
+const SESSION_HEARTBEAT_INTERVAL_MS = 60_000;
 
 export type SessionStatus = 'idle' | 'attaching' | 'attached' | 'detaching';
 
@@ -89,6 +111,8 @@ interface TrackedRestRequest {
   channelIdFromUrl: string | null;
   guildIdFromUrl: string | null;
   kind: string;
+  httpMethod: string;
+  queryParams?: DiscordMessagesQueryParams;
   sanitizedUrl: string;
 }
 
@@ -138,36 +162,57 @@ function pickRefererHeader(headers: unknown): string | null {
   return null;
 }
 
+function generateLocalSessionId(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `sess-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export interface PassiveCdpSessionDeps {
   getResponseBody: (tabId: number, requestId: string) => Promise<{ body?: string; base64Encoded?: boolean }>;
   onStateChange?: (snapshot: PassiveCdpSnapshot) => void;
+  /** レガシー互換: 単一メッセージ単位コールバック */
   onNormalizedMessage?: (event: NormalizedMessageEvent) => void;
+  /** Phase 2: メッセージ群・削除・カバレッジ観測・セッション・ディレクトリを原子バッチ通知 */
+  onIngestBatch?: (batch: IngestBatchPayload) => void;
   now?: () => string;
+  generateSessionId?: () => string;
 }
 
 export class PassiveCdpSession {
   private readonly getResponseBody: PassiveCdpSessionDeps['getResponseBody'];
   private readonly onStateChange: (snapshot: PassiveCdpSnapshot) => void;
   private readonly onNormalizedMessage?: (event: NormalizedMessageEvent) => void;
+  private readonly onIngestBatch?: (batch: IngestBatchPayload) => void;
   private readonly now: () => string;
+  private readonly generateSessionId: () => string;
 
   state: PassiveCdpSnapshot;
   readonly wsDecoders = new Map<string, { decoder: WsConnectionDecoder; meta: SocketMeta }>();
   private readonly pendingRestRequests = new Map<string, TrackedRestRequest>();
   private readonly pendingMetaRestRequests = new Map<string, TrackedRestRequest>();
   private readonly pendingRequestRoutes = new Map<string, ParsedDiscordRoute>();
+  private readonly pendingRequestMethods = new Map<string, string>();
+
+  /** ローカル生成 UUID によるオンラインセッション追跡（Discord d.session_id は絶対不使用） */
+  private activeOnlineSession: {
+    sessionId: string;
+    socketRequestId: string | null;
+    lastHeartbeatMs: number;
+    hadDecodeGap: boolean;
+  } | null = null;
 
   constructor(deps: PassiveCdpSessionDeps) {
     this.getResponseBody = deps.getResponseBody;
     this.onStateChange = deps.onStateChange ?? (() => {});
     this.onNormalizedMessage = deps.onNormalizedMessage;
+    this.onIngestBatch = deps.onIngestBatch;
     this.now = deps.now ?? (() => new Date().toISOString());
+    this.generateSessionId = deps.generateSessionId ?? generateLocalSessionId;
     this.state = createInitialSnapshot();
   }
 
-  /**
-   * chrome.storage.session から復元したスナップショットを読み込む。
-   */
   hydrate(saved: Partial<PassiveCdpSnapshot> | null | undefined): void {
     if (!saved || typeof saved !== 'object') return;
 
@@ -245,6 +290,9 @@ export class PassiveCdpSession {
           embeds: f.embeds.map((e) => ({ ...e })),
         })),
         attachments: m.attachments.map((a) => ({ ...a })),
+        embeds: Array.isArray(m.embeds) ? m.embeds.map((e) => ({ ...e })) : [],
+        replyTo: m.replyTo ? { ...m.replyTo } : null,
+        presentFields: m.presentFields ? { ...m.presentFields } : {},
       })),
       diagnostics: this.state.diagnostics.map((d) => ({ ...d })),
       guilds: { ...this.state.guilds },
@@ -297,10 +345,12 @@ export class PassiveCdpSession {
   }
 
   async handleDetached(reason: string): Promise<void> {
+    this.endActiveOnlineSession(reason === 'sw_resync_not_attached' ? 'sw_restarted' : 'cdp_detached');
     await this.closeAllDecoders();
     this.pendingRestRequests.clear();
     this.pendingMetaRestRequests.clear();
     this.pendingRequestRoutes.clear();
+    this.pendingRequestMethods.clear();
     for (const sock of this.state.sockets) {
       if (sock.state === 'open') sock.state = 'closed';
     }
@@ -369,6 +419,64 @@ export class PassiveCdpSession {
     }
   }
 
+  private endActiveOnlineSession(reason: string): void {
+    if (!this.activeOnlineSession) return;
+    const ended = this.activeOnlineSession;
+    this.activeOnlineSession = null;
+    const sessEvent: OnlineSessionEvent = {
+      schemaVersion: SCHEMA_VERSION,
+      platform: DISCORD_PLATFORM,
+      sessionId: ended.sessionId,
+      action: 'end',
+      reason,
+      at: this.now(),
+      hadDecodeGap: ended.hadDecodeGap,
+    };
+    this.emitIngestBatch({ sessionEvents: [sessEvent] });
+  }
+
+  private startOnlineSession(socketRequestId: string | null, reason: 'ready' | 'resumed' | 'attached_midstream', at: string): OnlineSessionEvent {
+    const prev = this.activeOnlineSession;
+    if (prev && prev.socketRequestId && prev.socketRequestId !== socketRequestId) {
+      this.endActiveOnlineSession('ws_replaced');
+    }
+    const sessionId = this.generateSessionId();
+    const nowMs = Date.parse(at);
+    this.activeOnlineSession = {
+      sessionId,
+      socketRequestId,
+      lastHeartbeatMs: Number.isNaN(nowMs) ? Date.now() : nowMs,
+      hadDecodeGap: false,
+    };
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      platform: DISCORD_PLATFORM,
+      sessionId,
+      action: 'start',
+      reason,
+      at,
+      hadDecodeGap: false,
+    };
+  }
+
+  private maybeBuildSessionHeartbeat(at: string, force = false): OnlineSessionEvent | null {
+    if (!this.activeOnlineSession) return null;
+    const nowMs = Date.parse(at);
+    const effectiveMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
+    if (!force && effectiveMs - this.activeOnlineSession.lastHeartbeatMs < SESSION_HEARTBEAT_INTERVAL_MS) {
+      return null;
+    }
+    this.activeOnlineSession.lastHeartbeatMs = effectiveMs;
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      platform: DISCORD_PLATFORM,
+      sessionId: this.activeOnlineSession.sessionId,
+      action: 'heartbeat',
+      at,
+      hadDecodeGap: this.activeOnlineSession.hadDecodeGap,
+    };
+  }
+
   private onWebSocketCreated(params: Record<string, unknown>): void {
     const requestId = typeof params.requestId === 'string' ? params.requestId : null;
     const rawUrl = typeof params.url === 'string' ? params.url : '';
@@ -412,6 +520,9 @@ export class PassiveCdpSession {
       entry.meta.state = 'closed';
       await entry.decoder.close();
       this.wsDecoders.delete(requestId);
+    }
+    if (this.activeOnlineSession && this.activeOnlineSession.socketRequestId === requestId) {
+      this.endActiveOnlineSession('ws_closed');
     }
     this.state.stats.wsActiveCount = this.wsDecoders.size;
     this.touch();
@@ -489,13 +600,19 @@ export class PassiveCdpSession {
         entry.meta.note = decoded.reason ?? 'デコードエラー';
         this.addDiagnostic('error', `${entry.meta.url}: ${decoded.reason}`);
       }
+      if (this.activeOnlineSession && !this.activeOnlineSession.hadDecodeGap) {
+        this.activeOnlineSession.hadDecodeGap = true;
+        const gapHb = this.maybeBuildSessionHeartbeat(this.now(), true);
+        if (gapHb) this.emitIngestBatch({ sessionEvents: [gapHb] });
+      }
       this.touch();
       return;
     }
 
     this.state.stats.wsDecodedOk += 1;
+    const capturedAt = this.now();
     const extracted = extractFromGatewayPayload(decoded.payload, {
-      capturedAt: this.now(),
+      capturedAt,
       selfUserId: this.state.selfUserId,
     });
     if (extracted.eventType) {
@@ -522,16 +639,72 @@ export class PassiveCdpSession {
       this.addDiagnostic('info', extracted.summaryNote);
     }
 
-    if (extracted.messages.length > 0) {
-      for (const msg of extracted.messages) {
-        const resolved = this.resolveMessageWithDirectory(msg);
-        this.recordMessage(resolved);
-        this.state.stats.wsMessagesExtracted += 1;
-        this.emitNormalizedMessage(resolved);
+    const batchEvents: NormalizedMessageEvent[] = [];
+    const batchSessionEvents: OnlineSessionEvent[] = [];
+
+    // オンラインセッション制御
+    if (extracted.sessionSignal?.kind === 'ready') {
+      batchSessionEvents.push(this.startOnlineSession(requestId, 'ready', extracted.sessionSignal.at));
+    } else if (extracted.sessionSignal?.kind === 'resumed') {
+      if (this.activeOnlineSession && this.activeOnlineSession.socketRequestId === requestId) {
+        const hb = this.maybeBuildSessionHeartbeat(extracted.sessionSignal.at, true);
+        if (hb) batchSessionEvents.push(hb);
+      } else {
+        batchSessionEvents.push(this.startOnlineSession(requestId, 'resumed', extracted.sessionSignal.at));
       }
+    } else if (extracted.sessionSignal?.kind === 'heartbeat_ack' || extracted.messages.length > 0) {
+      const hb = this.maybeBuildSessionHeartbeat(capturedAt, false);
+      if (hb) batchSessionEvents.push(hb);
     }
 
-    if (dirChanged || selfChanged || extracted.messages.length > 0 || extracted.summaryNote || extracted.eventType) {
+    // リプライ内 referenced_message スタブを先に格納（Webhook 対象外）
+    for (const refMsg of extracted.referencedMessages) {
+      const resolvedRef = this.resolveMessageWithDirectory(refMsg);
+      const normRef = toNormalizedMessageEvent(resolvedRef);
+      batchEvents.push(normRef);
+    }
+
+    // 本メッセージ群
+    for (const msg of extracted.messages) {
+      const resolved = this.resolveMessageWithDirectory(msg);
+      this.recordMessage(resolved);
+      this.state.stats.wsMessagesExtracted += 1;
+      const norm = toNormalizedMessageEvent(resolved);
+      batchEvents.push(norm);
+      this.emitLegacySingleMessage(norm);
+    }
+
+    // 削除イベント
+    const batchDeletions = extracted.deletions.map((del) => {
+      this.markDeletedInSnapshot(del.channelId, del.messageIds);
+      return toNormalizedMessageDeleteEvent(del);
+    });
+
+    // ディレクトリ更新（Guild/Channel 名の同期）
+    const directoryPayload = this.buildDirectoryUpdatePayload(extracted.guilds, extracted.channels);
+
+    if (
+      batchEvents.length > 0 ||
+      batchDeletions.length > 0 ||
+      batchSessionEvents.length > 0 ||
+      directoryPayload !== undefined
+    ) {
+      this.emitIngestBatch({
+        ...(batchEvents.length > 0 ? { events: batchEvents } : {}),
+        ...(batchDeletions.length > 0 ? { deletions: batchDeletions } : {}),
+        ...(batchSessionEvents.length > 0 ? { sessionEvents: batchSessionEvents } : {}),
+        ...(directoryPayload ? { directory: directoryPayload } : {}),
+      });
+    }
+
+    if (
+      dirChanged ||
+      selfChanged ||
+      extracted.messages.length > 0 ||
+      extracted.deletions.length > 0 ||
+      extracted.summaryNote ||
+      extracted.eventType
+    ) {
       this.touch();
     }
   }
@@ -548,6 +721,13 @@ export class PassiveCdpSession {
     const msgMatch = matchDiscordMessageRestUrl(rawUrl);
     const metaMatch = msgMatch.matched ? null : matchDiscordMetaRestUrl(rawUrl);
     if (!msgMatch.matched && !metaMatch?.matched) return;
+
+    const httpMethod = typeof req?.method === 'string' ? req.method.toUpperCase() : 'GET';
+    if (this.pendingRequestMethods.size >= MAX_PENDING_ROUTES) {
+      const oldestKey = this.pendingRequestMethods.keys().next().value;
+      if (oldestKey !== undefined) this.pendingRequestMethods.delete(oldestKey);
+    }
+    this.pendingRequestMethods.set(requestId, httpMethod);
 
     const referer = pickRefererHeader(req?.headers);
     const documentUrl = typeof params.documentURL === 'string' ? params.documentURL : null;
@@ -575,6 +755,9 @@ export class PassiveCdpSession {
 
     const rawUrl = typeof response.url === 'string' ? response.url : '';
     const status = typeof response.status === 'number' ? response.status : 0;
+    const savedMethod = this.pendingRequestMethods.get(requestId) ?? 'GET';
+    this.pendingRequestMethods.delete(requestId);
+
     if (status < 200 || status >= 300) {
       this.pendingRequestRoutes.delete(requestId);
       return;
@@ -618,6 +801,8 @@ export class PassiveCdpSession {
         channelIdFromUrl: match.channelIdFromUrl,
         guildIdFromUrl: resolvedGuildFromRoute,
         kind: match.kind!,
+        httpMethod: savedMethod,
+        queryParams: match.queryParams,
         sanitizedUrl: sanitizeUrl(rawUrl),
       });
       this.touch();
@@ -626,6 +811,7 @@ export class PassiveCdpSession {
         channelIdFromUrl: metaMatch.channelIdFromUrl,
         guildIdFromUrl: resolvedGuildFromRoute,
         kind: metaMatch.kind,
+        httpMethod: savedMethod,
         sanitizedUrl: sanitizeUrl(rawUrl),
       });
     }
@@ -671,26 +857,91 @@ export class PassiveCdpSession {
       const resolvedGuildId = tracked.guildIdFromUrl ?? channelEntry?.guildId ?? null;
       const guildEntry = resolvedGuildId ? this.state.guilds[resolvedGuildId] ?? null : null;
       const resolvedScope = resolvedGuildId ? 'guild' : channelEntry?.scope === 'dm' ? 'dm' : null;
+      const isSearchResult = tracked.kind === 'guild_search' || tracked.kind === 'channel_search';
+      const observedAt = this.now();
 
-      const messages = extractMessagesFromRestBody(bodyText, {
+      const extracted = extractMessagesFromRestBodyDetailed(bodyText, {
         channelIdFromUrl: tracked.channelIdFromUrl,
         guildIdFromUrl: resolvedGuildId,
         fallbackScope: resolvedScope,
+        isSearchResult,
         guildName: guildEntry?.name ?? null,
         channelName: channelEntry?.name ?? null,
         parentChannelId: channelEntry?.parentId ?? null,
         selfUserId: this.state.selfUserId,
-        capturedAt: this.now(),
+        capturedAt: observedAt,
       });
 
-      if (messages.length > 0) {
-        for (const msg of [...messages].reverse()) {
+      const batchEvents: NormalizedMessageEvent[] = [];
+
+      for (const refStub of extracted.referencedMessages) {
+        const resolvedRef = this.resolveMessageWithDirectory(refStub);
+        batchEvents.push(toNormalizedMessageEvent(resolvedRef));
+      }
+
+      if (extracted.messages.length > 0) {
+        for (const msg of [...extracted.messages].reverse()) {
           const resolved = this.resolveMessageWithDirectory(msg);
           this.recordMessage(resolved);
           this.state.stats.restMessagesExtracted += 1;
-          this.emitNormalizedMessage(resolved);
+          const norm = toNormalizedMessageEvent(resolved);
+          batchEvents.push(norm);
+          this.emitLegacySingleMessage(norm);
         }
-        this.addDiagnostic('info', `REST メッセージ取得: ${messages.length} 件 (${tracked.sanitizedUrl})`);
+        this.addDiagnostic(
+          'info',
+          `REST ${isSearchResult ? '検索結果' : 'メッセージ'}取得: ${extracted.messages.length} 件 (${tracked.sanitizedUrl})`,
+        );
+      }
+
+      // カバレッジ観測は GET /channels/{id}/messages の配列レスポンスのみ生成（検索・POST・単一メッセージは絶対除外）
+      const coverageObservations: CoverageObservation[] = [];
+      if (
+        tracked.kind === 'channel_messages' &&
+        tracked.httpMethod === 'GET' &&
+        tracked.channelIdFromUrl &&
+        extracted.isArrayResponse
+      ) {
+        const qp = tracked.queryParams ?? { before: null, after: null, around: null, limit: 50 };
+        let queryKind: CoverageQueryKind = 'latest';
+        let anchorMessageId: string | null = null;
+        if (qp.before) {
+          queryKind = 'before';
+          anchorMessageId = qp.before;
+        } else if (qp.after) {
+          queryKind = 'after';
+          anchorMessageId = qp.after;
+        } else if (qp.around) {
+          queryKind = 'around';
+          anchorMessageId = qp.around;
+        }
+
+        const sfIds = extracted.messages
+          .map((m) => m.id)
+          .filter((id) => isSnowflakeId(id))
+          .sort((a, b) => snowflakeToSortKey(a).localeCompare(snowflakeToSortKey(b)));
+
+        coverageObservations.push({
+          schemaVersion: SCHEMA_VERSION,
+          platform: DISCORD_PLATFORM,
+          conversationKey: buildDiscordConversationKey(tracked.channelIdFromUrl),
+          queryKind,
+          anchorMessageId,
+          requestedLimit: qp.limit,
+          returnedCount: extracted.messages.length,
+          oldestMessageId: sfIds[0] ?? null,
+          newestMessageId: sfIds[sfIds.length - 1] ?? null,
+          observedAt,
+        });
+      }
+
+      const directoryPayload = this.buildDirectoryUpdatePayload([], embeddedMeta.channels);
+      if (batchEvents.length > 0 || coverageObservations.length > 0 || directoryPayload) {
+        this.emitIngestBatch({
+          ...(batchEvents.length > 0 ? { events: batchEvents } : {}),
+          ...(coverageObservations.length > 0 ? { coverageObservations } : {}),
+          ...(directoryPayload ? { directory: directoryPayload } : {}),
+        });
       }
     } catch (err) {
       this.state.stats.restBodyFetchErrors += 1;
@@ -722,8 +973,15 @@ export class PassiveCdpSession {
         channelIdFromUrl: tracked.channelIdFromUrl,
       });
 
-      if (meta.channels.length > 0 && this.applyExtractedDirectory([], meta.channels, [])) {
-        this.touch();
+      if (meta.channels.length > 0) {
+        const changed = this.applyExtractedDirectory([], meta.channels, []);
+        const directory = this.buildDirectoryUpdatePayload([], meta.channels);
+        if (directory) {
+          this.emitIngestBatch({ directory });
+        }
+        if (changed) {
+          this.touch();
+        }
       }
     } catch {
       // メタ補完の失敗は無視
@@ -736,6 +994,7 @@ export class PassiveCdpSession {
       this.pendingRestRequests.delete(requestId);
       this.pendingMetaRestRequests.delete(requestId);
       this.pendingRequestRoutes.delete(requestId);
+      this.pendingRequestMethods.delete(requestId);
     }
   }
 
@@ -765,6 +1024,36 @@ export class PassiveCdpSession {
       });
     }
     return this.applyExtractedDirectory([], channels, []);
+  }
+
+  private buildDirectoryUpdatePayload(
+    guilds: SafeGuildInfo[],
+    channels: SafeChannelInfo[],
+  ): DirectoryUpdatePayload | undefined {
+    const spaces = guilds.filter((g) => Boolean(g?.id)).map((g) => ({ id: g.id, name: g.name }));
+    const resolvedChannels = channels
+      .filter((ch) => Boolean(ch?.id))
+      .map((ch) => {
+        const stored = this.state.channels[ch.id];
+        return {
+          id: ch.id,
+          guildId: stored?.guildId ?? ch.guildId,
+          scope: stored?.scope ?? ch.scope,
+          name: stored?.name ?? ch.name,
+          parentId: stored?.parentId ?? ch.parentId,
+        };
+      });
+
+    if (spaces.length === 0 && resolvedChannels.length === 0) {
+      return undefined;
+    }
+
+    return {
+      platform: DISCORD_PLATFORM,
+      source: DISCORD_CDP_SOURCE,
+      ...(spaces.length > 0 ? { spaces } : {}),
+      ...(resolvedChannels.length > 0 ? { channels: resolvedChannels } : {}),
+    };
   }
 
   private applyExtractedDirectory(
@@ -868,7 +1157,29 @@ export class PassiveCdpSession {
     const resolvedChannelName = ch?.name ?? msg.channelName ?? null;
     const resolvedParentChannelId = ch?.parentId ?? msg.parentChannelId ?? null;
     const { isSelf, mentionsSelf } = computeSelfFlags(msg, this.state.selfUserId);
-    const resolvedJumpUrl = `https://discord.com/channels/${resolvedGuildId ?? '@me'}/${msg.channelId}/${msg.id}`;
+    const resolvedJumpUrl = buildDiscordJumpUrl({
+      guildId: resolvedGuildId,
+      scope: resolvedScope,
+      channelId: msg.channelId,
+      messageId: msg.id,
+    });
+
+    const resolvedReplyTo = msg.replyTo
+      ? {
+          ...msg.replyTo,
+          guildId: msg.replyTo.guildId ?? resolvedGuildId,
+          jumpUrl:
+            msg.replyTo.jumpUrl ??
+            (msg.replyTo.channelId
+              ? buildDiscordJumpUrl({
+                  guildId: msg.replyTo.guildId ?? resolvedGuildId,
+                  scope: msg.replyTo.guildId || resolvedGuildId ? 'guild' : resolvedScope,
+                  channelId: msg.replyTo.channelId,
+                  messageId: msg.replyTo.messageId,
+                })
+              : null),
+        }
+      : null;
 
     if (
       msg.guildId === resolvedGuildId &&
@@ -879,7 +1190,8 @@ export class PassiveCdpSession {
       msg.parentChannelId === resolvedParentChannelId &&
       msg.isSelf === isSelf &&
       msg.mentionsSelf === mentionsSelf &&
-      msg.jumpUrl === resolvedJumpUrl
+      msg.jumpUrl === resolvedJumpUrl &&
+      msg.replyTo?.jumpUrl === resolvedReplyTo?.jumpUrl
     ) {
       return msg;
     }
@@ -895,6 +1207,7 @@ export class PassiveCdpSession {
       isSelf,
       mentionsSelf,
       jumpUrl: resolvedJumpUrl,
+      replyTo: resolvedReplyTo,
     };
   }
 
@@ -911,23 +1224,62 @@ export class PassiveCdpSession {
     return updated;
   }
 
+  private markDeletedInSnapshot(channelId: string, messageIds: readonly string[]): void {
+    const idSet = new Set(messageIds);
+    for (let i = 0; i < this.state.messages.length; i += 1) {
+      const m = this.state.messages[i]!;
+      if (m.channelId === channelId && idSet.has(m.id)) {
+        this.state.messages[i] = { ...m, isDeleted: true };
+      }
+    }
+  }
+
   private recordMessage(msg: DiscordCapturedMessage): void {
     const existingIndex = this.state.messages.findIndex(
-      (m) => m.id === msg.id && m.source === msg.source && m.eventType === msg.eventType,
+      (m) => m.id === msg.id && m.channelId === msg.channelId,
     );
+    let toStore = msg;
     if (existingIndex >= 0) {
+      const existing = this.state.messages[existingIndex]!;
+      // 部分 MESSAGE_UPDATE で Side Panel の本文・送信者が空にならないよう安全マージ
+      if (msg.partialUpdate) {
+        toStore = {
+          ...existing,
+          ...msg,
+          content: msg.presentFields.content ? msg.content : existing.content,
+          authorId: msg.presentFields.author ? msg.authorId : existing.authorId,
+          authorName: msg.presentFields.author ? msg.authorName : existing.authorName,
+          authorIsBot: msg.presentFields.author ? msg.authorIsBot : existing.authorIsBot,
+          attachments: msg.presentFields.attachments ? msg.attachments : existing.attachments,
+          attachmentCount: msg.presentFields.attachments ? msg.attachmentCount : existing.attachmentCount,
+          forwards: msg.presentFields.forwards && msg.forwards.length > 0 ? msg.forwards : existing.forwards,
+          embeds: msg.presentFields.embeds ? msg.embeds : existing.embeds,
+          embedCount: msg.presentFields.embeds ? msg.embedCount : existing.embedCount,
+          timestamp: existing.timestamp ?? msg.timestamp,
+          editedTimestamp: msg.editedTimestamp ?? existing.editedTimestamp,
+        };
+      }
       this.state.messages.splice(existingIndex, 1);
     }
-    this.state.messages.unshift(msg);
+    this.state.messages.unshift(toStore);
     if (this.state.messages.length > MAX_MESSAGES) {
       this.state.messages.length = MAX_MESSAGES;
     }
   }
 
-  private emitNormalizedMessage(msg: DiscordCapturedMessage): void {
+  private emitLegacySingleMessage(event: NormalizedMessageEvent): void {
     if (!this.onNormalizedMessage) return;
     try {
-      this.onNormalizedMessage(toNormalizedMessageEvent(msg));
+      this.onNormalizedMessage(event);
+    } catch {
+      // コールバック失敗で CDP 処理を止めない
+    }
+  }
+
+  private emitIngestBatch(batch: IngestBatchPayload): void {
+    if (!this.onIngestBatch) return;
+    try {
+      this.onIngestBatch(batch);
     } catch {
       // コールバック失敗で CDP 処理を止めない
     }

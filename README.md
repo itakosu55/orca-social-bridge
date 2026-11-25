@@ -1,10 +1,14 @@
 # orca-social-bridge
 
-マルチ SNS 対応の**完全受動読み取りローカルブリッジ**および **Orca Bot 連携**モノレポです（Phase 1: Discord CDP → ローカルブリッジ → Orca `連絡対応` Bot 連携）。
+マルチ SNS 対応の**完全受動読み取りローカルブリッジ**および **Orca Bot 連携**モノレポです（Phase 2: Discord CDP 受動監視 + SQLite/FTS5 横断検索・カバレッジ管理・編集／削除追従・リプライ／転送周辺取得 → Orca `連絡対応` Bot 連携）。
 
-- **SNS 非依存コア + アダプタ分離**: 今後の LINE 等の SNS 追加を見据え、共通イベントスキーマ・フィルタ・デバウンス・履歴ストア（`@orca-social-bridge/core`）と SNS 固有アダプタ（`@orca-social-bridge/adapter-discord-cdp`）を分離しています。
-- **完全受動読み取り・機密非漏洩**: Chrome 拡張（Manifest V3）は `chrome.debugger`（CDP `Network.enable` / `Network.getResponseBody`）による受動監視のみを行い、Discord 内部 API の直接呼び出しや自動送信は一切行いません。`Authorization`・Cookie・トークン・セッション ID・メール・電話番号・署名付き添付 URL は保存・送信・表示しません。
-- **Phase 1 返信候補提示フロー**: 捕捉した全メッセージはローカル履歴ストアに保持しつつ、Orca Bot への Webhook 通知は **「DM・自分宛てメンション・明示許可チャンネル（allowlist）」のリアルタイム新着（自分以外）」** に限定します。短時間の連投はチャンネル単位でデバウンス集約し、待機中にオーナー自身が返信した場合は自動キャンセルします。
+- **SNS 非依存コア + アダプタ分離**: 今後の LINE 等の SNS 追加を見据え、共通イベントスキーマ・フィルタ・デバウンス・SQLite+FTS5 履歴ストア（`@orca-social-bridge/core`）と SNS 固有アダプタ（`@orca-social-bridge/adapter-discord-cdp`）を分離しています。
+- **完全受動読み取り・機密非漏洩**: Chrome 拡張（Manifest V3）は `chrome.debugger`（CDP `Network.enable` / `Network.getResponseBody`）による受動監視のみを行い、Discord 内部 API の直接呼び出し・UI 自動操作・自動送信は一切行いません。`Authorization`・Cookie・トークン・Discord `session_id`・メール・電話番号・署名付き添付 URL は保存・送信・表示しません。
+- **ハイブリッド検索・カバレッジ・周辺文脈導線（Phase 2）**:
+  - Node.js 組み込み `node:sqlite`（WAL + FTS5 `trigram` + 1〜2文字 `LIKE` フォールバック）により、サーバー横断・DM 横断検索をローカルで高速実行します（ネイティブビルド不要・ゼロ依存）。
+  - Gateway（`MESSAGE_UPDATE` 部分更新保護 / `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` / `READY`・`RESUMED` オンラインセッション追跡）と REST（`/channels/{id}/messages` の `before`/`after`/`around`/`limit` 連続区間マージ、`/guilds/{id}/messages/search`・`/channels/{id}/messages/search` の受動取込）を統合管理します。
+  - リプライ（`replyTo`）・転送（`forwards[]`）の周辺文脈がローカル未取得の場合は Discord ジャンプ URL を案内し、オーナーが開いた際の `messages?around=<id>&limit=50` をそのまま受動取り込みします。
+- **返信候補提示フロー**: 捕捉した全メッセージはローカル SQLite に保持しつつ、Orca Bot への Webhook 通知は **「DM・自分宛てメンション・明示許可チャンネル（allowlist）」のリアルタイム新着（自分以外）」** に限定します。短時間の連投はチャンネル単位でデバウンス集約し、待機中にオーナー自身が返信または送信者が削除した場合は自動キャンセル／除外します。
 
 ---
 
@@ -40,7 +44,7 @@ orca-social-bridge/
 
 ### 前提条件
 
-- **Node.js 20 以上**（推奨: Node.js 22+）
+- **Node.js 22.13 以上**（推奨: Node.js 24+、`node:sqlite` + FTS5 組み込み利用）
 - **pnpm 10 以上**
 - Google Chrome または Chromium
 
@@ -66,6 +70,8 @@ cp .env.example .env
 - `ORCA_WEBHOOK_URL`: Orca の Bot Automation 作成後に「Copy URL」で取得した Webhook URL（手順は [docs/setup-orca-bot.md](docs/setup-orca-bot.md) を参照）
 - `ORCA_WEBHOOK_SECRET`: 任意。Orca の Automation 側で Standard Webhooks 署名検証（`standard signature`）を有効化している場合に、Orca UI で生成・コピーしたシークレット（`whsec_...`）を設定します。設定時のみ `webhook-id` / `webhook-timestamp` / `webhook-signature` ヘッダを自動付与します（**機密情報のためチャット・ログ・Git 等へ絶対に貼り付けないでください**）。
 - `ALLOWED_CHANNEL_IDS`: DM・自分宛てメンション以外に追加監視したいチャンネル ID（カンマ区切り・任意）
+- `DB_FILE`: Phase 2 SQLite データベースパス（既定: `./data/bridge.sqlite`。既存の `./data/history.json` があれば初回起動時に自動移行します）
+- `DB_RETENTION_DAYS`: メッセージ保持日数（既定 `0` = 無制限保持。正の整数を指定した場合のみ古いメッセージを自動パージ）
 
 ローカルブリッジを起動します（`127.0.0.1:48731` のみ待受）：
 

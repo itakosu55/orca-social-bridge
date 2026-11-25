@@ -35,7 +35,7 @@ node orca/scripts/install-to-bot.mjs --bot "連絡対応"
 これにより以下が実行されます：
 
 1. **スキル配置**: `orca/skills/social-reply-assistant/SKILL.md` を対象 Bot の実ホームディレクトリ（`~/.orca/bots/*/bot.json` から自動解決。例: `連絡対応` Bot の場合は `~/.orca/bots/bot/skills/social-reply-assistant/SKILL.md`）へコピー
-2. **読み取り専用 MCP サーバー登録**: `orca bot tools add` で `orca-social-bridge`（`list_conversations` / `get_recent_messages` / `get_message_context`）を登録（同一コマンドで既に登録済みの場合は自動でスキップ）
+2. **読み取り専用 MCP サーバー登録**: `orca bot tools add` で `orca-social-bridge`（`--db-file <repo>/data/bridge.sqlite` を WAL `PRAGMA query_only=ON` で直接参照する読み取り専用 5 ツール: `list_conversations` / `get_recent_messages` / `get_message_context` / `search_messages` / `get_channel_coverage`）を登録（同一コマンドで既に登録済みの場合は自動でスキップ）
 3. **Webhook Automation 作成**: `orca automations create` で `webhook.call` トリガー（`where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,...`）の自動化を作成（対象 Bot に同名 Automation が既にある場合は自動でスキップ）
 
 > [!NOTE]
@@ -67,6 +67,11 @@ DRY_RUN=0
 
 # DM・自分宛てメンション以外の通常チャンネルも通知対象にしたい場合のみ指定
 ALLOWED_CHANNEL_IDS=
+
+# Phase 2 SQLite データベースパス（既定 ./data/bridge.sqlite、既存 history.json は自動移行）
+DB_FILE=./data/bridge.sqlite
+# 保持日数（0 = 無制限保持）
+DB_RETENTION_DAYS=0
 ```
 
 > [!CAUTION]

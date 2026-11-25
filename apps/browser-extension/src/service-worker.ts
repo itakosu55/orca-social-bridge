@@ -6,7 +6,7 @@
 // - Discord 内部 API の直接呼び出し・自動送信は厳禁
 // - Authorization / Cookie / トークン / メール等の機密情報は一切ログ・UI スナップショットに出力しない
 
-import { sanitizeUrl, type NormalizedMessageEvent } from '@orca-social-bridge/core';
+import { sanitizeUrl, type IngestBatchPayload } from '@orca-social-bridge/core';
 import {
   isDecompressionFormatSupported,
   PassiveCdpSession,
@@ -17,7 +17,7 @@ import {
   createDefaultBridgeSettings,
   createEmptyBridgeDeliveryStats,
   normalizeBridgeSettings,
-  postEventsToBridge,
+  postIngestBatchToBridge,
   type BridgeClientSettings,
   type BridgeDeliveryStats,
 } from '@orca-social-bridge/extension-core';
@@ -107,9 +107,10 @@ function schedulePersistAndBroadcast(): void {
 }
 
 /**
- * 捕捉した正規化イベントをローカル常駐ブリッジへ順序保証しながら非同期送信する。
+ * 捕捉したメッセージ群・削除・カバレッジ観測・セッション・ディレクトリ更新を
+ * ローカル常駐ブリッジへ順序保証しながら原子バッチ送信する。
  */
-function enqueueBridgeDelivery(event: NormalizedMessageEvent): void {
+function enqueueBridgeBatch(batch: IngestBatchPayload): void {
   if (!bridgeSettings.enabled || bridgeSettings.token.trim().length === 0) {
     return;
   }
@@ -117,9 +118,14 @@ function enqueueBridgeDelivery(event: NormalizedMessageEvent): void {
   const snapshotSettings: BridgeClientSettings = { ...bridgeSettings };
   bridgeSendQueue = bridgeSendQueue
     .then(async () => {
-      const res = await postEventsToBridge(snapshotSettings, [event]);
+      const res = await postIngestBatchToBridge(snapshotSettings, batch);
       if (res.ok) {
-        bridgeStats.sentOk += 1;
+        const countDelta = Math.max(
+          res.accepted ?? 0,
+          (batch.events?.length ?? 0) + (batch.deletions?.length ?? 0),
+          1,
+        );
+        bridgeStats.sentOk += countDelta;
         bridgeStats.lastSentAt = new Date().toISOString();
         bridgeStats.lastError = null;
         if (bridgeStats.lastHealthStatus !== 'ok') {
@@ -153,8 +159,8 @@ const session = new PassiveCdpSession({
   onStateChange: () => {
     schedulePersistAndBroadcast();
   },
-  onNormalizedMessage: (event) => {
-    enqueueBridgeDelivery(event);
+  onIngestBatch: (batch) => {
+    enqueueBridgeBatch(batch);
   },
 });
 

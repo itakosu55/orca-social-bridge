@@ -308,6 +308,29 @@ export class PendingTracker {
     return group.messages.length;
   }
 
+  /**
+   * デバウンス待機中のメッセージが送信者により削除された場合、保留バッチから該当メッセージを取り除く。
+   * バッチが空になった場合は送信予約自体を取り消す。
+   */
+  removeMessages(conversationKey: string, messageIds: readonly string[]): number {
+    if (messageIds.length === 0) return 0;
+    const group = this.pending.get(conversationKey);
+    if (!group) return 0;
+
+    const removeSet = new Set(messageIds);
+    const beforeLen = group.messages.length;
+    group.messages = group.messages.filter((m) => !removeSet.has(m.message.id));
+    const removed = beforeLen - group.messages.length;
+    if (removed === 0) return 0;
+
+    if (group.messages.length === 0) {
+      this.pending.delete(conversationKey);
+    }
+    this.persist();
+    this.schedule();
+    return removed;
+  }
+
   private rememberMessageKey(key: string): void {
     this.seenMessageKeys.add(key);
     if (this.seenMessageKeys.size > this.dedupeCacheSize) {

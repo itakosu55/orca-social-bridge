@@ -1,50 +1,256 @@
 // `orca bot tools add` で登録できる読み取り専用 MCP サーバー（stdio / JSON-RPC 2.0）
-// 外部メッセージの送信・削除機能は一切提供せず、ローカル履歴の参照ツールのみを公開する。
+// 外部メッセージの送信・削除・能動 API 呼び出し機能は一切提供せず、
+// ローカル SQLite / ブリッジ履歴の読み取り・横断検索・カバレッジ参照ツールのみを公開する。
 
 import { createInterface } from 'node:readline';
 import {
+  buildDiscordJumpUrl,
   isLoopbackUrl,
   LocalHistoryStore,
+  parseSearchQuery,
+  SqliteHistoryStore,
+  type ChannelCoverageReport,
   type ConversationScope,
   type ConversationSummary,
+  type MessageContextResult,
   type NormalizedMessageEvent,
+  type SearchMessageHit,
+  type SearchMessagesOptions,
+  type SearchMessagesResult,
+  type SearchSortOrder,
 } from '@orca-social-bridge/core';
 import { UNTRUSTED_DATA_NOTE } from './webhook-client.js';
+
+export interface RecentMessagesResult {
+  messages: NormalizedMessageEvent[];
+  coverage?: {
+    reachedBeginning: boolean;
+    intervalsCount: number;
+    hasGapBeforeOldestReturned: boolean;
+    channelJumpUrl: string | null;
+  };
+}
 
 export interface McpDataProvider {
   listConversations(opts?: {
     platform?: string;
     scope?: ConversationScope;
+    query?: string;
     limit?: number;
   }): Promise<ConversationSummary[]>;
-  getRecentMessages(conversationKey: string, limit?: number): Promise<NormalizedMessageEvent[]>;
+  getRecentMessages(
+    conversationKey: string,
+    opts?: { limit?: number; beforeMessageId?: string; includeDeleted?: boolean },
+  ): Promise<RecentMessagesResult>;
   getMessageContext(
     conversationKey: string,
     messageId: string,
-    opts?: { before?: number; after?: number },
-  ): Promise<{
-    target: NormalizedMessageEvent | null;
-    before: NormalizedMessageEvent[];
-    after: NormalizedMessageEvent[];
-  }>;
+    opts?: {
+      before?: number;
+      after?: number;
+      includeDeleted?: boolean;
+      resolveReferences?: boolean;
+      guildIdHint?: string | null;
+      platformHint?: string;
+    },
+  ): Promise<MessageContextResult>;
+  searchMessages(opts?: SearchMessagesOptions): Promise<SearchMessagesResult>;
+  getChannelCoverage(
+    conversationKey: string,
+    opts?: { after?: string; before?: string },
+  ): Promise<ChannelCoverageReport>;
 }
 
 /**
- * ローカル履歴ストア（ファイル永続化時は毎回再読込）をデータ源にするプロバイダ。
+ * Phase 2 推奨: SQLite (WAL + PRAGMA query_only = ON) を直接読み取るプロバイダ。
+ * bridge-daemon 停止中でも過去履歴を検索でき、BRIDGE_TOKEN の受け渡しも不要。
+ */
+export function createSqliteDataProvider(store: SqliteHistoryStore): McpDataProvider {
+  return {
+    async listConversations(opts) {
+      return store.listConversations(opts);
+    },
+    async getRecentMessages(conversationKey, opts) {
+      return store.getRecentMessagesWithCoverage(conversationKey, opts);
+    },
+    async getMessageContext(conversationKey, messageId, opts) {
+      return store.getMessageContext(conversationKey, messageId, opts);
+    },
+    async searchMessages(opts) {
+      return store.searchMessages(opts);
+    },
+    async getChannelCoverage(conversationKey, opts) {
+      return store.getChannelCoverage(conversationKey, opts);
+    },
+  };
+}
+
+/**
+ * Phase 1 後方互換: レガシー JSON 履歴ストア（LocalHistoryStore）をデータ源にするプロバイダ。
  */
 export function createStoreDataProvider(store: LocalHistoryStore): McpDataProvider {
   return {
     async listConversations(opts) {
       store.reloadFromDisk();
-      return store.listConversations(opts);
+      const all = store.listConversations({
+        platform: opts?.platform,
+        scope: opts?.scope,
+        limit: opts?.limit,
+      });
+      if (opts?.query && opts.query.trim()) {
+        const q = opts.query.trim().toLowerCase();
+        return all.filter(
+          (c) =>
+            (c.guild?.name ?? '').toLowerCase().includes(q) ||
+            (c.channel.name ?? '').toLowerCase().includes(q) ||
+            c.channel.id.toLowerCase().includes(q),
+        );
+      }
+      return all;
     },
-    async getRecentMessages(conversationKey, limit) {
+    async getRecentMessages(conversationKey, opts) {
       store.reloadFromDisk();
-      return store.getRecentMessages(conversationKey, limit);
+      const messages = store.getRecentMessages(conversationKey, opts?.limit ?? 20);
+      return { messages };
     },
     async getMessageContext(conversationKey, messageId, opts) {
       store.reloadFromDisk();
-      return store.getMessageContext(conversationKey, messageId, opts);
+      const ctx = store.getMessageContext(conversationKey, messageId, {
+        before: opts?.before,
+        after: opts?.after,
+      });
+      const channelId = conversationKey.split(':').slice(2).join(':') || conversationKey;
+      const guildId = ctx.target?.guild?.id ?? opts?.guildIdHint ?? null;
+      const scope = ctx.target?.scope ?? (guildId ? 'guild' : 'unknown');
+      const targetJumpUrl =
+        ctx.target?.message.jumpUrl ??
+        buildDiscordJumpUrl({ guildId, scope, channelId, messageId });
+      return {
+        conversationKey,
+        messageId,
+        guild: ctx.target?.guild ?? null,
+        channel: ctx.target
+          ? {
+              id: ctx.target.channel.id,
+              name: ctx.target.channel.name,
+              parentId: ctx.target.channel.parentId ?? null,
+            }
+          : { id: channelId, name: null, parentId: null },
+        target: ctx.target,
+        targetJumpUrl,
+        before: ctx.before,
+        after: ctx.after,
+      };
+    },
+    async searchMessages(opts = {}) {
+      store.reloadFromDisk();
+      const parsed = parseSearchQuery(opts.query);
+      const convs = store.listConversations({
+        platform: opts.platform,
+        scope: opts.scope,
+        limit: 200,
+      });
+      const hits: SearchMessageHit[] = [];
+
+      for (const conv of convs) {
+        if (opts.conversationKey && conv.conversationKey !== opts.conversationKey) continue;
+        if (opts.guildId && conv.guild?.id !== opts.guildId) continue;
+        if (opts.guildName && !(conv.guild?.name ?? '').toLowerCase().includes(opts.guildName.toLowerCase())) continue;
+        if (opts.channelId && conv.channel.id !== opts.channelId) continue;
+        if (opts.channelName && !(conv.channel.name ?? '').toLowerCase().includes(opts.channelName.toLowerCase())) continue;
+
+        const msgs = store.getRecentMessages(conv.conversationKey, 200);
+        for (const ev of msgs) {
+          const ts = ev.message.timestamp ?? ev.message.capturedAt;
+          if (opts.authorId && ev.message.authorId !== opts.authorId) continue;
+          if (opts.authorName && !ev.message.authorName.toLowerCase().includes(opts.authorName.toLowerCase())) continue;
+          if (opts.after && ts < opts.after) continue;
+          if (opts.before && ts > opts.before) continue;
+          if (opts.hasAttachments === true && ev.message.attachments.length === 0) continue;
+          if (opts.hasAttachments === false && ev.message.attachments.length > 0) continue;
+          if (opts.hasForwards === true && ev.message.forwards.length === 0) continue;
+          if (opts.hasForwards === false && ev.message.forwards.length > 0) continue;
+
+          const hay = [
+            ev.message.content,
+            ...ev.message.forwards.map((f) => f.content),
+            ...ev.message.attachments.map((a) => a.filename),
+            ev.message.authorName,
+          ]
+            .join(' ')
+            .toLowerCase();
+
+          if (parsed.terms.every((t) => hay.includes(t.toLowerCase()))) {
+            hits.push({
+              conversationKey: ev.conversationKey,
+              platform: ev.platform,
+              scope: ev.scope,
+              guild: ev.guild,
+              channel: {
+                id: ev.channel.id,
+                name: ev.channel.name,
+                parentId: ev.channel.parentId ?? null,
+              },
+              message: { ...ev.message, snippet: ev.message.content.slice(0, 120) },
+              score: null,
+            });
+          }
+        }
+      }
+
+      hits.sort((a, b) => {
+        const ta = a.message.timestamp ?? a.message.capturedAt;
+        const tb = b.message.timestamp ?? b.message.capturedAt;
+        return opts.sort === 'oldest' ? ta.localeCompare(tb) : tb.localeCompare(ta);
+      });
+
+      const limit = Math.max(1, Math.min(opts.limit ?? 20, 50));
+      const offset = Math.max(0, opts.offset ?? 0);
+      const sliced = hits.slice(offset, offset + limit);
+      const stats = store.getStats();
+
+      return {
+        queryMeta: {
+          effectiveQuery: parsed.effectiveQuery,
+          mode: parsed.terms.length > 0 ? 'like_fallback' : 'filter_only',
+          ftsTerms: [],
+          likeTerms: parsed.terms,
+          totalMatched: hits.length,
+          returnedCount: sliced.length,
+          hasMore: offset + sliced.length < hits.length,
+        },
+        results: sliced,
+        coverageNotice: {
+          indexedConversationsCount: stats.conversationCount,
+          indexedMessagesCount: stats.totalMessages,
+          channelCoverage: null,
+          disclaimer:
+            'レガシー JSON 履歴ストアを検索しました。Phase 2 SQLite ストアへ移行すると FTS5 高速検索とカバレッジ管理が利用できます。',
+        },
+      };
+    },
+    async getChannelCoverage(conversationKey) {
+      store.reloadFromDisk();
+      const msgs = store.getRecentMessages(conversationKey, 100);
+      const first = msgs[0];
+      const last = msgs[msgs.length - 1];
+      return {
+        conversationKey,
+        platform: first?.platform ?? 'discord',
+        scope: first?.scope ?? 'unknown',
+        guild: first?.guild ?? null,
+        channel: first
+          ? { id: first.channel.id, name: first.channel.name, parentId: first.channel.parentId ?? null }
+          : null,
+        reachedBeginning: false,
+        messageCount: msgs.length,
+        earliestMessageAt: first ? (first.message.timestamp ?? first.message.capturedAt) : null,
+        latestMessageAt: last ? (last.message.timestamp ?? last.message.capturedAt) : null,
+        coverageIntervals: [],
+        onlineSessions: [],
+        possibleGaps: [{ from: null, to: new Date().toISOString(), reason: 'no_coverage' }],
+        channelJumpUrl: null,
+      };
     },
   };
 }
@@ -83,6 +289,7 @@ export function createHttpBridgeDataProvider(opts: {
       const qs = new URLSearchParams();
       if (params?.platform) qs.set('platform', params.platform);
       if (params?.scope) qs.set('scope', params.scope);
+      if (params?.query) qs.set('q', params.query);
       if (params?.limit !== undefined) qs.set('limit', String(params.limit));
       const query = qs.toString();
       const data = await getJson<{ conversations: ConversationSummary[] }>(
@@ -90,31 +297,65 @@ export function createHttpBridgeDataProvider(opts: {
       );
       return data.conversations ?? [];
     },
-    async getRecentMessages(conversationKey, limit = 20) {
+    async getRecentMessages(conversationKey, params) {
       const qs = new URLSearchParams({
         conversationKey,
-        limit: String(limit),
+        limit: String(params?.limit ?? 20),
       });
-      const data = await getJson<{ messages: NormalizedMessageEvent[] }>(`/v1/messages?${qs.toString()}`);
-      return data.messages ?? [];
+      if (params?.beforeMessageId) qs.set('beforeMessageId', params.beforeMessageId);
+      if (params?.includeDeleted !== undefined) qs.set('includeDeleted', params.includeDeleted ? '1' : '0');
+      const data = await getJson<{
+        messages: NormalizedMessageEvent[];
+        coverage?: RecentMessagesResult['coverage'];
+      }>(`/v1/messages?${qs.toString()}`);
+      return {
+        messages: data.messages ?? [],
+        ...(data.coverage ? { coverage: data.coverage } : {}),
+      };
     },
     async getMessageContext(conversationKey, messageId, params) {
       const qs = new URLSearchParams({
         conversationKey,
         messageId,
-        before: String(params?.before ?? 8),
-        after: String(params?.after ?? 4),
+        before: String(params?.before ?? 10),
+        after: String(params?.after ?? 10),
       });
-      const data = await getJson<{
-        target: NormalizedMessageEvent | null;
-        before: NormalizedMessageEvent[];
-        after: NormalizedMessageEvent[];
-      }>(`/v1/messages?${qs.toString()}`);
-      return {
-        target: data.target ?? null,
-        before: data.before ?? [],
-        after: data.after ?? [],
-      };
+      if (params?.includeDeleted !== undefined) qs.set('includeDeleted', params.includeDeleted ? '1' : '0');
+      if (params?.resolveReferences !== undefined) {
+        qs.set('resolveReferences', params.resolveReferences ? '1' : '0');
+      }
+      if (params?.guildIdHint) qs.set('guildId', params.guildIdHint);
+      if (params?.platformHint) qs.set('platform', params.platformHint);
+      return getJson<MessageContextResult>(`/v1/messages?${qs.toString()}`);
+    },
+    async searchMessages(params = {}) {
+      const qs = new URLSearchParams();
+      if (params.query) qs.set('q', params.query);
+      if (params.platform) qs.set('platform', params.platform);
+      if (params.scope) qs.set('scope', params.scope);
+      if (params.guildId) qs.set('guildId', params.guildId);
+      if (params.guildName) qs.set('guildName', params.guildName);
+      if (params.channelId) qs.set('channelId', params.channelId);
+      if (params.channelName) qs.set('channelName', params.channelName);
+      if (params.conversationKey) qs.set('conversationKey', params.conversationKey);
+      if (params.authorId) qs.set('authorId', params.authorId);
+      if (params.authorName) qs.set('authorName', params.authorName);
+      if (params.after) qs.set('after', params.after);
+      if (params.before) qs.set('before', params.before);
+      if (params.hasAttachments !== undefined) qs.set('hasAttachments', params.hasAttachments ? '1' : '0');
+      if (params.hasForwards !== undefined) qs.set('hasForwards', params.hasForwards ? '1' : '0');
+      if (params.includeDeleted !== undefined) qs.set('includeDeleted', params.includeDeleted ? '1' : '0');
+      if (params.sort) qs.set('sort', params.sort);
+      if (params.limit !== undefined) qs.set('limit', String(params.limit));
+      if (params.offset !== undefined) qs.set('offset', String(params.offset));
+      const qStr = qs.toString();
+      return getJson<SearchMessagesResult>(`/v1/search${qStr ? `?${qStr}` : ''}`);
+    },
+    async getChannelCoverage(conversationKey, params) {
+      const qs = new URLSearchParams({ conversationKey });
+      if (params?.after) qs.set('after', params.after);
+      if (params?.before) qs.set('before', params.before);
+      return getJson<ChannelCoverageReport>(`/v1/coverage?${qs.toString()}`);
     },
   };
 }
@@ -150,6 +391,10 @@ export const MCP_TOOLS = [
           enum: ['dm', 'guild', 'group', 'unknown'],
           description: '会話スコープで絞り込み',
         },
+        query: {
+          type: 'string',
+          description: 'サーバー名・チャンネル名・チャンネル ID の部分一致フィルタ',
+        },
         limit: {
           type: 'integer',
           minimum: 1,
@@ -163,7 +408,7 @@ export const MCP_TOOLS = [
   {
     name: 'get_recent_messages',
     description:
-      '指定した conversationKey の直近メッセージ履歴を時系列順（古→新）で取得します（読み取り専用）。',
+      '指定した conversationKey の直近メッセージ履歴を時系列順（古→新）とカバレッジ概要付きで取得します（読み取り専用）。',
     inputSchema: {
       type: 'object',
       required: ['conversationKey'],
@@ -178,6 +423,14 @@ export const MCP_TOOLS = [
           maximum: 100,
           description: '最大取得件数（既定 20）',
         },
+        beforeMessageId: {
+          type: 'string',
+          description: 'このメッセージ ID より古い履歴を取得するページング用カーソル',
+        },
+        includeDeleted: {
+          type: 'boolean',
+          description: '論理削除済みメッセージを含めるか（既定 true）',
+        },
       },
       additionalProperties: false,
     },
@@ -185,14 +438,26 @@ export const MCP_TOOLS = [
   {
     name: 'get_message_context',
     description:
-      '指定した会話・メッセージ ID を中心に前後メッセージの文脈を取得します（読み取り専用）。',
+      '指定したメッセージ（検索結果・リプライ元・転送元等）の前後文脈・参照解決・カバレッジ欠損判定を取得します。前後がローカル未取得の場合は Discord ジャンプ URL（suggestedJumpUrl）を返します（読み取り専用）。',
     inputSchema: {
       type: 'object',
-      required: ['conversationKey', 'messageId'],
+      required: ['messageId'],
       properties: {
         conversationKey: {
           type: 'string',
-          description: '会話キー（例: discord:channel:1234567890）',
+          description: '会話キー（例: discord:channel:1234567890）。省略時は channelId から自動組立',
+        },
+        channelId: {
+          type: 'string',
+          description: 'チャンネル ID（conversationKey 省略時のショートカット。replyTo / forwards 参照に便利）',
+        },
+        guildId: {
+          type: 'string',
+          description: '未取得メッセージでもジャンプ URL を組み立てるための任意サーバー ID ヒント',
+        },
+        platform: {
+          type: 'string',
+          description: 'プラットフォーム名（既定 discord）',
         },
         messageId: {
           type: 'string',
@@ -202,13 +467,136 @@ export const MCP_TOOLS = [
           type: 'integer',
           minimum: 0,
           maximum: 50,
-          description: '直前の件数（既定 8）',
+          description: '直前の件数（既定 10）',
         },
         after: {
           type: 'integer',
           minimum: 0,
           maximum: 50,
-          description: '直後の件数（既定 4）',
+          description: '直後の件数（既定 10）',
+        },
+        includeDeleted: {
+          type: 'boolean',
+          description: '削除済みメッセージを含めるか（既定 true）',
+        },
+        resolveReferences: {
+          type: 'boolean',
+          description: '対象メッセージのリプライ元・転送元をローカル DB で追加解決するか（既定 true）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'search_messages',
+    description:
+      'ローカル SQLite + FTS5 に受動保存された全サーバー・全 DM のメッセージを横断検索します（3文字以上は FTS5 trigram、1〜2文字は LIKE 自動フォールバック、読み取り専用）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          maxLength: 200,
+          description: '検索キーワード（スペース区切り AND・"フレーズ"対応。フィルタのみ指定時は省略可）',
+        },
+        platform: {
+          type: 'string',
+          description: 'SNS プラットフォーム（例: discord）',
+        },
+        scope: {
+          type: 'string',
+          enum: ['dm', 'guild', 'group', 'unknown'],
+        },
+        guildId: {
+          type: 'string',
+          description: 'サーバー / スペース ID',
+        },
+        guildName: {
+          type: 'string',
+          description: 'サーバー / スペース名の部分一致フィルタ',
+        },
+        channelId: {
+          type: 'string',
+        },
+        channelName: {
+          type: 'string',
+          description: 'チャンネル名の部分一致フィルタ',
+        },
+        conversationKey: {
+          type: 'string',
+        },
+        authorId: {
+          type: 'string',
+        },
+        authorName: {
+          type: 'string',
+          description: '送信者表示名の部分一致フィルタ',
+        },
+        after: {
+          type: 'string',
+          description: 'この ISO-8601 日時以降',
+        },
+        before: {
+          type: 'string',
+          description: 'この ISO-8601 日時以前',
+        },
+        hasAttachments: {
+          type: 'boolean',
+        },
+        hasForwards: {
+          type: 'boolean',
+        },
+        includeDeleted: {
+          type: 'boolean',
+          description: '論理削除済みメッセージを含めるか（既定 false）',
+        },
+        sort: {
+          type: 'string',
+          enum: ['newest', 'oldest', 'relevance'],
+          description: '並び順（既定 newest、関連度順は relevance）',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          description: '最大取得件数（既定 20）',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 500,
+          description: 'ページングオフセット（既定 0）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_channel_coverage',
+    description:
+      '指定チャンネルの連続取得済みカバレッジ区間・WebSocket オンライン観測区間・欠損候補期間（possibleGaps）を確認します（読み取り専用）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationKey: {
+          type: 'string',
+          description: '会話キー（例: discord:channel:1234567890）',
+        },
+        channelId: {
+          type: 'string',
+          description: 'チャンネル ID（conversationKey 省略時のショートカット）',
+        },
+        platform: {
+          type: 'string',
+          description: 'プラットフォーム名（既定 discord）',
+        },
+        after: {
+          type: 'string',
+          description: 'オンラインセッション照会の下限日時 (ISO-8601)',
+        },
+        before: {
+          type: 'string',
+          description: 'オンラインセッション照会の上限日時 (ISO-8601)',
         },
       },
       additionalProperties: false,
@@ -217,6 +605,18 @@ export const MCP_TOOLS = [
 ] as const;
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
+
+function optString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function optBool(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function optInt(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback;
+}
 
 export class McpHistoryServer {
   constructor(private readonly provider: McpDataProvider) {}
@@ -262,7 +662,7 @@ export class McpHistoryServer {
           },
           serverInfo: {
             name: 'orca-social-bridge-mcp',
-            version: '0.1.0',
+            version: '0.2.0',
           },
         },
       };
@@ -336,38 +736,115 @@ export class McpHistoryServer {
     };
   }
 
+  private resolveConversationKey(args: Record<string, unknown>): { conversationKey: string; platform: string } {
+    const platform = optString(args.platform) ?? 'discord';
+    const explicitKey = optString(args.conversationKey);
+    if (explicitKey) {
+      return { conversationKey: explicitKey, platform };
+    }
+    const channelId = optString(args.channelId);
+    if (channelId) {
+      return { conversationKey: `${platform}:channel:${channelId}`, platform };
+    }
+    throw new Error('conversationKey または channelId が必須です');
+  }
+
   private async executeTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (name === 'list_conversations') {
-      const platform = typeof args.platform === 'string' && args.platform.trim() ? args.platform.trim() : undefined;
+      const platform = optString(args.platform);
       const scope =
         typeof args.scope === 'string' && ['dm', 'guild', 'group', 'unknown'].includes(args.scope)
           ? (args.scope as ConversationScope)
           : undefined;
-      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : 30;
-      const conversations = await this.provider.listConversations({ platform, scope, limit });
+      const query = optString(args.query);
+      const limit = optInt(args.limit, 30);
+      const conversations = await this.provider.listConversations({ platform, scope, query, limit });
       return { count: conversations.length, conversations };
     }
 
     if (name === 'get_recent_messages') {
-      const conversationKey = typeof args.conversationKey === 'string' ? args.conversationKey.trim() : '';
+      const conversationKey = optString(args.conversationKey);
       if (!conversationKey) {
         throw new Error('conversationKey は必須です');
       }
-      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : 20;
-      const messages = await this.provider.getRecentMessages(conversationKey, limit);
-      return { conversationKey, count: messages.length, messages };
+      const limit = optInt(args.limit, 20);
+      const beforeMessageId = optString(args.beforeMessageId);
+      const includeDeleted = optBool(args.includeDeleted) ?? true;
+      const res = await this.provider.getRecentMessages(conversationKey, {
+        limit,
+        beforeMessageId,
+        includeDeleted,
+      });
+      return {
+        conversationKey,
+        count: res.messages.length,
+        messages: res.messages,
+        ...(res.coverage ? { coverage: res.coverage } : {}),
+      };
     }
 
     if (name === 'get_message_context') {
-      const conversationKey = typeof args.conversationKey === 'string' ? args.conversationKey.trim() : '';
-      const messageId = typeof args.messageId === 'string' ? args.messageId.trim() : '';
-      if (!conversationKey || !messageId) {
-        throw new Error('conversationKey と messageId は必須です');
+      const { conversationKey, platform } = this.resolveConversationKey(args);
+      const messageId = optString(args.messageId);
+      if (!messageId) {
+        throw new Error('messageId は必須です');
       }
-      const before = typeof args.before === 'number' && Number.isFinite(args.before) ? Math.floor(args.before) : 8;
-      const after = typeof args.after === 'number' && Number.isFinite(args.after) ? Math.floor(args.after) : 4;
-      const ctx = await this.provider.getMessageContext(conversationKey, messageId, { before, after });
-      return { conversationKey, messageId, ...ctx };
+      const before = optInt(args.before, 10);
+      const after = optInt(args.after, 10);
+      const includeDeleted = optBool(args.includeDeleted) ?? true;
+      const resolveReferences = optBool(args.resolveReferences) ?? true;
+      const guildIdHint = optString(args.guildId) ?? null;
+
+      const ctx = await this.provider.getMessageContext(conversationKey, messageId, {
+        before,
+        after,
+        includeDeleted,
+        resolveReferences,
+        guildIdHint,
+        platformHint: platform,
+      });
+      return { ...ctx };
+    }
+
+    if (name === 'search_messages') {
+      const scope =
+        typeof args.scope === 'string' && ['dm', 'guild', 'group', 'unknown'].includes(args.scope)
+          ? (args.scope as ConversationScope)
+          : undefined;
+      const sortRaw = optString(args.sort);
+      const sort: SearchSortOrder =
+        sortRaw === 'oldest' || sortRaw === 'relevance' || sortRaw === 'newest' ? sortRaw : 'newest';
+
+      const result = await this.provider.searchMessages({
+        query: optString(args.query),
+        platform: optString(args.platform),
+        scope,
+        guildId: optString(args.guildId),
+        guildName: optString(args.guildName),
+        channelId: optString(args.channelId),
+        channelName: optString(args.channelName),
+        conversationKey: optString(args.conversationKey),
+        authorId: optString(args.authorId),
+        authorName: optString(args.authorName),
+        after: optString(args.after),
+        before: optString(args.before),
+        hasAttachments: optBool(args.hasAttachments),
+        hasForwards: optBool(args.hasForwards),
+        includeDeleted: optBool(args.includeDeleted) ?? false,
+        sort,
+        limit: optInt(args.limit, 20),
+        offset: optInt(args.offset, 0),
+      });
+      return { ...result };
+    }
+
+    if (name === 'get_channel_coverage') {
+      const { conversationKey } = this.resolveConversationKey(args);
+      const report = await this.provider.getChannelCoverage(conversationKey, {
+        after: optString(args.after),
+        before: optString(args.before),
+      });
+      return { ...report };
     }
 
     throw new Error(`未定義のツールです: ${name}`);

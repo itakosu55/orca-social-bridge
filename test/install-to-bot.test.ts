@@ -275,4 +275,31 @@ describe('orca/scripts/install-to-bot.mjs', () => {
       rmSync(fakeOrcaHome, { recursive: true, force: true });
     }
   });
+
+  it('Phase 2: 既定で --db-file (data/bridge.sqlite) を使い、明示指定 --db-file / レガシー --history-file も正しく構築すること', async () => {
+    const fakeOrcaHome = mkdtempSync(join(tmpdir(), 'osb-orca-dbfile-'));
+    try {
+      const mod = await loadScriptModule();
+
+      const defaultPlan = mod.buildInstallPlan(
+        mod.parseArgs(['--bot', '連絡対応', '--orca-home', fakeOrcaHome, '--dry-run']),
+      );
+      expect(defaultPlan.mcp?.command).toContain('--db-file');
+      expect(defaultPlan.mcp?.command).toContain('bridge.sqlite');
+
+      const customDb = join(fakeOrcaHome, 'custom.sqlite');
+      const customPlan = mod.buildInstallPlan(
+        mod.parseArgs(['--bot', '連絡対応', '--orca-home', fakeOrcaHome, '--db-file', customDb, '--dry-run']),
+      );
+      expect(customPlan.mcp?.command).toContain(`--db-file "${resolve(customDb)}"`);
+
+      const legacyJson = join(fakeOrcaHome, 'legacy.json');
+      const legacyPlan = mod.buildInstallPlan(
+        mod.parseArgs(['--bot', '連絡対応', '--orca-home', fakeOrcaHome, '--history-file', legacyJson, '--dry-run']),
+      );
+      expect(legacyPlan.mcp?.command).toContain(`--history-file "${resolve(legacyJson)}"`);
+    } finally {
+      rmSync(fakeOrcaHome, { recursive: true, force: true });
+    }
+  });
 });

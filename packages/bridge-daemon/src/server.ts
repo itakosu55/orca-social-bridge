@@ -1,9 +1,11 @@
 // ローカル常駐ブリッジ HTTP サーバー（127.0.0.1 のみバインド・Bearer 認証必須）
 // エンドポイント:
-//   GET  /v1/health         稼働・認証確認
-//   POST /v1/events         拡張機能 / アダプタからの NormalizedMessageEvent 受信
+//   GET  /v1/health         稼働・認証・SQLite 状態確認
+//   POST /v1/events         拡張機能 / アダプタからのイベント・削除・カバレッジ観測・セッション・ディレクトリ原子取込
 //   GET  /v1/conversations  ローカル履歴の会話一覧取得
-//   GET  /v1/messages       ローカル履歴のメッセージ一覧／前後文脈取得
+//   GET  /v1/messages       ローカル履歴のメッセージ一覧／前後文脈取得（カバレッジ・ジャンプURL付き）
+//   GET  /v1/search         SQLite + FTS5 横断全文検索（1〜2文字 LIKE フォールバック対応）
+//   GET  /v1/coverage       指定チャンネルのカバレッジ区間・オンラインセッション・欠損候補確認
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -11,15 +13,25 @@ import {
   createSafeLogger,
   evaluateMessageEvent,
   JsonFilePendingStore,
-  LocalHistoryStore,
   MemoryPendingStore,
+  migrateLegacyHistoryJsonToSqlite,
+  parseCoverageObservation,
+  parseDirectoryUpdate,
+  parseNormalizedMessageDeleteEvent,
   parseNormalizedMessageEvent,
+  parseOnlineSessionEvent,
   PendingTracker,
+  SqliteHistoryStore,
   type Clock,
   type ConversationScope,
+  type CoverageObservation,
+  type DirectoryUpdatePayload,
+  type NormalizedMessageDeleteEvent,
   type NormalizedMessageEvent,
+  type OnlineSessionEvent,
   type OrcaWebhookPayload,
   type SafeLogger,
+  type SearchSortOrder,
 } from '@orca-social-bridge/core';
 import {
   buildOrcaWebhookPayload,
@@ -29,8 +41,8 @@ import {
 } from '@orca-social-bridge/orca-sink';
 import type { BridgeDaemonConfig } from './config.js';
 
-const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
-const BRIDGE_VERSION = '0.1.0';
+const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB（REST 50件 + ディレクトリ同期バッチ対応）
+const BRIDGE_VERSION = '0.2.0';
 
 function sha256Digest(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
@@ -63,7 +75,9 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; value: unknown } | { ok: false; status: number; error: string }> {
+async function readJsonBody(
+  req: IncomingMessage,
+): Promise<{ ok: true; value: unknown } | { ok: false; status: number; error: string }> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 
@@ -71,7 +85,7 @@ async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; value: un
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     totalBytes += buf.byteLength;
     if (totalBytes > MAX_BODY_BYTES) {
-      return { ok: false, status: 413, error: 'リクエストボディが上限（1 MiB）を超えています' };
+      return { ok: false, status: 413, error: 'リクエストボディが上限（2 MiB）を超えています' };
     }
     chunks.push(buf);
   }
@@ -85,6 +99,14 @@ async function readJsonBody(req: IncomingMessage): Promise<{ ok: true; value: un
   } catch {
     return { ok: false, status: 400, error: 'JSON パースに失敗しました' };
   }
+}
+
+function parseOptionalBoolParam(value: string | null): boolean | undefined {
+  if (value === null || value.trim() === '') return undefined;
+  const lower = value.trim().toLowerCase();
+  if (lower === '1' || lower === 'true' || lower === 'yes') return true;
+  if (lower === '0' || lower === 'false' || lower === 'no') return false;
+  return undefined;
 }
 
 export interface BridgeServerDeps {
@@ -101,18 +123,23 @@ export interface IngestSummary {
   canceled: number;
   storedOnly: number;
   duplicates: number;
+  deletionsApplied: number;
+  coverageUpdated: number;
+  sessionsUpdated: number;
+  directoryUpdated: number;
   rejected: number;
   errors: string[];
 }
 
 export interface BridgeServerHandle {
   readonly server: Server;
-  readonly store: LocalHistoryStore;
+  readonly store: SqliteHistoryStore;
   readonly tracker: PendingTracker;
   readonly logger: SafeLogger;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
   ingestRawEvents(rawItems: readonly unknown[]): IngestSummary;
+  ingestRawBody(rawBody: unknown): IngestSummary;
   getStats(): Record<string, unknown>;
 }
 
@@ -137,12 +164,18 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
 
   const startedAtMs = Date.now();
 
-  const store = new LocalHistoryStore({
-    filePath: config.historyFile ?? undefined,
-    maxMessagesPerConversation: config.historyMaxPerConversation,
-    maxConversations: config.historyMaxConversations,
+  const store = new SqliteHistoryStore({
+    dbPath: config.dbFile ?? ':memory:',
+    retentionDays: config.dbRetentionDays,
     logger,
   });
+
+  // Phase 1 history.json が存在すれば初回起動時に冪等な自動移行を実施
+  if (config.historyFile) {
+    migrateLegacyHistoryJsonToSqlite(store, config.historyFile, logger);
+  }
+  // 前回異常終了時に開きっぱなしだったオンラインセッションを閉じる
+  store.closeStaleOpenSessions('daemon_restarted');
 
   const pendingStore = config.pendingFile
     ? new JsonFilePendingStore(config.pendingFile, logger)
@@ -190,20 +223,34 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     eventsForwarded: 0,
     eventsCanceledByOwner: 0,
     eventsStoredOnly: 0,
+    deletionsApplied: 0,
+    coverageObservations: 0,
+    sessionEvents: 0,
   };
 
-  function ingestRawEvents(rawItems: readonly unknown[]): IngestSummary {
+  function ingestParsedBatch(input: {
+    rawEvents: readonly unknown[];
+    rawDeletions: readonly unknown[];
+    rawCoverage: readonly unknown[];
+    rawSessions: readonly unknown[];
+    rawDirectory: unknown;
+  }): IngestSummary {
     const summary: IngestSummary = {
       accepted: 0,
       forwarded: 0,
       canceled: 0,
       storedOnly: 0,
       duplicates: 0,
+      deletionsApplied: 0,
+      coverageUpdated: 0,
+      sessionsUpdated: 0,
+      directoryUpdated: 0,
       rejected: 0,
       errors: [],
     };
 
-    for (const raw of rawItems) {
+    const validEvents: NormalizedMessageEvent[] = [];
+    for (const raw of input.rawEvents) {
       const parsed = parseNormalizedMessageEvent(raw);
       if (!parsed.ok) {
         summary.rejected += 1;
@@ -211,15 +258,85 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         summary.errors.push(parsed.error);
         continue;
       }
+      validEvents.push(parsed.value);
+    }
 
-      const event: NormalizedMessageEvent = parsed.value;
+    const validDeletions: NormalizedMessageDeleteEvent[] = [];
+    for (const rawDel of input.rawDeletions) {
+      const parsed = parseNormalizedMessageDeleteEvent(rawDel);
+      if (!parsed.ok) {
+        summary.rejected += 1;
+        ingestStats.eventsRejected += 1;
+        summary.errors.push(parsed.error);
+        continue;
+      }
+      validDeletions.push(parsed.value);
+    }
+
+    const validCoverage: CoverageObservation[] = [];
+    for (const rawObs of input.rawCoverage) {
+      const parsed = parseCoverageObservation(rawObs);
+      if (!parsed.ok) {
+        summary.rejected += 1;
+        ingestStats.eventsRejected += 1;
+        summary.errors.push(parsed.error);
+        continue;
+      }
+      validCoverage.push(parsed.value);
+    }
+
+    const validSessions: OnlineSessionEvent[] = [];
+    for (const rawSess of input.rawSessions) {
+      const parsed = parseOnlineSessionEvent(rawSess);
+      if (!parsed.ok) {
+        summary.rejected += 1;
+        ingestStats.eventsRejected += 1;
+        summary.errors.push(parsed.error);
+        continue;
+      }
+      validSessions.push(parsed.value);
+    }
+
+    let validDirectory: DirectoryUpdatePayload | undefined;
+    if (input.rawDirectory !== undefined && input.rawDirectory !== null) {
+      const parsedDir = parseDirectoryUpdate(input.rawDirectory);
+      if (parsedDir.ok) {
+        validDirectory = parsedDir.value;
+      } else {
+        summary.rejected += 1;
+        summary.errors.push(parsedDir.error);
+      }
+    }
+
+    // 1. 単一トランザクションで SQLite へ原子格納
+    if (
+      validEvents.length > 0 ||
+      validDeletions.length > 0 ||
+      validCoverage.length > 0 ||
+      validSessions.length > 0 ||
+      validDirectory
+    ) {
+      const batchRes = store.ingestBatch({
+        ...(validEvents.length > 0 ? { events: validEvents } : {}),
+        ...(validDeletions.length > 0 ? { deletions: validDeletions } : {}),
+        ...(validCoverage.length > 0 ? { coverageObservations: validCoverage } : {}),
+        ...(validSessions.length > 0 ? { sessionEvents: validSessions } : {}),
+        ...(validDirectory ? { directory: validDirectory } : {}),
+      });
+      summary.deletionsApplied = batchRes.deletionsApplied;
+      summary.coverageUpdated = batchRes.coverageUpdated;
+      summary.sessionsUpdated = batchRes.sessionsUpdated;
+      summary.directoryUpdated = batchRes.directoryUpdated;
+      ingestStats.deletionsApplied += batchRes.deletionsApplied;
+      ingestStats.coverageObservations += batchRes.coverageUpdated;
+      ingestStats.sessionEvents += batchRes.sessionsUpdated;
+    }
+
+    // 2. フィルタ判定（DM / 自分宛てメンション / allowlist / オーナー返信キャンセル）
+    for (const event of validEvents) {
       summary.accepted += 1;
       ingestStats.eventsReceived += 1;
 
-      // 1. すべての捕捉イベントは直近文脈用にローカル履歴ストアへ保持
-      store.upsert(event);
-
-      // 2. フィルタ判定（DM / 自分宛てメンション / allowlist / オーナー返信キャンセル）
       const decision = evaluateMessageEvent(event, config.filter);
       if (decision.action === 'cancel_pending') {
         const canceledCount = tracker.cancel(event.conversationKey);
@@ -242,15 +359,67 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       }
     }
 
+    // 3. デバウンス保留中のメッセージが削除された場合は保留バッチから除外
+    for (const del of validDeletions) {
+      const removed = tracker.removeMessages(del.conversationKey, del.messageIds);
+      if (removed > 0) {
+        logger.info(`削除イベントにより保留バッチから ${removed} 件を除外しました (${del.conversationKey})`);
+      }
+    }
+
     return summary;
   }
 
+  function ingestRawEvents(rawItems: readonly unknown[]): IngestSummary {
+    return ingestParsedBatch({
+      rawEvents: rawItems,
+      rawDeletions: [],
+      rawCoverage: [],
+      rawSessions: [],
+      rawDirectory: undefined,
+    });
+  }
+
+  function ingestRawBody(rawBody: unknown): IngestSummary {
+    if (Array.isArray(rawBody)) {
+      return ingestRawEvents(rawBody);
+    }
+    if (rawBody && typeof rawBody === 'object') {
+      const obj = rawBody as Record<string, unknown>;
+      const isEnvelope =
+        Array.isArray(obj.events) ||
+        Array.isArray(obj.deletions) ||
+        Array.isArray(obj.coverageObservations) ||
+        Array.isArray(obj.sessionEvents) ||
+        obj.directory !== undefined;
+
+      if (isEnvelope) {
+        return ingestParsedBatch({
+          rawEvents: Array.isArray(obj.events) ? obj.events : [],
+          rawDeletions: Array.isArray(obj.deletions) ? obj.deletions : [],
+          rawCoverage: Array.isArray(obj.coverageObservations) ? obj.coverageObservations : [],
+          rawSessions: Array.isArray(obj.sessionEvents) ? obj.sessionEvents : [],
+          rawDirectory: obj.directory,
+        });
+      }
+    }
+    return ingestRawEvents([rawBody]);
+  }
+
   function getStats(): Record<string, unknown> {
+    const historyStats = store.getStats();
     return {
       uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
       ingest: { ...ingestStats },
       tracker: tracker.getStats(),
-      history: store.getStats(),
+      history: historyStats,
+      storage: {
+        engine: 'sqlite',
+        walMode: historyStats.walMode,
+        dbConfigured: config.dbFile !== null,
+        retentionDays: config.dbRetentionDays,
+      },
+      onlineSessionActive: historyStats.onlineSessionActive,
       webhook: {
         configured: config.orcaWebhookUrl.length > 0 && !config.dryRun,
         signed: config.orcaWebhookSecret.length > 0,
@@ -297,15 +466,15 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             return;
           }
 
-          const rawBody = parsedBody.value;
-          const items = Array.isArray(rawBody)
-            ? rawBody
-            : rawBody && typeof rawBody === 'object' && Array.isArray((rawBody as { events?: unknown }).events)
-              ? ((rawBody as { events: unknown[] }).events)
-              : [rawBody];
+          const summary = ingestRawBody(parsedBody.value);
+          const totalAcceptedAnything =
+            summary.accepted +
+            summary.deletionsApplied +
+            summary.coverageUpdated +
+            summary.sessionsUpdated +
+            summary.directoryUpdated;
 
-          const summary = ingestRawEvents(items);
-          if (summary.accepted === 0 && summary.rejected > 0) {
+          if (totalAcceptedAnything === 0 && summary.rejected > 0) {
             sendJson(res, 400, { ok: false, error: summary.errors[0] ?? '不正なイベントです', ...summary });
             return;
           }
@@ -321,37 +490,113 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             scopeRaw && ['dm', 'guild', 'group', 'unknown'].includes(scopeRaw)
               ? (scopeRaw as ConversationScope)
               : undefined;
+          const query = url.searchParams.get('q') ?? undefined;
           const limitRaw = Number(url.searchParams.get('limit') ?? '50');
           const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 50;
 
-          const conversations = store.listConversations({ platform, scope, limit });
+          const conversations = store.listConversations({ platform, scope, query, limit });
           sendJson(res, 200, { ok: true, count: conversations.length, conversations });
           return;
         }
 
         if (method === 'GET' && url.pathname === '/v1/messages') {
-          const conversationKey = (url.searchParams.get('conversationKey') ?? '').trim();
+          const rawConvKey = (url.searchParams.get('conversationKey') ?? '').trim();
+          const rawChannelId = (url.searchParams.get('channelId') ?? '').trim();
+          const platformHint = (url.searchParams.get('platform') ?? 'discord').trim() || 'discord';
+          const conversationKey = rawConvKey || (rawChannelId ? `${platformHint}:channel:${rawChannelId}` : '');
           if (!conversationKey) {
-            sendJson(res, 400, { ok: false, error: 'conversationKey クエリパラメータが必須です' });
+            sendJson(res, 400, { ok: false, error: 'conversationKey または channelId クエリパラメータが必須です' });
             return;
           }
 
           const messageId = (url.searchParams.get('messageId') ?? '').trim();
+          const includeDeleted = parseOptionalBoolParam(url.searchParams.get('includeDeleted'));
+
           if (messageId) {
-            const before = Number(url.searchParams.get('before') ?? '8');
-            const after = Number(url.searchParams.get('after') ?? '4');
+            const before = Number(url.searchParams.get('before') ?? '10');
+            const after = Number(url.searchParams.get('after') ?? '10');
+            const resolveReferences = parseOptionalBoolParam(url.searchParams.get('resolveReferences')) ?? true;
+            const guildIdHint = (url.searchParams.get('guildId') ?? '').trim() || null;
             const ctx = store.getMessageContext(conversationKey, messageId, {
-              before: Number.isFinite(before) ? Math.floor(before) : 8,
-              after: Number.isFinite(after) ? Math.floor(after) : 4,
+              before: Number.isFinite(before) ? Math.floor(before) : 10,
+              after: Number.isFinite(after) ? Math.floor(after) : 10,
+              includeDeleted: includeDeleted ?? true,
+              resolveReferences,
+              guildIdHint,
+              platformHint,
             });
-            sendJson(res, 200, { ok: true, conversationKey, messageId, ...ctx });
+            sendJson(res, 200, { ok: true, ...ctx });
             return;
           }
 
           const limitRaw = Number(url.searchParams.get('limit') ?? '20');
           const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 20;
-          const messages = store.getRecentMessages(conversationKey, limit);
-          sendJson(res, 200, { ok: true, conversationKey, count: messages.length, messages });
+          const beforeMessageId = (url.searchParams.get('beforeMessageId') ?? '').trim() || undefined;
+          const recent = store.getRecentMessagesWithCoverage(conversationKey, {
+            limit,
+            beforeMessageId,
+            includeDeleted: includeDeleted ?? true,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            conversationKey,
+            count: recent.messages.length,
+            messages: recent.messages,
+            coverage: recent.coverage,
+          });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/search') {
+          const scopeRaw = url.searchParams.get('scope');
+          const scope =
+            scopeRaw && ['dm', 'guild', 'group', 'unknown'].includes(scopeRaw)
+              ? (scopeRaw as ConversationScope)
+              : undefined;
+          const sortRaw = url.searchParams.get('sort');
+          const sort: SearchSortOrder =
+            sortRaw === 'oldest' || sortRaw === 'relevance' || sortRaw === 'newest' ? sortRaw : 'newest';
+          const limitRaw = Number(url.searchParams.get('limit') ?? '20');
+          const offsetRaw = Number(url.searchParams.get('offset') ?? '0');
+
+          const result = store.searchMessages({
+            query: url.searchParams.get('q') ?? undefined,
+            platform: url.searchParams.get('platform') ?? undefined,
+            scope,
+            guildId: url.searchParams.get('guildId') ?? undefined,
+            guildName: url.searchParams.get('guildName') ?? undefined,
+            channelId: url.searchParams.get('channelId') ?? undefined,
+            channelName: url.searchParams.get('channelName') ?? undefined,
+            conversationKey: url.searchParams.get('conversationKey') ?? undefined,
+            authorId: url.searchParams.get('authorId') ?? undefined,
+            authorName: url.searchParams.get('authorName') ?? undefined,
+            after: url.searchParams.get('after') ?? undefined,
+            before: url.searchParams.get('before') ?? undefined,
+            hasAttachments: parseOptionalBoolParam(url.searchParams.get('hasAttachments')),
+            hasForwards: parseOptionalBoolParam(url.searchParams.get('hasForwards')),
+            includeDeleted: parseOptionalBoolParam(url.searchParams.get('includeDeleted')) ?? false,
+            sort,
+            limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 20,
+            offset: Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0,
+          });
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/coverage') {
+          const rawConvKey = (url.searchParams.get('conversationKey') ?? '').trim();
+          const rawChannelId = (url.searchParams.get('channelId') ?? '').trim();
+          const platform = (url.searchParams.get('platform') ?? 'discord').trim() || 'discord';
+          const conversationKey = rawConvKey || (rawChannelId ? `${platform}:channel:${rawChannelId}` : '');
+          if (!conversationKey) {
+            sendJson(res, 400, { ok: false, error: 'conversationKey または channelId が必須です' });
+            return;
+          }
+          const report = store.getChannelCoverage(conversationKey, {
+            after: url.searchParams.get('after') ?? undefined,
+            before: url.searchParams.get('before') ?? undefined,
+          });
+          sendJson(res, 200, { ok: true, ...report });
           return;
         }
 
@@ -394,8 +639,11 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose());
       });
+      // 終了時に WAL チェックポイントを実施してから SQLite をクリーンに閉じる
+      store.close(true);
     },
     ingestRawEvents,
+    ingestRawBody,
     getStats,
   };
 }

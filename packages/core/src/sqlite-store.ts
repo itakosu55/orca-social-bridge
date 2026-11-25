@@ -1,0 +1,2323 @@
+// SQLite + FTS5 (trigram) ローカル履歴・横断検索・カバレッジ・オンラインセッション永続ストア
+// Node.js 組み込み `node:sqlite` (DatabaseSync) を使用（ゼロ依存・ネイティブビルド不要）。
+// ※ ブラウザ拡張エントリポイント (`browser.ts`) からは絶対に import しないこと。
+
+import { existsSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import {
+  deriveIntervalFromObservation,
+  evaluateEffectiveCoverage,
+  extractIntervalBounds,
+  findIntervalContainingSortKey,
+  mergeCoverageIntervals,
+  toCoverageIntervalRecord,
+  type RawCoverageInterval,
+} from './coverage.js';
+import { buildContainsLikePattern, parseSearchQuery } from './query-parser.js';
+import { safeTruncate, type SafeLogger } from './sanitize.js';
+import {
+  SCHEMA_VERSION,
+  type AttachmentMeta,
+  type ChannelCoverageReport,
+  type ConversationScope,
+  type ConversationSummary,
+  type CoverageObservation,
+  type DirectoryUpdatePayload,
+  type ForwardEmbedSummary,
+  type ForwardSnapshot,
+  type IngestBatchPayload,
+  type MessageCaptureOrigin,
+  type MessageContextResult,
+  type MessageReferenceType,
+  type MessageReplyRef,
+  type NormalizedMessageBody,
+  type NormalizedMessageDeleteEvent,
+  type NormalizedMessageEvent,
+  type OnlineSessionEvent,
+  type OnlineSessionRecord,
+  type OrcaWebhookContextItem,
+  type ResolvedForwardSource,
+  type ResolvedReplyReference,
+  type SearchMessageHit,
+  type SearchMessagesOptions,
+  type SearchMessagesResult,
+} from './schema.js';
+import {
+  buildDiscordJumpUrl,
+  buildMessageSortKey,
+  isSnowflakeId,
+  snowflakeToSortKey,
+} from './snowflake.js';
+
+export interface SqliteHistoryStoreOptions {
+  /** SQLite DB ファイルパス（テスト用 ':memory:' 指定可） */
+  dbPath: string;
+  /** 読み取り専用モード（mcp-cli 用: PRAGMA query_only = ON で書込を厳格禁止） */
+  readOnly?: boolean;
+  /** メッセージ保持日数（0 または未指定 = 無制限保持） */
+  retentionDays?: number;
+  logger?: SafeLogger;
+}
+
+export interface BatchIngestResult {
+  messagesUpserted: number;
+  deletionsApplied: number;
+  coverageUpdated: number;
+  sessionsUpdated: number;
+  directoryUpdated: number;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS bridge_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spaces (
+  platform TEXT NOT NULL,
+  space_id TEXT NOT NULL,
+  name TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (platform, space_id)
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+  conversation_key TEXT PRIMARY KEY,
+  platform TEXT NOT NULL,
+  source TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  space_id TEXT,
+  space_name TEXT,
+  channel_id TEXT NOT NULL,
+  channel_name TEXT,
+  parent_channel_id TEXT,
+  id_ordering TEXT NOT NULL DEFAULT 'snowflake',
+  reached_beginning INTEGER NOT NULL DEFAULT 0,
+  earliest_message_id TEXT,
+  latest_message_id TEXT,
+  last_message_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_conversations_platform_scope_last
+  ON conversations(platform, scope, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversations_space
+  ON conversations(platform, space_id);
+
+CREATE TABLE IF NOT EXISTS messages (
+  rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT NOT NULL,
+  conversation_key TEXT NOT NULL REFERENCES conversations(conversation_key) ON DELETE CASCADE,
+  message_id TEXT NOT NULL,
+  sort_key TEXT NOT NULL,
+  is_snowflake INTEGER NOT NULL DEFAULT 1,
+  source TEXT NOT NULL,
+  capture_origin TEXT NOT NULL,
+  author_id TEXT,
+  author_name TEXT NOT NULL DEFAULT '(不明な送信者)',
+  author_is_bot INTEGER NOT NULL DEFAULT 0,
+  is_self INTEGER NOT NULL DEFAULT 0,
+  mentions_self INTEGER NOT NULL DEFAULT 0,
+  mentioned_user_ids_json TEXT NOT NULL DEFAULT '[]',
+
+  content TEXT NOT NULL DEFAULT '',
+  content_known INTEGER NOT NULL DEFAULT 1,
+
+  reference_type TEXT,
+  reply_to_message_id TEXT,
+  reply_to_channel_id TEXT,
+  reply_to_guild_id TEXT,
+  reply_to_author_id TEXT,
+  reply_to_author_name TEXT,
+  reply_to_content_preview TEXT,
+
+  forwards_json TEXT NOT NULL DEFAULT '[]',
+  forwards_text TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  attachments_text TEXT NOT NULL DEFAULT '',
+  embed_count INTEGER NOT NULL DEFAULT 0,
+  embeds_json TEXT NOT NULL DEFAULT '[]',
+  embeds_text TEXT NOT NULL DEFAULT '',
+
+  timestamp TEXT,
+  edited_timestamp TEXT,
+  edit_count INTEGER NOT NULL DEFAULT 0,
+  is_deleted INTEGER NOT NULL DEFAULT 0,
+  deleted_at TEXT,
+  captured_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  jump_url TEXT,
+
+  UNIQUE(platform, conversation_key, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_conv_sort
+  ON messages(conversation_key, sort_key);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_ts
+  ON messages(conversation_key, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_platform_deleted_ts
+  ON messages(platform, is_deleted, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_author_ts
+  ON messages(author_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_reply_target
+  ON messages(reply_to_channel_id, reply_to_message_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  content,
+  forwards_text,
+  attachments_text,
+  embeds_text,
+  author_name,
+  content='messages',
+  content_rowid='rowid',
+  tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, content, forwards_text, attachments_text, embeds_text, author_name)
+  VALUES (new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name)
+  VALUES ('delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, forwards_text, attachments_text, embeds_text, author_name ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name)
+  VALUES ('delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name);
+  INSERT INTO messages_fts(rowid, content, forwards_text, attachments_text, embeds_text, author_name)
+  VALUES (new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name);
+END;
+
+CREATE TABLE IF NOT EXISTS coverage_intervals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_key TEXT NOT NULL REFERENCES conversations(conversation_key) ON DELETE CASCADE,
+  start_sort_key TEXT NOT NULL,
+  end_sort_key TEXT NOT NULL,
+  start_message_id TEXT,
+  end_message_id TEXT,
+  includes_beginning INTEGER NOT NULL DEFAULT 0,
+  source_kind TEXT NOT NULL,
+  observed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_coverage_conv_range
+  ON coverage_intervals(conversation_key, start_sort_key, end_sort_key);
+
+CREATE TABLE IF NOT EXISTS online_sessions (
+  session_id TEXT PRIMARY KEY,
+  platform TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  ended_at TEXT,
+  start_reason TEXT NOT NULL,
+  end_reason TEXT,
+  had_decode_gap INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_sessions_platform_time
+  ON online_sessions(platform, started_at, ended_at);
+`;
+
+const SEARCH_DISCLAIMER =
+  'ローカル DB に受動記録済みのメッセージのみが検索対象です。未閲覧チャンネルや監視オフライン期間のメッセージは含まれない可能性があります。';
+
+interface DbMessageJoinedRow {
+  platform: string;
+  conversation_key: string;
+  message_id: string;
+  sort_key: string;
+  is_snowflake: number;
+  source: string;
+  capture_origin: string;
+  author_id: string | null;
+  author_name: string;
+  author_is_bot: number;
+  is_self: number;
+  mentions_self: number;
+  mentioned_user_ids_json: string;
+  content: string;
+  content_known: number;
+  reference_type: string | null;
+  reply_to_message_id: string | null;
+  reply_to_channel_id: string | null;
+  reply_to_guild_id: string | null;
+  reply_to_author_id: string | null;
+  reply_to_author_name: string | null;
+  reply_to_content_preview: string | null;
+  forwards_json: string;
+  attachments_json: string;
+  embed_count: number;
+  embeds_json: string;
+  timestamp: string | null;
+  edited_timestamp: string | null;
+  edit_count: number;
+  is_deleted: number;
+  deleted_at: string | null;
+  captured_at: string;
+  updated_at: string;
+  jump_url: string | null;
+  // conversations 結合列
+  scope: string;
+  space_id: string | null;
+  space_name: string | null;
+  channel_id: string;
+  channel_name: string | null;
+  parent_channel_id: string | null;
+  // 検索時のみ
+  rank_score?: number | null;
+  content_snippet?: string | null;
+}
+
+function safeJsonParseArray<T>(raw: string | null | undefined): T[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function flattenForwardsText(forwards: readonly ForwardSnapshot[]): string {
+  if (forwards.length === 0) return '';
+  const parts: string[] = [];
+  for (const fwd of forwards) {
+    if (fwd.content.trim()) parts.push(fwd.content.trim());
+    for (const emb of fwd.embeds) {
+      if (emb.title) parts.push(emb.title);
+      if (emb.description) parts.push(emb.description);
+    }
+    for (const att of fwd.attachments) {
+      parts.push(att.filename);
+      if (att.description) parts.push(att.description);
+    }
+  }
+  return parts.join('\n');
+}
+
+function flattenAttachmentsText(attachments: readonly AttachmentMeta[]): string {
+  if (attachments.length === 0) return '';
+  const parts: string[] = [];
+  for (const att of attachments) {
+    parts.push(att.filename);
+    if (att.description) parts.push(att.description);
+  }
+  return parts.join(' ');
+}
+
+function flattenEmbedsText(embeds: readonly ForwardEmbedSummary[]): string {
+  if (embeds.length === 0) return '';
+  const parts: string[] = [];
+  for (const emb of embeds) {
+    if (emb.title) parts.push(emb.title);
+    if (emb.description) parts.push(emb.description);
+  }
+  return parts.join('\n');
+}
+
+function inferCaptureOrigin(event: NormalizedMessageEvent): MessageCaptureOrigin {
+  if (event.message.captureOrigin) return event.message.captureOrigin;
+  if (event.deliveryMode === 'search' || event.eventType === 'search_result') return 'rest_search';
+  if (event.deliveryMode === 'backfill' || event.eventType === 'history_message') return 'rest_history';
+  if (event.eventType === 'message_update') return 'ws_update';
+  return 'ws_create';
+}
+
+function buildDisplayPreview(msg: {
+  content: string;
+  forwards: ForwardSnapshot[];
+  attachments: AttachmentMeta[];
+  embedCount: number;
+  isDeleted?: boolean;
+}): string {
+  if (msg.isDeleted) {
+    return '[削除済みメッセージ]';
+  }
+  if (msg.content.trim().length > 0) {
+    return safeTruncate(msg.content.trim(), 120);
+  }
+  if (msg.forwards.length > 0) {
+    const first = msg.forwards[0];
+    if (first?.content.trim()) {
+      return safeTruncate(`[転送] ${first.content.trim()}`, 120);
+    }
+    return `[転送メッセージ ${msg.forwards.length} 件]`;
+  }
+  if (msg.attachments.length > 0) {
+    return `[添付: ${msg.attachments.map((a) => a.filename).join(', ')}]`;
+  }
+  if (msg.embedCount > 0) {
+    return `[埋め込み ${msg.embedCount} 件]`;
+  }
+  return '(本文なし)';
+}
+
+function buildLikeSnippet(text: string, terms: readonly string[]): string | null {
+  if (!text || terms.length === 0) return null;
+  const lower = text.toLowerCase();
+  let firstIdx = -1;
+  let matchedTerm = '';
+  for (const t of terms) {
+    const idx = lower.indexOf(t.toLowerCase());
+    if (idx >= 0 && (firstIdx < 0 || idx < firstIdx)) {
+      firstIdx = idx;
+      matchedTerm = t;
+    }
+  }
+  if (firstIdx < 0) return safeTruncate(text, 120);
+  const start = Math.max(0, firstIdx - 30);
+  const end = Math.min(text.length, firstIdx + matchedTerm.length + 50);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < text.length ? '…' : '';
+  const slice = text.slice(start, end);
+  const relIdx = firstIdx - start;
+  const highlighted =
+    slice.slice(0, relIdx) +
+    `【${slice.slice(relIdx, relIdx + matchedTerm.length)}】` +
+    slice.slice(relIdx + matchedTerm.length);
+  return `${prefix}${highlighted}${suffix}`;
+}
+
+function rowToNormalizedEvent(row: DbMessageJoinedRow): NormalizedMessageEvent {
+  const forwards = safeJsonParseArray<ForwardSnapshot>(row.forwards_json);
+  const attachments = safeJsonParseArray<AttachmentMeta>(row.attachments_json);
+  const embeds = safeJsonParseArray<ForwardEmbedSummary>(row.embeds_json);
+  const mentionedUserIds = safeJsonParseArray<string>(row.mentioned_user_ids_json);
+  const scope = (['dm', 'guild', 'group', 'unknown'].includes(row.scope)
+    ? row.scope
+    : 'unknown') as ConversationScope;
+
+  const replyTo: MessageReplyRef | null = row.reply_to_message_id
+    ? {
+        messageId: row.reply_to_message_id,
+        channelId: row.reply_to_channel_id,
+        guildId: row.reply_to_guild_id,
+        authorId: row.reply_to_author_id,
+        authorName: row.reply_to_author_name,
+        contentPreview: row.reply_to_content_preview,
+        timestamp: null,
+        jumpUrl:
+          row.platform === 'discord' && row.reply_to_channel_id
+            ? buildDiscordJumpUrl({
+                guildId: row.reply_to_guild_id ?? row.space_id,
+                scope: row.reply_to_guild_id ? 'guild' : scope,
+                channelId: row.reply_to_channel_id,
+                messageId: row.reply_to_message_id,
+              })
+            : null,
+      }
+    : null;
+
+  const deliveryMode =
+    row.capture_origin === 'rest_search'
+      ? 'search'
+      : row.capture_origin === 'ws_create' || row.capture_origin === 'ws_update'
+        ? 'realtime'
+        : 'backfill';
+
+  const eventType =
+    row.capture_origin === 'rest_search'
+      ? 'search_result'
+      : row.capture_origin === 'ws_update'
+        ? 'message_update'
+        : row.capture_origin === 'ws_create'
+          ? 'message_create'
+          : 'history_message';
+
+  const jumpUrl =
+    row.jump_url ??
+    (row.platform === 'discord'
+      ? buildDiscordJumpUrl({
+          guildId: row.space_id,
+          scope,
+          channelId: row.channel_id,
+          messageId: row.message_id,
+        })
+      : null);
+
+  const body: NormalizedMessageBody = {
+    id: row.message_id,
+    authorId: row.author_id,
+    authorName: row.author_name,
+    authorIsBot: row.author_is_bot === 1,
+    isSelf: row.is_self === 1,
+    mentionsSelf: row.mentions_self === 1,
+    mentionedUserIds,
+    repliedToUserId: row.reply_to_author_id,
+    content: row.content,
+    forwards,
+    attachments,
+    embedCount: row.embed_count,
+    timestamp: row.timestamp,
+    capturedAt: row.captured_at,
+    jumpUrl,
+    captureOrigin: row.capture_origin as MessageCaptureOrigin,
+    editCount: row.edit_count,
+    isDeleted: row.is_deleted === 1,
+    deletedAt: row.deleted_at,
+    editedTimestamp: row.edited_timestamp,
+  };
+
+  if (embeds.length > 0) body.embeds = embeds;
+  if (row.reference_type === 'reply' || row.reference_type === 'forward') {
+    body.referenceType = row.reference_type as MessageReferenceType;
+  }
+  if (replyTo) body.replyTo = replyTo;
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    platform: row.platform,
+    source: row.source,
+    eventType,
+    deliveryMode,
+    conversationKey: row.conversation_key,
+    scope,
+    guild: row.space_id ? { id: row.space_id, name: row.space_name } : null,
+    channel: {
+      id: row.channel_id,
+      name: row.channel_name,
+      parentId: row.parent_channel_id,
+    },
+    message: body,
+  };
+}
+
+export class SqliteHistoryStore {
+  readonly dbPath: string;
+  readonly readOnly: boolean;
+  readonly retentionDays: number;
+  private readonly logger?: SafeLogger;
+  private db: DatabaseSync | null = null;
+  private walMode = false;
+  private lastPruneAtMs = 0;
+
+  constructor(opts: SqliteHistoryStoreOptions) {
+    this.dbPath = opts.dbPath;
+    this.readOnly = Boolean(opts.readOnly);
+    this.retentionDays = Math.max(0, Math.floor(opts.retentionDays ?? 0));
+    this.logger = opts.logger;
+    this.openIfAvailable();
+  }
+
+  private openIfAvailable(): DatabaseSync | null {
+    if (this.db) return this.db;
+
+    if (this.readOnly) {
+      if (this.dbPath !== ':memory:' && !existsSync(this.dbPath)) {
+        // 読み取り専用クライアントは DB 未生成時に空ファイルを作らない
+        return null;
+      }
+      try {
+        // Windows WAL 運用で -shm 未生成時の SQLITE_READONLY を回避するため、通常オープン直後に query_only=ON を設定
+        const db = new DatabaseSync(this.dbPath);
+        db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;');
+        const modeRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
+        this.walMode = String(modeRow?.journal_mode ?? '').toLowerCase() === 'wal';
+        this.db = db;
+        return db;
+      } catch (err) {
+        // OS ファイル権限上 readonly の場合のみ readOnly オプションへフォールバック
+        try {
+          const db = new DatabaseSync(this.dbPath, { readOnly: true });
+          db.exec('PRAGMA busy_timeout = 5000;');
+          this.db = db;
+          return db;
+        } catch (fallbackErr) {
+          this.logger?.warn(
+            `読み取り専用 SQLite オープン失敗: ${(fallbackErr as Error).message} (${(err as Error).message})`,
+          );
+          return null;
+        }
+      }
+    }
+
+    if (this.dbPath !== ':memory:') {
+      mkdirSync(dirname(this.dbPath), { recursive: true });
+    }
+    const db = new DatabaseSync(this.dbPath);
+    if (this.dbPath !== ':memory:') {
+      const modeRow = db.prepare('PRAGMA journal_mode = WAL').get() as { journal_mode?: string } | undefined;
+      this.walMode = String(modeRow?.journal_mode ?? '').toLowerCase() === 'wal';
+    }
+    db.exec('PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+    db.exec(SCHEMA_SQL);
+    this.db = db;
+
+    // 起動時に保持期間指定があれば古データ整理を実施
+    if (this.retentionDays > 0) {
+      this.pruneOlderThanDays(this.retentionDays);
+    }
+    return db;
+  }
+
+  private requireWritableDb(): DatabaseSync {
+    if (this.readOnly) {
+      throw new Error('読み取り専用モードの SqliteHistoryStore には書き込めません');
+    }
+    const db = this.openIfAvailable();
+    if (!db) {
+      throw new Error('SQLite データベースの初期化に失敗しました');
+    }
+    return db;
+  }
+
+  private withTransaction<T>(db: DatabaseSync, fn: () => T): T {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      db.exec('COMMIT');
+      return res;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ロールバック失敗は無視して元例外を優先
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * 読み取り専用クライアント向けに、未存在だった DB ファイルが後発作成された場合も再接続する。
+   */
+  private getReadableDb(): DatabaseSync | null {
+    return this.openIfAvailable();
+  }
+
+  getMeta(key: string): string | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+    const row = db.prepare('SELECT value FROM bridge_meta WHERE key = ?').get(key) as
+      | { value?: string }
+      | undefined;
+    return typeof row?.value === 'string' ? row.value : null;
+  }
+
+  setMeta(key: string, value: string, nowIso = new Date().toISOString()): void {
+    const db = this.requireWritableDb();
+    db.prepare(
+      `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(key, value, nowIso);
+  }
+
+  /**
+   * 単一メッセージイベントを UPSERT する。
+   */
+  upsert(event: NormalizedMessageEvent): void {
+    const db = this.requireWritableDb();
+    this.withTransaction(db, () => {
+      this.upsertEventInTx(db, event);
+    });
+    this.maybePeriodicPrune();
+  }
+
+  /**
+   * メッセージ群・削除・カバレッジ観測・セッション・ディレクトリ更新を単一トランザクションで原子的に取り込む。
+   */
+  ingestBatch(batch: IngestBatchPayload): BatchIngestResult {
+    const db = this.requireWritableDb();
+    const result: BatchIngestResult = {
+      messagesUpserted: 0,
+      deletionsApplied: 0,
+      coverageUpdated: 0,
+      sessionsUpdated: 0,
+      directoryUpdated: 0,
+    };
+
+    this.withTransaction(db, () => {
+      if (batch.directory) {
+        result.directoryUpdated += this.upsertDirectoryInTx(db, batch.directory);
+      }
+      if (Array.isArray(batch.events)) {
+        for (const ev of batch.events) {
+          this.upsertEventInTx(db, ev);
+          result.messagesUpserted += 1;
+        }
+      }
+      if (Array.isArray(batch.deletions)) {
+        for (const del of batch.deletions) {
+          result.deletionsApplied += this.applyDeletionInTx(db, del);
+        }
+      }
+      if (Array.isArray(batch.coverageObservations)) {
+        for (const obs of batch.coverageObservations) {
+          if (this.recordCoverageObservationInTx(db, obs)) {
+            result.coverageUpdated += 1;
+          }
+        }
+      }
+      if (Array.isArray(batch.sessionEvents)) {
+        for (const sess of batch.sessionEvents) {
+          this.recordSessionEventInTx(db, sess);
+          result.sessionsUpdated += 1;
+        }
+      }
+    });
+
+    this.maybePeriodicPrune();
+    return result;
+  }
+
+  applyDeletion(del: NormalizedMessageDeleteEvent): number {
+    const db = this.requireWritableDb();
+    return this.withTransaction(db, () => this.applyDeletionInTx(db, del));
+  }
+
+  recordCoverageObservation(obs: CoverageObservation): boolean {
+    const db = this.requireWritableDb();
+    return this.withTransaction(db, () => this.recordCoverageObservationInTx(db, obs));
+  }
+
+  recordSessionEvent(ev: OnlineSessionEvent): void {
+    const db = this.requireWritableDb();
+    this.withTransaction(db, () => {
+      this.recordSessionEventInTx(db, ev);
+    });
+  }
+
+  /**
+   * デーモン再起動時に前回終了し損ねたオープン状態のオンラインセッションを安全に閉じる。
+   */
+  closeStaleOpenSessions(reason = 'daemon_restarted', at = new Date().toISOString()): number {
+    const db = this.requireWritableDb();
+    const res = db
+      .prepare(
+        `UPDATE online_sessions
+         SET ended_at = COALESCE(last_seen_at, ?), end_reason = COALESCE(end_reason, ?)
+         WHERE ended_at IS NULL`,
+      )
+      .run(at, reason);
+    return Number(res.changes ?? 0);
+  }
+
+  upsertDirectory(dir: DirectoryUpdatePayload): number {
+    const db = this.requireWritableDb();
+    return this.withTransaction(db, () => this.upsertDirectoryInTx(db, dir));
+  }
+
+  private upsertSpaceInTx(db: DatabaseSync, platform: string, spaceId: string, name: string | null, nowIso: string): void {
+    db.prepare(
+      `INSERT INTO spaces(platform, space_id, name, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(platform, space_id) DO UPDATE SET
+         name = COALESCE(excluded.name, spaces.name),
+         updated_at = excluded.updated_at`,
+    ).run(platform, spaceId, name, nowIso);
+  }
+
+  private upsertDirectoryInTx(db: DatabaseSync, dir: DirectoryUpdatePayload): number {
+    const nowIso = new Date().toISOString();
+    let count = 0;
+
+    if (Array.isArray(dir.spaces)) {
+      for (const s of dir.spaces) {
+        this.upsertSpaceInTx(db, dir.platform, s.id, s.name, nowIso);
+        if (s.name) {
+          db.prepare(
+            `UPDATE conversations SET space_name = ?, updated_at = ?
+             WHERE platform = ? AND space_id = ? AND (space_name IS NULL OR space_name != ?)`,
+          ).run(s.name, nowIso, dir.platform, s.id, s.name);
+        }
+        count += 1;
+      }
+    }
+
+    if (Array.isArray(dir.channels)) {
+      for (const ch of dir.channels) {
+        const conversationKey = `${dir.platform}:channel:${ch.id}`;
+        let spaceName: string | null = null;
+        if (ch.guildId) {
+          const sp = db
+            .prepare('SELECT name FROM spaces WHERE platform = ? AND space_id = ?')
+            .get(dir.platform, ch.guildId) as { name?: string | null } | undefined;
+          spaceName = sp?.name ?? null;
+        }
+        db.prepare(
+          `INSERT INTO conversations(
+             conversation_key, platform, source, scope, space_id, space_name,
+             channel_id, channel_name, parent_channel_id, id_ordering, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(conversation_key) DO UPDATE SET
+             scope = CASE WHEN conversations.scope = 'unknown' AND excluded.scope != 'unknown' THEN excluded.scope ELSE conversations.scope END,
+             space_id = COALESCE(excluded.space_id, conversations.space_id),
+             space_name = COALESCE(excluded.space_name, conversations.space_name),
+             channel_name = COALESCE(excluded.channel_name, conversations.channel_name),
+             parent_channel_id = COALESCE(excluded.parent_channel_id, conversations.parent_channel_id),
+             updated_at = excluded.updated_at`,
+        ).run(
+          conversationKey,
+          dir.platform,
+          dir.source,
+          ch.scope,
+          ch.guildId,
+          spaceName,
+          ch.id,
+          ch.name,
+          ch.parentId,
+          dir.platform === 'discord' ? 'snowflake' : 'timestamp',
+          nowIso,
+        );
+        count += 1;
+      }
+    }
+
+    return count;
+  }
+
+  private upsertEventInTx(db: DatabaseSync, event: NormalizedMessageEvent): void {
+    const nowIso = new Date().toISOString();
+    const m = event.message;
+    const msgTs = m.timestamp ?? m.capturedAt;
+    const { sortKey, isSnowflake } = buildMessageSortKey(m.id, m.timestamp, m.capturedAt);
+    const captureOrigin = inferCaptureOrigin(event);
+
+    if (event.guild) {
+      this.upsertSpaceInTx(db, event.platform, event.guild.id, event.guild.name, nowIso);
+    }
+
+    let resolvedSpaceName = event.guild?.name ?? null;
+    if (event.guild && !resolvedSpaceName) {
+      const sp = db
+        .prepare('SELECT name FROM spaces WHERE platform = ? AND space_id = ?')
+        .get(event.platform, event.guild.id) as { name?: string | null } | undefined;
+      resolvedSpaceName = sp?.name ?? null;
+    }
+
+    db.prepare(
+      `INSERT INTO conversations(
+         conversation_key, platform, source, scope, space_id, space_name,
+         channel_id, channel_name, parent_channel_id, id_ordering,
+         earliest_message_id, latest_message_id, last_message_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(conversation_key) DO UPDATE SET
+         scope = CASE WHEN conversations.scope = 'unknown' AND excluded.scope != 'unknown' THEN excluded.scope ELSE conversations.scope END,
+         space_id = COALESCE(excluded.space_id, conversations.space_id),
+         space_name = COALESCE(excluded.space_name, conversations.space_name),
+         channel_name = COALESCE(excluded.channel_name, conversations.channel_name),
+         parent_channel_id = COALESCE(excluded.parent_channel_id, conversations.parent_channel_id),
+         last_message_at = CASE
+           WHEN conversations.last_message_at IS NULL OR excluded.last_message_at >= conversations.last_message_at
+           THEN excluded.last_message_at
+           ELSE conversations.last_message_at
+         END,
+         updated_at = excluded.updated_at`,
+    ).run(
+      event.conversationKey,
+      event.platform,
+      event.source,
+      event.scope,
+      event.guild?.id ?? null,
+      resolvedSpaceName,
+      event.channel.id,
+      event.channel.name,
+      event.channel.parentId ?? null,
+      isSnowflake ? 'snowflake' : 'timestamp',
+      m.id,
+      m.id,
+      msgTs,
+      nowIso,
+    );
+
+    // 部分 UPDATE かどうかの厳密判定
+    const isPartial = Boolean(m.partialUpdate);
+    const pf = m.presentFields;
+    const hasContent = pf?.content !== undefined ? pf.content : !isPartial;
+    const hasAuthor =
+      pf?.author !== undefined
+        ? pf.author
+        : !isPartial || (m.authorId !== null && m.authorName !== '(不明な送信者)');
+    const hasAttachments = pf?.attachments !== undefined ? pf.attachments : !isPartial || m.attachments.length > 0;
+    const hasEmbeds = pf?.embeds !== undefined ? pf.embeds : !isPartial || (m.embeds?.length ?? 0) > 0;
+    const hasForwards = pf?.forwards !== undefined ? pf.forwards : !isPartial || m.forwards.length > 0;
+
+    const embeds = m.embeds ?? [];
+    const forwardsJson = JSON.stringify(m.forwards);
+    const forwardsText = flattenForwardsText(m.forwards);
+    const attachmentsJson = JSON.stringify(m.attachments);
+    const attachmentsText = flattenAttachmentsText(m.attachments);
+    const embedsJson = JSON.stringify(embeds);
+    const embedsText = flattenEmbedsText(embeds);
+    const mentionedJson = JSON.stringify(m.mentionedUserIds);
+
+    const effectiveReferenceType: string | null =
+      m.referenceType ?? (m.forwards.length > 0 ? 'forward' : m.replyTo ? 'reply' : null);
+
+    const existing = db
+      .prepare(
+        `SELECT rowid, content, content_known, author_id, author_name, author_is_bot,
+                is_self, mentions_self, mentioned_user_ids_json,
+                reference_type, reply_to_message_id, reply_to_channel_id, reply_to_guild_id,
+                reply_to_author_id, reply_to_author_name, reply_to_content_preview,
+                forwards_json, forwards_text, attachments_json, attachments_text,
+                embed_count, embeds_json, embeds_text,
+                timestamp, edited_timestamp, edit_count, is_deleted, deleted_at,
+                capture_origin, jump_url
+         FROM messages
+         WHERE platform = ? AND conversation_key = ? AND message_id = ?`,
+      )
+      .get(event.platform, event.conversationKey, m.id) as Record<string, unknown> | undefined;
+
+    if (!existing) {
+      const safeJumpUrl =
+        m.jumpUrl ??
+        (event.platform === 'discord'
+          ? buildDiscordJumpUrl({
+              guildId: event.guild?.id ?? null,
+              scope: event.scope,
+              channelId: event.channel.id,
+              messageId: m.id,
+            })
+          : null);
+
+      db.prepare(
+        `INSERT INTO messages(
+           platform, conversation_key, message_id, sort_key, is_snowflake,
+           source, capture_origin,
+           author_id, author_name, author_is_bot, is_self, mentions_self, mentioned_user_ids_json,
+           content, content_known,
+           reference_type, reply_to_message_id, reply_to_channel_id, reply_to_guild_id,
+           reply_to_author_id, reply_to_author_name, reply_to_content_preview,
+           forwards_json, forwards_text, attachments_json, attachments_text,
+           embed_count, embeds_json, embeds_text,
+           timestamp, edited_timestamp, edit_count, is_deleted, deleted_at,
+           captured_at, updated_at, jump_url
+         ) VALUES (
+           ?, ?, ?, ?, ?,
+           ?, ?,
+           ?, ?, ?, ?, ?, ?,
+           ?, ?,
+           ?, ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?, ?, ?,
+           ?, ?, ?
+         )`,
+      ).run(
+        event.platform,
+        event.conversationKey,
+        m.id,
+        sortKey,
+        isSnowflake ? 1 : 0,
+        event.source,
+        captureOrigin,
+        m.authorId,
+        m.authorName,
+        m.authorIsBot ? 1 : 0,
+        m.isSelf ? 1 : 0,
+        m.mentionsSelf ? 1 : 0,
+        mentionedJson,
+        hasContent ? m.content : '',
+        hasContent ? 1 : 0,
+        effectiveReferenceType,
+        m.replyTo?.messageId ?? null,
+        m.replyTo?.channelId ?? null,
+        m.replyTo?.guildId ?? null,
+        m.replyTo?.authorId ?? m.repliedToUserId ?? null,
+        m.replyTo?.authorName ?? null,
+        m.replyTo?.contentPreview ?? null,
+        forwardsJson,
+        forwardsText,
+        attachmentsJson,
+        attachmentsText,
+        m.embedCount,
+        embedsJson,
+        embedsText,
+        m.timestamp,
+        m.editedTimestamp ?? null,
+        m.editedTimestamp ? 1 : 0,
+        m.isDeleted ? 1 : 0,
+        m.deletedAt ?? null,
+        m.capturedAt,
+        nowIso,
+        safeJumpUrl,
+      );
+    } else {
+      // 既存行との部分更新セーフマージ（Embed 展開等の content 欠落時に本文・送信者を絶対に破壊しない）
+      const prevContent = String(existing.content ?? '');
+      const prevContentKnown = Number(existing.content_known ?? 0);
+      const nextContent = hasContent ? m.content : prevContent;
+      const nextContentKnown = hasContent ? 1 : prevContentKnown;
+
+      const prevAuthorId = (existing.author_id as string | null) ?? null;
+      const prevAuthorName = String(existing.author_name ?? '(不明な送信者)');
+      const shouldUpdateAuthor =
+        hasAuthor && (m.authorId !== null || prevAuthorName === '(不明な送信者)');
+      const nextAuthorId = shouldUpdateAuthor ? m.authorId ?? prevAuthorId : prevAuthorId;
+      const nextAuthorName = shouldUpdateAuthor ? m.authorName : prevAuthorName;
+      const nextAuthorIsBot = shouldUpdateAuthor ? (m.authorIsBot ? 1 : 0) : Number(existing.author_is_bot ?? 0);
+
+      const nextIsSelf = Number(existing.is_self ?? 0) === 1 || m.isSelf ? 1 : 0;
+      const nextMentionsSelf =
+        hasContent && event.eventType === 'message_update'
+          ? m.mentionsSelf
+            ? 1
+            : Number(existing.mentions_self ?? 0)
+          : Number(existing.mentions_self ?? 0) === 1 || m.mentionsSelf
+            ? 1
+            : 0;
+      const nextMentionedJson =
+        hasContent && m.mentionedUserIds.length > 0
+          ? mentionedJson
+          : String(existing.mentioned_user_ids_json ?? '[]');
+
+      const nextForwardsJson = hasForwards ? forwardsJson : String(existing.forwards_json ?? '[]');
+      const nextForwardsText = hasForwards ? forwardsText : String(existing.forwards_text ?? '');
+      const nextAttachmentsJson = hasAttachments ? attachmentsJson : String(existing.attachments_json ?? '[]');
+      const nextAttachmentsText = hasAttachments ? attachmentsText : String(existing.attachments_text ?? '');
+      const nextEmbedCount = hasEmbeds ? m.embedCount : Number(existing.embed_count ?? 0);
+      const nextEmbedsJson = hasEmbeds ? embedsJson : String(existing.embeds_json ?? '[]');
+      const nextEmbedsText = hasEmbeds ? embedsText : String(existing.embeds_text ?? '');
+
+      const prevEditedTs = (existing.edited_timestamp as string | null) ?? null;
+      const incomingEditedTs = m.editedTimestamp ?? null;
+      const nextEditedTs = incomingEditedTs ?? prevEditedTs;
+      const editedChanged =
+        (incomingEditedTs !== null && incomingEditedTs !== prevEditedTs) ||
+        (hasContent && prevContentKnown === 1 && nextContent !== prevContent && event.eventType === 'message_update');
+      const nextEditCount = Number(existing.edit_count ?? 0) + (editedChanged ? 1 : 0);
+
+      const nextJumpUrl = m.jumpUrl ?? ((existing.jump_url as string | null) ?? null);
+      const nextTimestamp = (existing.timestamp as string | null) ?? m.timestamp;
+
+      // referenced_stub / ws_delete / ws_update 等より完全な取得元を優先
+      const prevOrigin = String(existing.capture_origin ?? 'rest_history');
+      const nextOrigin =
+        prevOrigin === 'ws_delete' || prevOrigin === 'referenced_stub' || prevOrigin === 'migration_v1'
+          ? captureOrigin
+          : prevOrigin;
+
+      db.prepare(
+        `UPDATE messages SET
+           author_id = ?, author_name = ?, author_is_bot = ?,
+           is_self = ?, mentions_self = ?, mentioned_user_ids_json = ?,
+           content = ?, content_known = ?,
+           reference_type = COALESCE(?, reference_type),
+           reply_to_message_id = COALESCE(?, reply_to_message_id),
+           reply_to_channel_id = COALESCE(?, reply_to_channel_id),
+           reply_to_guild_id = COALESCE(?, reply_to_guild_id),
+           reply_to_author_id = COALESCE(?, reply_to_author_id),
+           reply_to_author_name = COALESCE(?, reply_to_author_name),
+           reply_to_content_preview = COALESCE(?, reply_to_content_preview),
+           forwards_json = ?, forwards_text = ?,
+           attachments_json = ?, attachments_text = ?,
+           embed_count = ?, embeds_json = ?, embeds_text = ?,
+           timestamp = ?, edited_timestamp = ?, edit_count = ?,
+           capture_origin = ?, updated_at = ?, jump_url = ?
+         WHERE rowid = ?`,
+      ).run(
+        nextAuthorId,
+        nextAuthorName,
+        nextAuthorIsBot,
+        nextIsSelf,
+        nextMentionsSelf,
+        nextMentionedJson,
+        nextContent,
+        nextContentKnown,
+        effectiveReferenceType,
+        m.replyTo?.messageId ?? null,
+        m.replyTo?.channelId ?? null,
+        m.replyTo?.guildId ?? null,
+        m.replyTo?.authorId ?? m.repliedToUserId ?? null,
+        m.replyTo?.authorName ?? null,
+        m.replyTo?.contentPreview ?? null,
+        nextForwardsJson,
+        nextForwardsText,
+        nextAttachmentsJson,
+        nextAttachmentsText,
+        nextEmbedCount,
+        nextEmbedsJson,
+        nextEmbedsText,
+        nextTimestamp,
+        nextEditedTs,
+        nextEditCount,
+        nextOrigin,
+        nowIso,
+        nextJumpUrl,
+        Number(existing.rowid),
+      );
+    }
+
+    // 会話の earliest / latest message_id を同期更新
+    this.refreshConversationEndpointsInTx(db, event.conversationKey);
+  }
+
+  private refreshConversationEndpointsInTx(db: DatabaseSync, conversationKey: string): void {
+    const earliest = db
+      .prepare('SELECT message_id FROM messages WHERE conversation_key = ? ORDER BY sort_key ASC LIMIT 1')
+      .get(conversationKey) as { message_id?: string } | undefined;
+    const latest = db
+      .prepare(
+        `SELECT message_id, COALESCE(timestamp, captured_at) AS ts
+         FROM messages WHERE conversation_key = ? AND is_deleted = 0
+         ORDER BY sort_key DESC LIMIT 1`,
+      )
+      .get(conversationKey) as { message_id?: string; ts?: string } | undefined;
+
+    db.prepare(
+      `UPDATE conversations
+       SET earliest_message_id = COALESCE(?, earliest_message_id),
+           latest_message_id = COALESCE(?, latest_message_id),
+           last_message_at = COALESCE(?, last_message_at)
+       WHERE conversation_key = ?`,
+    ).run(earliest?.message_id ?? null, latest?.message_id ?? null, latest?.ts ?? null, conversationKey);
+  }
+
+  private applyDeletionInTx(db: DatabaseSync, del: NormalizedMessageDeleteEvent): number {
+    const nowIso = new Date().toISOString();
+    let affected = 0;
+
+    const convRow = db
+      .prepare('SELECT conversation_key, scope, space_id FROM conversations WHERE conversation_key = ?')
+      .get(del.conversationKey) as { conversation_key?: string; scope?: string; space_id?: string | null } | undefined;
+
+    for (const msgId of del.messageIds) {
+      const upd = db
+        .prepare(
+          `UPDATE messages
+           SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?), updated_at = ?
+           WHERE platform = ? AND conversation_key = ? AND message_id = ?`,
+        )
+        .run(del.deletedAt, nowIso, del.platform, del.conversationKey, msgId);
+
+      if (Number(upd.changes ?? 0) > 0) {
+        affected += 1;
+      } else if (convRow) {
+        // 既存会話内の未観測メッセージ削除時はトゥームストーン行を記録し文脈欠損を可視化
+        const { sortKey, isSnowflake } = buildMessageSortKey(msgId, del.deletedAt, del.deletedAt);
+        const jumpUrl =
+          del.platform === 'discord'
+            ? buildDiscordJumpUrl({
+                guildId: del.guildId ?? convRow.space_id ?? null,
+                scope: (convRow.scope as ConversationScope) ?? 'unknown',
+                channelId: del.channelId,
+                messageId: msgId,
+              })
+            : null;
+        db.prepare(
+          `INSERT OR IGNORE INTO messages(
+             platform, conversation_key, message_id, sort_key, is_snowflake,
+             source, capture_origin, author_id, author_name, author_is_bot,
+             is_self, mentions_self, mentioned_user_ids_json,
+             content, content_known, forwards_json, forwards_text,
+             attachments_json, attachments_text, embed_count, embeds_json, embeds_text,
+             timestamp, is_deleted, deleted_at, captured_at, updated_at, jump_url
+           ) VALUES (?, ?, ?, ?, ?, ?, 'ws_delete', NULL, '(不明な送信者)', 0, 0, 0, '[]', '', 0, '[]', '', '[]', '', 0, '[]', '', NULL, 1, ?, ?, ?, ?)`,
+        ).run(
+          del.platform,
+          del.conversationKey,
+          msgId,
+          sortKey,
+          isSnowflake ? 1 : 0,
+          del.source,
+          del.deletedAt,
+          del.deletedAt,
+          nowIso,
+          jumpUrl,
+        );
+        affected += 1;
+      }
+    }
+
+    if (convRow && affected > 0) {
+      this.refreshConversationEndpointsInTx(db, del.conversationKey);
+    }
+    return affected;
+  }
+
+  private recordCoverageObservationInTx(db: DatabaseSync, obs: CoverageObservation): boolean {
+    const derived = deriveIntervalFromObservation(obs);
+    if (!derived) return false;
+
+    // 対象会話行がまだ無ければ最小構成で作成（空チャンネルの REST 観測対応）
+    const convExists = db
+      .prepare('SELECT 1 FROM conversations WHERE conversation_key = ?')
+      .get(obs.conversationKey);
+    if (!convExists) {
+      const channelId = obs.conversationKey.split(':').pop() ?? obs.conversationKey;
+      db.prepare(
+        `INSERT INTO conversations(
+           conversation_key, platform, source, scope, channel_id, id_ordering, updated_at
+         ) VALUES (?, ?, 'browser-cdp', 'unknown', ?, 'snowflake', ?)`,
+      ).run(obs.conversationKey, obs.platform, channelId, obs.observedAt);
+    }
+
+    const existingRows = db
+      .prepare(
+        `SELECT start_sort_key, end_sort_key, start_message_id, end_message_id,
+                includes_beginning, source_kind, observed_at
+         FROM coverage_intervals
+         WHERE conversation_key = ?
+         ORDER BY start_sort_key ASC`,
+      )
+      .all(obs.conversationKey) as Array<{
+      start_sort_key: string;
+      end_sort_key: string;
+      start_message_id: string | null;
+      end_message_id: string | null;
+      includes_beginning: number;
+      source_kind: string;
+      observed_at: string;
+    }>;
+
+    const existingIntervals: RawCoverageInterval[] = existingRows.map((r) => ({
+      startSortKey: r.start_sort_key,
+      endSortKey: r.end_sort_key,
+      startMessageId: r.start_message_id,
+      endMessageId: r.end_message_id,
+      includesBeginning: r.includes_beginning === 1,
+      sourceKind: r.source_kind,
+      observedAt: r.observed_at,
+    }));
+
+    const merged = mergeCoverageIntervals([...existingIntervals, derived]);
+
+    db.prepare('DELETE FROM coverage_intervals WHERE conversation_key = ?').run(obs.conversationKey);
+    const ins = db.prepare(
+      `INSERT INTO coverage_intervals(
+         conversation_key, start_sort_key, end_sort_key,
+         start_message_id, end_message_id, includes_beginning, source_kind, observed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    let reachedBeginning = false;
+    for (const item of merged) {
+      if (item.includesBeginning) reachedBeginning = true;
+      ins.run(
+        obs.conversationKey,
+        item.startSortKey,
+        item.endSortKey,
+        item.startMessageId,
+        item.endMessageId,
+        item.includesBeginning ? 1 : 0,
+        item.sourceKind,
+        item.observedAt,
+      );
+    }
+
+    if (reachedBeginning) {
+      db.prepare('UPDATE conversations SET reached_beginning = 1, updated_at = ? WHERE conversation_key = ?').run(
+        obs.observedAt,
+        obs.conversationKey,
+      );
+    }
+    return true;
+  }
+
+  private recordSessionEventInTx(db: DatabaseSync, ev: OnlineSessionEvent): void {
+    if (ev.action === 'start') {
+      // 同一プラットフォームの旧オープンセッションがあれば閉じる
+      db.prepare(
+        `UPDATE online_sessions
+         SET ended_at = COALESCE(ended_at, ?), end_reason = COALESCE(end_reason, 'superseded')
+         WHERE platform = ? AND session_id != ? AND ended_at IS NULL`,
+      ).run(ev.at, ev.platform, ev.sessionId);
+
+      db.prepare(
+        `INSERT INTO online_sessions(
+           session_id, platform, started_at, last_seen_at, ended_at, start_reason, end_reason, had_decode_gap
+         ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)
+         ON CONFLICT(session_id) DO UPDATE SET
+           last_seen_at = excluded.last_seen_at,
+           had_decode_gap = MAX(online_sessions.had_decode_gap, excluded.had_decode_gap)`,
+      ).run(ev.sessionId, ev.platform, ev.at, ev.at, ev.reason ?? 'ready', ev.hadDecodeGap ? 1 : 0);
+      return;
+    }
+
+    if (ev.action === 'heartbeat') {
+      const upd = db
+        .prepare(
+          `UPDATE online_sessions
+           SET last_seen_at = ?,
+               had_decode_gap = CASE WHEN ? = 1 THEN 1 ELSE had_decode_gap END
+           WHERE session_id = ?`,
+        )
+        .run(ev.at, ev.hadDecodeGap ? 1 : 0, ev.sessionId);
+      if (Number(upd.changes ?? 0) === 0) {
+        db.prepare(
+          `INSERT INTO online_sessions(
+             session_id, platform, started_at, last_seen_at, ended_at, start_reason, end_reason, had_decode_gap
+           ) VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`,
+        ).run(ev.sessionId, ev.platform, ev.at, ev.at, ev.reason ?? 'attached_midstream', ev.hadDecodeGap ? 1 : 0);
+      }
+      return;
+    }
+
+    // action === 'end'
+    db.prepare(
+      `UPDATE online_sessions
+       SET last_seen_at = CASE WHEN ? >= last_seen_at THEN ? ELSE last_seen_at END,
+           ended_at = COALESCE(ended_at, ?),
+           end_reason = COALESCE(end_reason, ?),
+           had_decode_gap = CASE WHEN ? = 1 THEN 1 ELSE had_decode_gap END
+       WHERE session_id = ?`,
+    ).run(ev.at, ev.at, ev.at, ev.reason ?? 'ws_closed', ev.hadDecodeGap ? 1 : 0, ev.sessionId);
+  }
+
+  /**
+   * 保持している会話一覧を最新更新順で返す。
+   */
+  listConversations(
+    opts: { platform?: string; scope?: ConversationScope; query?: string; limit?: number } = {},
+  ): ConversationSummary[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (opts.platform) {
+      where.push('c.platform = ?');
+      params.push(opts.platform);
+    }
+    if (opts.scope) {
+      where.push('c.scope = ?');
+      params.push(opts.scope);
+    }
+    if (opts.query && opts.query.trim().length > 0) {
+      const pattern = buildContainsLikePattern(opts.query.trim());
+      where.push(
+        "(COALESCE(c.space_name, '') LIKE ? ESCAPE '\\' OR COALESCE(c.channel_name, '') LIKE ? ESCAPE '\\' OR c.channel_id LIKE ? ESCAPE '\\')",
+      );
+      params.push(pattern, pattern, pattern);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    params.push(limit);
+
+    const rows = db
+      .prepare(
+        `SELECT
+           c.*,
+           (SELECT COUNT(*) FROM messages m WHERE m.conversation_key = c.conversation_key AND m.is_deleted = 0) AS message_count,
+           (SELECT MIN(COALESCE(m.timestamp, m.captured_at)) FROM messages m WHERE m.conversation_key = c.conversation_key AND m.is_deleted = 0) AS earliest_message_at,
+           (SELECT COUNT(*) FROM coverage_intervals ci WHERE ci.conversation_key = c.conversation_key) AS coverage_interval_count
+         FROM conversations c
+         ${whereSql}
+         ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC
+         LIMIT ?`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const lastMsgStmt = db.prepare(
+      `SELECT author_name, content, forwards_json, attachments_json, embed_count, is_deleted,
+              COALESCE(timestamp, captured_at) AS ts
+       FROM messages
+       WHERE conversation_key = ? AND is_deleted = 0
+       ORDER BY sort_key DESC
+       LIMIT 1`,
+    );
+
+    return rows.map((r) => {
+      const convKey = String(r.conversation_key);
+      const last = lastMsgStmt.get(convKey) as Record<string, unknown> | undefined;
+      const lastPreview = last
+        ? buildDisplayPreview({
+            content: String(last.content ?? ''),
+            forwards: safeJsonParseArray<ForwardSnapshot>(last.forwards_json as string),
+            attachments: safeJsonParseArray<AttachmentMeta>(last.attachments_json as string),
+            embedCount: Number(last.embed_count ?? 0),
+            isDeleted: Number(last.is_deleted ?? 0) === 1,
+          })
+        : '';
+
+      return {
+        conversationKey: convKey,
+        platform: String(r.platform),
+        source: String(r.source),
+        scope: String(r.scope) as ConversationScope,
+        guild: r.space_id ? { id: String(r.space_id), name: (r.space_name as string | null) ?? null } : null,
+        channel: {
+          id: String(r.channel_id),
+          name: (r.channel_name as string | null) ?? null,
+          parentId: (r.parent_channel_id as string | null) ?? null,
+        },
+        messageCount: Number(r.message_count ?? 0),
+        lastMessageAt: String(last?.ts ?? r.last_message_at ?? r.updated_at ?? ''),
+        lastAuthorName: last ? String(last.author_name ?? '(不明)') : '(不明)',
+        lastPreview,
+        reachedBeginning: Number(r.reached_beginning ?? 0) === 1,
+        earliestMessageAt: (r.earliest_message_at as string | null) ?? null,
+        coverageIntervalCount: Number(r.coverage_interval_count ?? 0),
+      };
+    });
+  }
+
+  /**
+   * 指定会話の直近メッセージを古い→新しい順で返す。
+   */
+  getRecentMessages(
+    conversationKey: string,
+    optsOrLimit: number | { limit?: number; beforeMessageId?: string; includeDeleted?: boolean } = 20,
+  ): NormalizedMessageEvent[] {
+    const opts = typeof optsOrLimit === 'number' ? { limit: optsOrLimit } : optsOrLimit;
+    return this.getRecentMessagesWithCoverage(conversationKey, opts).messages;
+  }
+
+  /**
+   * 指定会話の直近メッセージとカバレッジサマリを返す。
+   */
+  getRecentMessagesWithCoverage(
+    conversationKey: string,
+    opts: { limit?: number; beforeMessageId?: string; includeDeleted?: boolean } = {},
+  ): {
+    messages: NormalizedMessageEvent[];
+    coverage: {
+      reachedBeginning: boolean;
+      intervalsCount: number;
+      hasGapBeforeOldestReturned: boolean;
+      channelJumpUrl: string | null;
+    };
+  } {
+    const db = this.getReadableDb();
+    if (!db) {
+      return {
+        messages: [],
+        coverage: {
+          reachedBeginning: false,
+          intervalsCount: 0,
+          hasGapBeforeOldestReturned: true,
+          channelJumpUrl: null,
+        },
+      };
+    }
+
+    const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
+    const includeDeleted = opts.includeDeleted ?? true;
+    const where: string[] = ['m.conversation_key = ?'];
+    const params: SQLInputValue[] = [conversationKey];
+
+    if (!includeDeleted) {
+      where.push('m.is_deleted = 0');
+    }
+
+    if (opts.beforeMessageId && opts.beforeMessageId.trim().length > 0) {
+      const anchor = db
+        .prepare('SELECT sort_key FROM messages WHERE conversation_key = ? AND message_id = ?')
+        .get(conversationKey, opts.beforeMessageId.trim()) as { sort_key?: string } | undefined;
+      if (anchor?.sort_key) {
+        where.push('m.sort_key < ?');
+        params.push(anchor.sort_key);
+      } else if (isSnowflakeId(opts.beforeMessageId.trim())) {
+        where.push('m.sort_key < ?');
+        params.push(snowflakeToSortKey(opts.beforeMessageId.trim()));
+      }
+    }
+
+    params.push(limit);
+
+    const rows = db
+      .prepare(
+        `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+         FROM messages m
+         JOIN conversations c ON c.conversation_key = m.conversation_key
+         WHERE ${where.join(' AND ')}
+         ORDER BY m.sort_key DESC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as DbMessageJoinedRow[];
+
+    rows.reverse();
+    const messages = rows.map(rowToNormalizedEvent);
+    const covReport = this.getChannelCoverage(conversationKey);
+
+    let hasGapBeforeOldestReturned = !covReport.reachedBeginning;
+    if (rows.length > 0 && !covReport.reachedBeginning) {
+      const oldestSortKey = rows[0]!.sort_key;
+      const olderExists = db
+        .prepare('SELECT 1 FROM messages WHERE conversation_key = ? AND sort_key < ? LIMIT 1')
+        .get(conversationKey, oldestSortKey);
+      if (olderExists) {
+        hasGapBeforeOldestReturned = false;
+      }
+    }
+
+    return {
+      messages,
+      coverage: {
+        reachedBeginning: covReport.reachedBeginning,
+        intervalsCount: covReport.coverageIntervals.length,
+        hasGapBeforeOldestReturned,
+        channelJumpUrl: covReport.channelJumpUrl,
+      },
+    };
+  }
+
+  /**
+   * サーバー横断・DM 横断（将来は他 SNS 横断）の全文検索を実行する。
+   * 3文字以上は FTS5 trigram、1〜2文字は LIKE フォールバック、混在時はハイブリッドで検索する。
+   */
+  searchMessages(opts: SearchMessagesOptions = {}): SearchMessagesResult {
+    const db = this.getReadableDb();
+    const parsed = parseSearchQuery(opts.query);
+    const limit = Math.max(1, Math.min(opts.limit ?? 20, 50));
+    const offset = Math.max(0, Math.min(opts.offset ?? 0, 500));
+    const sort = opts.sort ?? 'newest';
+    const includeDeleted = Boolean(opts.includeDeleted);
+
+    if (!db) {
+      return {
+        queryMeta: {
+          effectiveQuery: parsed.effectiveQuery,
+          mode: parsed.mode,
+          ftsTerms: parsed.ftsTerms,
+          likeTerms: parsed.likeTerms,
+          totalMatched: 0,
+          returnedCount: 0,
+          hasMore: false,
+        },
+        results: [],
+        coverageNotice: {
+          indexedConversationsCount: 0,
+          indexedMessagesCount: 0,
+          channelCoverage: null,
+          disclaimer: SEARCH_DISCLAIMER,
+        },
+      };
+    }
+
+    const useFts = parsed.ftsMatchExpression !== null;
+    const fromSql = useFts
+      ? `FROM messages_fts
+         JOIN messages m ON m.rowid = messages_fts.rowid
+         JOIN conversations c ON c.conversation_key = m.conversation_key`
+      : `FROM messages m
+         JOIN conversations c ON c.conversation_key = m.conversation_key`;
+
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (useFts) {
+      where.push('messages_fts MATCH ?');
+      params.push(parsed.ftsMatchExpression!);
+    }
+    if (!includeDeleted) {
+      where.push('m.is_deleted = 0');
+    }
+    if (opts.platform) {
+      where.push('m.platform = ?');
+      params.push(opts.platform);
+    }
+    if (opts.scope) {
+      where.push('c.scope = ?');
+      params.push(opts.scope);
+    }
+    if (opts.guildId) {
+      where.push('c.space_id = ?');
+      params.push(opts.guildId);
+    }
+    if (opts.guildName && opts.guildName.trim()) {
+      where.push("COALESCE(c.space_name, '') LIKE ? ESCAPE '\\'");
+      params.push(buildContainsLikePattern(opts.guildName.trim()));
+    }
+    if (opts.channelId) {
+      where.push('c.channel_id = ?');
+      params.push(opts.channelId);
+    }
+    if (opts.channelName && opts.channelName.trim()) {
+      where.push("COALESCE(c.channel_name, '') LIKE ? ESCAPE '\\'");
+      params.push(buildContainsLikePattern(opts.channelName.trim()));
+    }
+    if (opts.conversationKey) {
+      where.push('m.conversation_key = ?');
+      params.push(opts.conversationKey);
+    }
+    if (opts.authorId) {
+      where.push('m.author_id = ?');
+      params.push(opts.authorId);
+    }
+    if (opts.authorName && opts.authorName.trim()) {
+      where.push("m.author_name LIKE ? ESCAPE '\\'");
+      params.push(buildContainsLikePattern(opts.authorName.trim()));
+    }
+    if (opts.after) {
+      where.push('COALESCE(m.timestamp, m.captured_at) >= ?');
+      params.push(opts.after);
+    }
+    if (opts.before) {
+      where.push('COALESCE(m.timestamp, m.captured_at) <= ?');
+      params.push(opts.before);
+    }
+    if (opts.hasAttachments === true) {
+      where.push("m.attachments_json != '[]'");
+    } else if (opts.hasAttachments === false) {
+      where.push("m.attachments_json = '[]'");
+    }
+    if (opts.hasForwards === true) {
+      where.push("m.forwards_json != '[]'");
+    } else if (opts.hasForwards === false) {
+      where.push("m.forwards_json = '[]'");
+    }
+
+    // 1〜2文字トークンは LIKE フォールバック（hybrid 時は FTS5 で絞った候補に AND 適用）
+    for (const pat of parsed.likePatterns) {
+      where.push(
+        "(m.content || ' ' || m.forwards_text || ' ' || m.attachments_text || ' ' || m.embeds_text || ' ' || m.author_name) LIKE ? ESCAPE '\\'",
+      );
+      params.push(pat);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+
+    const countRow = db
+      .prepare(`SELECT COUNT(*) AS cnt ${fromSql} ${whereSql}`)
+      .get(...params) as { cnt?: number } | undefined;
+    const totalMatched = Number(countRow?.cnt ?? 0);
+
+    const selectExtras = useFts
+      ? `, bm25(messages_fts, 10.0, 6.0, 4.0, 3.0, 2.0) AS rank_score,
+           snippet(messages_fts, 0, '【', '】', '…', 24) AS content_snippet`
+      : `, NULL AS rank_score, NULL AS content_snippet`;
+
+    const orderSql =
+      sort === 'relevance' && useFts
+        ? 'ORDER BY rank_score ASC, COALESCE(m.timestamp, m.captured_at) DESC, m.sort_key DESC'
+        : sort === 'oldest'
+          ? 'ORDER BY COALESCE(m.timestamp, m.captured_at) ASC, m.sort_key ASC'
+          : 'ORDER BY COALESCE(m.timestamp, m.captured_at) DESC, m.sort_key DESC';
+
+    const rows = db
+      .prepare(
+        `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+         ${selectExtras}
+         ${fromSql}
+         ${whereSql}
+         ${orderSql}
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as unknown as DbMessageJoinedRow[];
+
+    const results: SearchMessageHit[] = rows.map((row) => {
+      const ev = rowToNormalizedEvent(row);
+      const snippet =
+        typeof row.content_snippet === 'string' && row.content_snippet.trim().length > 0
+          ? row.content_snippet
+          : buildLikeSnippet(ev.message.content || flattenForwardsText(ev.message.forwards), parsed.terms);
+
+      return {
+        conversationKey: ev.conversationKey,
+        platform: ev.platform,
+        scope: ev.scope,
+        guild: ev.guild,
+        channel: {
+          id: ev.channel.id,
+          name: ev.channel.name,
+          parentId: ev.channel.parentId ?? null,
+        },
+        message: {
+          ...ev.message,
+          snippet,
+        },
+        score: typeof row.rank_score === 'number' ? row.rank_score : null,
+      };
+    });
+
+    const statsRow = db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM conversations) AS conv_cnt,
+           (SELECT COUNT(*) FROM messages WHERE is_deleted = 0) AS msg_cnt`,
+      )
+      .get() as { conv_cnt?: number; msg_cnt?: number } | undefined;
+
+    // 単一チャンネル絞り込み時は詳細なチャンネルカバレッジを自動添付
+    let channelCoverage: ChannelCoverageReport | null = null;
+    if (opts.conversationKey) {
+      channelCoverage = this.getChannelCoverage(opts.conversationKey, {
+        after: opts.after,
+        before: opts.before,
+      });
+    } else if (opts.channelId) {
+      const platform = opts.platform ?? 'discord';
+      channelCoverage = this.getChannelCoverage(`${platform}:channel:${opts.channelId}`, {
+        after: opts.after,
+        before: opts.before,
+      });
+    }
+
+    return {
+      queryMeta: {
+        effectiveQuery: parsed.effectiveQuery,
+        mode: parsed.mode,
+        ftsTerms: parsed.ftsTerms,
+        likeTerms: parsed.likeTerms,
+        totalMatched,
+        returnedCount: results.length,
+        hasMore: offset + results.length < totalMatched,
+      },
+      results,
+      coverageNotice: {
+        indexedConversationsCount: Number(statsRow?.conv_cnt ?? 0),
+        indexedMessagesCount: Number(statsRow?.msg_cnt ?? 0),
+        channelCoverage,
+        disclaimer: SEARCH_DISCLAIMER,
+      },
+    };
+  }
+
+  /**
+   * 指定チャンネルのカバレッジ区間・オンラインセッション・欠損候補を詳細評価して返す。
+   */
+  getChannelCoverage(
+    conversationKey: string,
+    opts: { after?: string; before?: string } = {},
+  ): ChannelCoverageReport {
+    const db = this.getReadableDb();
+    const parts = conversationKey.split(':');
+    const inferredPlatform = parts[0] || 'discord';
+    const inferredChannelId = parts.length >= 3 ? parts.slice(2).join(':') : conversationKey;
+
+    if (!db) {
+      return {
+        conversationKey,
+        platform: inferredPlatform,
+        scope: 'unknown',
+        guild: null,
+        channel: { id: inferredChannelId, name: null, parentId: null },
+        reachedBeginning: false,
+        messageCount: 0,
+        earliestMessageAt: null,
+        latestMessageAt: null,
+        coverageIntervals: [],
+        onlineSessions: [],
+        possibleGaps: [{ from: null, to: new Date().toISOString(), reason: 'no_coverage' }],
+        channelJumpUrl: null,
+      };
+    }
+
+    const conv = db
+      .prepare('SELECT * FROM conversations WHERE conversation_key = ?')
+      .get(conversationKey) as Record<string, unknown> | undefined;
+
+    const platform = conv ? String(conv.platform) : inferredPlatform;
+    const scope = (conv ? String(conv.scope) : 'unknown') as ConversationScope;
+    const spaceId = (conv?.space_id as string | null) ?? null;
+    const spaceName = (conv?.space_name as string | null) ?? null;
+    const channelId = conv ? String(conv.channel_id) : inferredChannelId;
+    const channelName = (conv?.channel_name as string | null) ?? null;
+    const parentChannelId = (conv?.parent_channel_id as string | null) ?? null;
+    const reachedBeginning = Number(conv?.reached_beginning ?? 0) === 1;
+
+    const msgStats = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt,
+                MIN(COALESCE(timestamp, captured_at)) AS earliest_at,
+                MAX(COALESCE(timestamp, captured_at)) AS latest_at
+         FROM messages
+         WHERE conversation_key = ? AND is_deleted = 0`,
+      )
+      .get(conversationKey) as { cnt?: number; earliest_at?: string | null; latest_at?: string | null } | undefined;
+
+    const intervalRows = db
+      .prepare(
+        `SELECT start_sort_key, end_sort_key, start_message_id, end_message_id,
+                includes_beginning, source_kind, observed_at
+         FROM coverage_intervals
+         WHERE conversation_key = ?
+         ORDER BY start_sort_key ASC`,
+      )
+      .all(conversationKey) as Array<{
+      start_sort_key: string;
+      end_sort_key: string;
+      start_message_id: string | null;
+      end_message_id: string | null;
+      includes_beginning: number;
+      source_kind: string;
+      observed_at: string;
+    }>;
+
+    const channelIntervals: RawCoverageInterval[] = intervalRows.map((r) => ({
+      startSortKey: r.start_sort_key,
+      endSortKey: r.end_sort_key,
+      startMessageId: r.start_message_id,
+      endMessageId: r.end_message_id,
+      includesBeginning: r.includes_beginning === 1,
+      sourceKind: r.source_kind,
+      observedAt: r.observed_at,
+    }));
+
+    const sessionWhere: string[] = ['platform = ?'];
+    const sessionParams: SQLInputValue[] = [platform];
+    if (opts.after) {
+      sessionWhere.push('COALESCE(ended_at, last_seen_at) >= ?');
+      sessionParams.push(opts.after);
+    }
+    if (opts.before) {
+      sessionWhere.push('started_at <= ?');
+      sessionParams.push(opts.before);
+    }
+
+    const sessionRows = db
+      .prepare(
+        `SELECT session_id, platform, started_at, last_seen_at, ended_at, start_reason, end_reason, had_decode_gap
+         FROM online_sessions
+         WHERE ${sessionWhere.join(' AND ')}
+         ORDER BY started_at ASC`,
+      )
+      .all(...sessionParams) as Array<{
+      session_id: string;
+      platform: string;
+      started_at: string;
+      last_seen_at: string;
+      ended_at: string | null;
+      start_reason: string;
+      end_reason: string | null;
+      had_decode_gap: number;
+    }>;
+
+    const onlineSessions: OnlineSessionRecord[] = sessionRows.map((s) => ({
+      sessionId: s.session_id,
+      platform: s.platform,
+      startedAt: s.started_at,
+      lastSeenAt: s.last_seen_at,
+      endedAt: s.ended_at,
+      startReason: s.start_reason,
+      endReason: s.end_reason,
+      hadDecodeGap: s.had_decode_gap === 1,
+    }));
+
+    const evaluated = evaluateEffectiveCoverage({
+      channelIntervals,
+      onlineSessions,
+      reachedBeginning,
+    });
+
+    const channelJumpUrl =
+      platform === 'discord'
+        ? buildDiscordJumpUrl({ guildId: spaceId, scope, channelId, messageId: null })
+        : null;
+
+    return {
+      conversationKey,
+      platform,
+      scope,
+      guild: spaceId ? { id: spaceId, name: spaceName } : null,
+      channel: { id: channelId, name: channelName, parentId: parentChannelId },
+      reachedBeginning,
+      messageCount: Number(msgStats?.cnt ?? 0),
+      earliestMessageAt: msgStats?.earliest_at ?? null,
+      latestMessageAt: msgStats?.latest_at ?? null,
+      coverageIntervals: channelIntervals.map(toCoverageIntervalRecord),
+      onlineSessions,
+      possibleGaps: evaluated.possibleGaps,
+      channelJumpUrl,
+    };
+  }
+
+  /**
+   * 指定メッセージの前後文脈・リプライ／転送元参照解決・連続カバレッジ欠損判定・ジャンプ URL を返す。
+   */
+  getMessageContext(
+    conversationKey: string,
+    messageId: string,
+    opts: {
+      before?: number;
+      after?: number;
+      includeDeleted?: boolean;
+      resolveReferences?: boolean;
+      guildIdHint?: string | null;
+      platformHint?: string;
+    } = {},
+  ): MessageContextResult {
+    const beforeCount = Math.max(0, Math.min(opts.before ?? 10, 50));
+    const afterCount = Math.max(0, Math.min(opts.after ?? 10, 50));
+    const includeDeleted = opts.includeDeleted ?? true;
+    const resolveReferences = opts.resolveReferences ?? true;
+
+    const parts = conversationKey.split(':');
+    const inferredPlatform = opts.platformHint ?? (parts[0] || 'discord');
+    const inferredChannelId = parts.length >= 3 ? parts.slice(2).join(':') : conversationKey;
+
+    const db = this.getReadableDb();
+    if (!db) {
+      const fallbackJump =
+        inferredPlatform === 'discord'
+          ? buildDiscordJumpUrl({
+              guildId: opts.guildIdHint ?? null,
+              scope: opts.guildIdHint ? 'guild' : 'unknown',
+              channelId: inferredChannelId,
+              messageId,
+            })
+          : null;
+      return {
+        conversationKey,
+        messageId,
+        guild: opts.guildIdHint ? { id: opts.guildIdHint, name: null } : null,
+        channel: { id: inferredChannelId, name: null, parentId: null },
+        target: null,
+        targetJumpUrl: fallbackJump,
+        before: [],
+        after: [],
+        coverage: {
+          targetFound: false,
+          beforeComplete: false,
+          afterComplete: false,
+          hasBeforeGap: true,
+          hasAfterGap: true,
+          reachedBeginning: false,
+          contiguousIntervalContainingTarget: null,
+          suggestedJumpUrl: fallbackJump,
+          captureHint: fallbackJump
+            ? '対象メッセージがローカル DB に未取得です。監視中の Discord タブで suggestedJumpUrl を開くと前後約 50 件が自動的に受動取り込みされます。'
+            : null,
+        },
+      };
+    }
+
+    const conv = db
+      .prepare('SELECT * FROM conversations WHERE conversation_key = ?')
+      .get(conversationKey) as Record<string, unknown> | undefined;
+
+    const platform = conv ? String(conv.platform) : inferredPlatform;
+    const scope = (conv ? String(conv.scope) : opts.guildIdHint ? 'guild' : 'unknown') as ConversationScope;
+    const spaceId = (conv?.space_id as string | null) ?? opts.guildIdHint ?? null;
+    const spaceName = (conv?.space_name as string | null) ?? null;
+    const channelId = conv ? String(conv.channel_id) : inferredChannelId;
+    const channelName = (conv?.channel_name as string | null) ?? null;
+    const parentChannelId = (conv?.parent_channel_id as string | null) ?? null;
+    const reachedBeginning = Number(conv?.reached_beginning ?? 0) === 1;
+
+    const targetRow = db
+      .prepare(
+        `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+         FROM messages m
+         JOIN conversations c ON c.conversation_key = m.conversation_key
+         WHERE m.conversation_key = ? AND m.message_id = ?`,
+      )
+      .get(conversationKey, messageId) as unknown as DbMessageJoinedRow | undefined;
+
+    const targetJumpUrl =
+      targetRow?.jump_url ??
+      (platform === 'discord'
+        ? buildDiscordJumpUrl({ guildId: spaceId, scope, channelId, messageId })
+        : null);
+
+    if (!targetRow) {
+      return {
+        conversationKey,
+        messageId,
+        guild: spaceId ? { id: spaceId, name: spaceName } : null,
+        channel: { id: channelId, name: channelName, parentId: parentChannelId },
+        target: null,
+        targetJumpUrl,
+        before: [],
+        after: [],
+        coverage: {
+          targetFound: false,
+          beforeComplete: false,
+          afterComplete: false,
+          hasBeforeGap: true,
+          hasAfterGap: true,
+          reachedBeginning,
+          contiguousIntervalContainingTarget: null,
+          suggestedJumpUrl: targetJumpUrl,
+          captureHint: targetJumpUrl
+            ? '対象メッセージがローカル DB に未取得です。監視中の Discord タブで suggestedJumpUrl を開くと前後約 50 件が自動的に受動取り込みされます。'
+            : null,
+        },
+      };
+    }
+
+    const targetEvent = rowToNormalizedEvent(targetRow);
+    const deletedClause = includeDeleted ? '' : 'AND m.is_deleted = 0';
+
+    const beforeRows =
+      beforeCount > 0
+        ? (db
+            .prepare(
+              `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+               FROM messages m
+               JOIN conversations c ON c.conversation_key = m.conversation_key
+               WHERE m.conversation_key = ? AND m.sort_key < ? ${deletedClause}
+               ORDER BY m.sort_key DESC
+               LIMIT ?`,
+            )
+            .all(conversationKey, targetRow.sort_key, beforeCount) as unknown as DbMessageJoinedRow[])
+        : [];
+    beforeRows.reverse();
+
+    const afterRows =
+      afterCount > 0
+        ? (db
+            .prepare(
+              `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+               FROM messages m
+               JOIN conversations c ON c.conversation_key = m.conversation_key
+               WHERE m.conversation_key = ? AND m.sort_key > ? ${deletedClause}
+               ORDER BY m.sort_key ASC
+               LIMIT ?`,
+            )
+            .all(conversationKey, targetRow.sort_key, afterCount) as unknown as DbMessageJoinedRow[])
+        : [];
+
+    // 連続カバレッジ評価（検索結果・referenced_stub 単発のみの場合は前後ギャップありと正確に判定）
+    const covReport = this.getChannelCoverage(conversationKey);
+    const channelRawIntervals: RawCoverageInterval[] = covReport.coverageIntervals.map((ci) => ({
+      startSortKey: ci.startSortKey,
+      endSortKey: ci.endSortKey,
+      startMessageId: ci.startMessageId,
+      endMessageId: ci.endMessageId,
+      includesBeginning: ci.includesBeginning,
+      sourceKind: ci.sourceKind,
+      observedAt: ci.observedAt,
+    }));
+
+    const evaluated = evaluateEffectiveCoverage({
+      channelIntervals: channelRawIntervals,
+      onlineSessions: covReport.onlineSessions,
+      reachedBeginning: covReport.reachedBeginning,
+    });
+
+    const containingInterval =
+      targetRow.is_snowflake === 1
+        ? findIntervalContainingSortKey(targetRow.sort_key, evaluated.effectiveIntervals)
+        : null;
+
+    let beforeComplete = false;
+    let afterComplete = false;
+    let hasBeforeGap = true;
+    let hasAfterGap = true;
+
+    if (containingInterval) {
+      const beforeInside = beforeRows.filter((r) => r.sort_key >= containingInterval.startSortKey);
+      const afterInside = afterRows.filter((r) => r.sort_key <= containingInterval.endSortKey);
+
+      beforeComplete =
+        beforeCount === 0 ||
+        beforeInside.length >= beforeCount ||
+        containingInterval.includesBeginning ||
+        reachedBeginning;
+
+      const latestEffective = evaluated.effectiveIntervals[evaluated.effectiveIntervals.length - 1];
+      const intervalReachesLiveHead =
+        evaluated.hasActiveOnlineSession &&
+        latestEffective !== undefined &&
+        latestEffective.endSortKey === containingInterval.endSortKey;
+
+      afterComplete = afterCount === 0 || afterInside.length >= afterCount || intervalReachesLiveHead;
+      hasBeforeGap = !beforeComplete;
+      hasAfterGap = !afterComplete;
+    } else if (targetRow.is_snowflake === 0) {
+      // 非 Snowflake テスト ID 等では取得件数ベースで判定
+      beforeComplete = beforeCount === 0 || beforeRows.length >= beforeCount || reachedBeginning;
+      afterComplete = afterCount === 0 || afterRows.length >= afterCount;
+      hasBeforeGap = !beforeComplete;
+      hasAfterGap = !afterComplete;
+    }
+
+    const needsJumpCapture = hasBeforeGap || hasAfterGap;
+    const suggestedJumpUrl = needsJumpCapture ? targetJumpUrl : null;
+
+    // リプライ先・転送元メッセージの解決
+    let resolvedReferences: MessageContextResult['resolvedReferences'];
+    if (resolveReferences) {
+      let replyTarget: ResolvedReplyReference | null = null;
+      if (targetEvent.message.replyTo?.messageId) {
+        const ref = targetEvent.message.replyTo;
+        const refChannelId = ref.channelId ?? channelId;
+        const refConvKey = `${platform}:channel:${refChannelId}`;
+        const refRow = db
+          .prepare(
+            `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+             FROM messages m
+             JOIN conversations c ON c.conversation_key = m.conversation_key
+             WHERE m.conversation_key = ? AND m.message_id = ?`,
+          )
+          .get(refConvKey, ref.messageId) as unknown as DbMessageJoinedRow | undefined;
+
+        const refJump =
+          refRow?.jump_url ??
+          ref.jumpUrl ??
+          (platform === 'discord'
+            ? buildDiscordJumpUrl({
+                guildId: ref.guildId ?? spaceId,
+                scope: ref.guildId ? 'guild' : scope,
+                channelId: refChannelId,
+                messageId: ref.messageId,
+              })
+            : null);
+
+        replyTarget = {
+          foundInLocalDb: Boolean(refRow),
+          messageId: ref.messageId,
+          conversationKey: refConvKey,
+          message: refRow ? rowToNormalizedEvent(refRow) : null,
+          jumpUrl: refJump,
+        };
+      }
+
+      const forwardSources: ResolvedForwardSource[] = [];
+      for (const fwd of targetEvent.message.forwards) {
+        const srcConvKey = fwd.sourceChannelId ? `${platform}:channel:${fwd.sourceChannelId}` : null;
+        let srcRow: DbMessageJoinedRow | undefined;
+        let surroundingAvailable = false;
+
+        if (srcConvKey && fwd.sourceMessageId) {
+          srcRow = db
+            .prepare(
+              `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+               FROM messages m
+               JOIN conversations c ON c.conversation_key = m.conversation_key
+               WHERE m.conversation_key = ? AND m.message_id = ?`,
+            )
+            .get(srcConvKey, fwd.sourceMessageId) as unknown as DbMessageJoinedRow | undefined;
+
+          if (srcRow && srcRow.is_snowflake === 1) {
+            const srcCov = this.getChannelCoverage(srcConvKey);
+            const srcEval = evaluateEffectiveCoverage({
+              channelIntervals: srcCov.coverageIntervals.map((ci) => ({
+                startSortKey: ci.startSortKey,
+                endSortKey: ci.endSortKey,
+                startMessageId: ci.startMessageId,
+                endMessageId: ci.endMessageId,
+                includesBeginning: ci.includesBeginning,
+                sourceKind: ci.sourceKind,
+                observedAt: ci.observedAt,
+              })),
+              onlineSessions: srcCov.onlineSessions,
+              reachedBeginning: srcCov.reachedBeginning,
+            });
+            surroundingAvailable = findIntervalContainingSortKey(srcRow.sort_key, srcEval.effectiveIntervals) !== null;
+          }
+        }
+
+        const srcJump =
+          fwd.sourceJumpUrl ??
+          srcRow?.jump_url ??
+          (platform === 'discord' && fwd.sourceChannelId && fwd.sourceMessageId
+            ? buildDiscordJumpUrl({
+                guildId: fwd.sourceGuildId ?? srcRow?.space_id ?? null,
+                scope: fwd.sourceGuildId ? 'guild' : (srcRow?.scope as ConversationScope) ?? 'unknown',
+                channelId: fwd.sourceChannelId,
+                messageId: fwd.sourceMessageId,
+              })
+            : null);
+
+        forwardSources.push({
+          foundInLocalDb: Boolean(srcRow),
+          sourceGuildId: fwd.sourceGuildId,
+          sourceChannelId: fwd.sourceChannelId,
+          sourceMessageId: fwd.sourceMessageId,
+          surroundingAvailable,
+          message: srcRow ? rowToNormalizedEvent(srcRow) : null,
+          jumpUrl: srcJump,
+        });
+      }
+
+      if (replyTarget || forwardSources.length > 0) {
+        resolvedReferences = {
+          ...(replyTarget ? { replyTarget } : {}),
+          ...(forwardSources.length > 0 ? { forwardSources } : {}),
+        };
+      }
+    }
+
+    return {
+      conversationKey,
+      messageId,
+      guild: spaceId ? { id: spaceId, name: spaceName } : null,
+      channel: { id: channelId, name: channelName, parentId: parentChannelId },
+      target: targetEvent,
+      targetJumpUrl,
+      before: beforeRows.map(rowToNormalizedEvent),
+      after: afterRows.map(rowToNormalizedEvent),
+      ...(resolvedReferences ? { resolvedReferences } : {}),
+      coverage: {
+        targetFound: true,
+        beforeComplete,
+        afterComplete,
+        hasBeforeGap,
+        hasAfterGap,
+        reachedBeginning,
+        contiguousIntervalContainingTarget: containingInterval ? extractIntervalBounds(containingInterval) : null,
+        suggestedJumpUrl,
+        captureHint: suggestedJumpUrl
+          ? '対象メッセージの前後文脈がローカル DB に連続取得されていません。監視中の Discord タブで suggestedJumpUrl を開くと前後約 50 件が自動的に受動取り込みされます。'
+          : null,
+      },
+    };
+  }
+
+  /**
+   * Webhook ペイロードの `recentContext` 用に、今回送る新着メッセージおよび削除済みメッセージを除いた
+   * 直近履歴を件数・文字数上限内で組み立てる。
+   */
+  buildRecentContext(
+    conversationKey: string,
+    excludeMessageIds: ReadonlySet<string>,
+    opts: { maxMessages?: number; maxChars?: number; maxPerMessageChars?: number } = {},
+  ): OrcaWebhookContextItem[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+
+    const maxMessages = Math.max(0, opts.maxMessages ?? 12);
+    const maxChars = Math.max(100, opts.maxChars ?? 3000);
+    const maxPerMessageChars = Math.max(50, opts.maxPerMessageChars ?? 400);
+    if (maxMessages === 0) return [];
+
+    // excludeMessageIds を考慮して少し多めに新しい方から取得
+    const fetchLimit = maxMessages + excludeMessageIds.size + 5;
+    const rows = db
+      .prepare(
+        `SELECT message_id, author_id, author_name, is_self, content,
+                forwards_json, attachments_json, embed_count, timestamp, captured_at
+         FROM messages
+         WHERE conversation_key = ? AND is_deleted = 0
+         ORDER BY sort_key DESC
+         LIMIT ?`,
+      )
+      .all(conversationKey, fetchLimit) as Array<Record<string, unknown>>;
+
+    const selected: OrcaWebhookContextItem[] = [];
+    let usedChars = 0;
+
+    for (const row of rows) {
+      if (selected.length >= maxMessages) break;
+      const id = String(row.message_id);
+      if (excludeMessageIds.has(id)) continue;
+
+      const forwards = safeJsonParseArray<ForwardSnapshot>(row.forwards_json as string);
+      const attachments = safeJsonParseArray<AttachmentMeta>(row.attachments_json as string);
+      const rawContent = String(row.content ?? '');
+      const text = safeTruncate(
+        rawContent.trim().length > 0
+          ? rawContent
+          : buildDisplayPreview({
+              content: rawContent,
+              forwards,
+              attachments,
+              embedCount: Number(row.embed_count ?? 0),
+            }),
+        maxPerMessageChars,
+      );
+      const authorName = String(row.author_name ?? '(不明な送信者)');
+      const cost = text.length + authorName.length;
+      if (selected.length > 0 && usedChars + cost > maxChars) {
+        break;
+      }
+      usedChars += cost;
+      selected.push({
+        id,
+        authorId: (row.author_id as string | null) ?? null,
+        authorName,
+        isSelf: Number(row.is_self ?? 0) === 1,
+        content: text,
+        forwardsCount: forwards.length,
+        attachmentsCount: attachments.length,
+        timestamp: (row.timestamp as string | null) ?? String(row.captured_at),
+      });
+    }
+
+    selected.reverse();
+    return selected;
+  }
+
+  /**
+   * 指定日数より古いメッセージを削除（DB_RETENTION_DAYS > 0 時）。
+   */
+  pruneOlderThanDays(days: number, nowMs = Date.now()): number {
+    if (days <= 0 || this.readOnly) return 0;
+    const db = this.requireWritableDb();
+    const cutoffIso = new Date(nowMs - days * 24 * 60 * 60 * 1000).toISOString();
+    return this.withTransaction(db, () => {
+      const res = db
+        .prepare('DELETE FROM messages WHERE COALESCE(timestamp, captured_at) < ?')
+        .run(cutoffIso);
+      const deleted = Number(res.changes ?? 0);
+      if (deleted > 0) {
+        // パージした古い区間は先頭到達保証が崩れるため安全側へ倒す
+        db.prepare('UPDATE conversations SET reached_beginning = 0').run();
+        db.prepare('UPDATE coverage_intervals SET includes_beginning = 0').run();
+      }
+      return deleted;
+    });
+  }
+
+  private maybePeriodicPrune(): void {
+    if (this.retentionDays <= 0 || this.readOnly) return;
+    const now = Date.now();
+    // 1時間に1回まで自動パージを実行
+    if (now - this.lastPruneAtMs < 60 * 60 * 1000) return;
+    this.lastPruneAtMs = now;
+    try {
+      const pruned = this.pruneOlderThanDays(this.retentionDays, now);
+      if (pruned > 0) {
+        this.logger?.info(`保持期間 (${this.retentionDays}日) 超過メッセージ ${pruned} 件を自動パージしました`);
+      }
+    } catch (err) {
+      this.logger?.warn(`自動パージ中にエラーが発生しました: ${(err as Error).message}`);
+    }
+  }
+
+  getStats(): {
+    engine: 'sqlite';
+    walMode: boolean;
+    conversationCount: number;
+    totalMessages: number;
+    activeMessages: number;
+    deletedMessages: number;
+    coverageIntervalCount: number;
+    onlineSessionActive: boolean;
+  } {
+    const db = this.getReadableDb();
+    if (!db) {
+      return {
+        engine: 'sqlite',
+        walMode: false,
+        conversationCount: 0,
+        totalMessages: 0,
+        activeMessages: 0,
+        deletedMessages: 0,
+        coverageIntervalCount: 0,
+        onlineSessionActive: false,
+      };
+    }
+
+    const row = db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM conversations) AS conversation_count,
+           (SELECT COUNT(*) FROM messages) AS total_messages,
+           (SELECT COUNT(*) FROM messages WHERE is_deleted = 0) AS active_messages,
+           (SELECT COUNT(*) FROM messages WHERE is_deleted = 1) AS deleted_messages,
+           (SELECT COUNT(*) FROM coverage_intervals) AS coverage_interval_count,
+           (SELECT COUNT(*) FROM online_sessions WHERE ended_at IS NULL AND had_decode_gap = 0) AS active_sessions`,
+      )
+      .get() as Record<string, unknown> | undefined;
+
+    return {
+      engine: 'sqlite',
+      walMode: this.walMode,
+      conversationCount: Number(row?.conversation_count ?? 0),
+      totalMessages: Number(row?.total_messages ?? 0),
+      activeMessages: Number(row?.active_messages ?? 0),
+      deletedMessages: Number(row?.deleted_messages ?? 0),
+      coverageIntervalCount: Number(row?.coverage_interval_count ?? 0),
+      onlineSessionActive: Number(row?.active_sessions ?? 0) > 0,
+    };
+  }
+
+  /**
+   * SQLite 接続を安全に閉じる。書込モードでは既定で WAL チェックポイントを実行する。
+   */
+  close(checkpoint = true): void {
+    if (!this.db) return;
+    try {
+      if (!this.readOnly && checkpoint && this.dbPath !== ':memory:') {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      }
+    } catch {
+      // チェックポイント失敗時はそのままクローズを続行
+    }
+    try {
+      this.db.close();
+    } finally {
+      this.db = null;
+    }
+  }
+}

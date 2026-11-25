@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-// 実 Chromium (Playwright) による一気通貫 E2E 検証スクリプト:
+// 実 Chromium (Playwright) による一気通貫 E2E 検証スクリプト（Phase 1 + Phase 2 全経路）:
 // ビルド済み apps/browser-extension/dist を実 Chromium で読み込み、
-// モック Discord ページ（WS zlib-stream + REST） → 拡張機能 → 実稼働ローカル bridge-daemon → モック Orca Webhook
-// の全経路と、DM / メンション / 転送 / 添付 / 通常チャンネル抑止 / オーナー返信キャンセル / 機密非漏洩を検証する。
+// モック Discord ページ（WS zlib-stream + REST 履歴/検索/around）→ 拡張機能 → 実稼働ローカル bridge-daemon (SQLite+FTS5)
+// → MCP サーバー (WAL query_only 直読) / モック Orca Webhook の全経路と、
+// DM / メンション / リプライ / 転送 / 添付 / 編集(部分更新保護含む) / 削除 / 検索受動取込 / 欠損→around補完 /
+// オーナー返信キャンセル / .sqlite・.sqlite-wal 生バイト機密非漏洩を検証する。
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -11,6 +13,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { constants as zlibConstants, createDeflate } from 'node:zlib';
 import { chromium } from 'playwright-core';
+import { SqliteHistoryStore } from '../../packages/core/dist/index.js';
+import { createSqliteDataProvider, McpHistoryServer } from '../../packages/orca-sink/dist/index.js';
 import { createBridgeServer, loadBridgeConfig } from '../../packages/bridge-daemon/dist/index.js';
 
 const EXTENSION_DIR = resolve(process.cwd(), 'apps/browser-extension/dist');
@@ -29,6 +33,18 @@ const DUMMY_SECRETS = [
 ];
 
 const E2E_BRIDGE_TOKEN = 'e2e-local-bridge-token-do-not-leak-777';
+
+// 2026-11-24 ベースの決定的な Discord Snowflake ID 群
+const SF_DM_HIST_OLD = '1310000000000000100';
+const SF_DM_HIST_NEW = '1310000000000000150';
+const SF_SEARCH_GUILD_B2 = '1310000000000000498';
+const SF_SEARCH_GUILD_B1 = '1310000000000000499';
+const SF_SEARCH_GUILD_HIT = '1310000000000000500';
+const SF_SEARCH_GUILD_A1 = '1310000000000000501';
+const SF_SEARCH_GUILD_A2 = '1310000000000000502';
+const SF_SEARCH_DM_HIT = '1310000000000000510';
+const SF_GUILD_EDITABLE = '1310000000000000600';
+const SF_GUILD_DELETABLE = '1310000000000000610';
 
 function buildWsFrame(opcode, payload) {
   const len = payload.length;
@@ -72,9 +88,6 @@ function createZlibStreamEmitter() {
   };
 }
 
-/**
- * ローカルにインストール済みの Playwright Chromium または Chrome 実行ファイルを検出する。
- */
 function findBrowserExecutable() {
   const localAppData = process.env.LOCALAPPDATA ?? '';
   const pwRoot = join(localAppData, 'ms-playwright');
@@ -105,9 +118,6 @@ function findBrowserExecutable() {
   return null;
 }
 
-/**
- * モック Orca Webhook サーバーを起動する。
- */
 async function startMockOrcaWebhookServer() {
   const received = [];
   const server = createServer((req, res) => {
@@ -145,12 +155,11 @@ async function startMockOrcaWebhookServer() {
   };
 }
 
-/**
- * モック Discord ページ（HTTP REST + WS zlib-stream）を起動する。
- */
 async function startMockDiscordServer() {
   let trafficTriggered = false;
   let trafficDone = false;
+  let aroundTriggered = false;
+  let aroundDone = false;
 
   const mockHtml = `<!DOCTYPE html>
 <html lang="ja">
@@ -162,38 +171,65 @@ async function startMockDiscordServer() {
     const logEl = document.getElementById('log');
     function log(m) { logEl.textContent += m + '\\n'; }
     let started = false;
+    let aroundStarted = false;
 
     async function runTraffic() {
       if (started) return;
       started = true;
       const wsOrigin = location.origin.replace(/^http/, 'ws');
 
-      // 1) まず REST 履歴取得（recentContext に載るが Webhook 通知は発火しない）
-      await fetch('/api/v9/channels/dm-e2e-1/messages?limit=20', {
+      // 1) REST 履歴取得（最新 + before ページングで連続カバレッジマージ検証）
+      await fetch('/api/v9/channels/dm-e2e-1/messages?limit=50', {
         headers: { Authorization: 'Bearer ${DUMMY_SECRETS[0]}' },
       });
-      log('REST dm history fetched');
+      await fetch('/api/v9/channels/dm-e2e-1/messages?before=${SF_DM_HIST_NEW}&limit=50', {
+        headers: { Authorization: 'Bearer ${DUMMY_SECRETS[0]}' },
+      });
+      log('REST dm history + before fetched');
 
-      // 2) WS zlib-stream で READY + 各 MESSAGE_CREATE シナリオを順番に受信
+      // 2) WS zlib-stream で READY + 新着・リプライ・部分更新・編集・削除・キャンセルを受信
       await new Promise((resolve) => {
         const ws = new WebSocket(wsOrigin + '/?encoding=json&v=9&compress=zlib-stream&token=${DUMMY_SECRETS[3]}');
         ws.binaryType = 'arraybuffer';
         ws.addEventListener('message', (ev) => log('WS recv bytes=' + ev.data.byteLength));
         ws.addEventListener('close', () => resolve());
-        setTimeout(resolve, 4000);
+        setTimeout(resolve, 4500);
       });
+
+      // 3) Phase 2: サーバー検索・DM 検索の受動取り込み（Webhook 不発・カバレッジ対象外）
+      await fetch('/api/v9/guilds/guild-e2e-1/messages/search?content=仕様合意', {
+        headers: { Authorization: 'Bearer ${DUMMY_SECRETS[0]}' },
+      });
+      await fetch('/api/v9/channels/dm-e2e-1/messages/search?content=領収書', {
+        headers: { Authorization: 'Bearer ${DUMMY_SECRETS[0]}' },
+      });
+      log('REST guild & dm search fetched');
 
       await fetch('/control/done', { method: 'POST' });
       log('E2E mock traffic done');
+    }
+
+    async function runAroundJump() {
+      if (aroundStarted) return;
+      aroundStarted = true;
+      // オーナーがジャンプ URL を開いた際に Discord クライアントが発火する around=50 取得を模擬
+      await fetch('/api/v9/channels/ch-guild-1/messages?around=${SF_SEARCH_GUILD_HIT}&limit=50', {
+        headers: { Authorization: 'Bearer ${DUMMY_SECRETS[0]}' },
+      });
+      await fetch('/control/around-done', { method: 'POST' });
+      log('REST around jump fetched');
     }
 
     const poll = setInterval(async () => {
       try {
         const res = await fetch('/control/status');
         const st = await res.json();
-        if (st.triggered) {
-          clearInterval(poll);
+        if (st.triggered && !started) {
           await runTraffic();
+        }
+        if (st.aroundTriggered && !aroundStarted) {
+          await runAroundJump();
+          clearInterval(poll);
         }
       } catch {}
     }, 80);
@@ -215,7 +251,14 @@ async function startMockDiscordServer() {
 
     if (url.pathname === '/control/status') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ triggered: trafficTriggered, done: trafficDone }));
+      res.end(
+        JSON.stringify({
+          triggered: trafficTriggered,
+          done: trafficDone,
+          aroundTriggered,
+          aroundDone,
+        }),
+      );
       return;
     }
 
@@ -226,16 +269,132 @@ async function startMockDiscordServer() {
       return;
     }
 
+    if (url.pathname === '/control/around-done' && req.method === 'POST') {
+      aroundDone = true;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
     if (url.pathname === '/api/v9/channels/dm-e2e-1/messages') {
+      const before = url.searchParams.get('before');
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      if (before === SF_DM_HIST_NEW) {
+        res.end(
+          JSON.stringify([
+            {
+              id: SF_DM_HIST_OLD,
+              channel_id: 'dm-e2e-1',
+              author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
+              content: '一昨日の初回相談メッセージです',
+              timestamp: '2026-11-23T09:00:00.000Z',
+            },
+          ]),
+        );
+      } else {
+        res.end(
+          JSON.stringify([
+            {
+              id: SF_DM_HIST_NEW,
+              channel_id: 'dm-e2e-1',
+              author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
+              content: '昨日の件、資料を後ほど送りますね',
+              timestamp: '2026-11-24T09:00:00.000Z',
+            },
+          ]),
+        );
+      }
+      return;
+    }
+
+    if (url.pathname === '/api/v9/guilds/guild-e2e-1/messages/search') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          total_results: 1,
+          messages: [
+            [
+              {
+                id: SF_SEARCH_GUILD_HIT,
+                channel_id: 'ch-guild-1',
+                guild_id: 'guild-e2e-1',
+                author: { id: 'u-bob', username: 'bob', global_name: 'ボブ' },
+                content: 'Phase 2 の仕様合意メモをここに残します',
+                hit: true,
+                timestamp: '2026-11-20T10:00:00.000Z',
+              },
+            ],
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === '/api/v9/channels/dm-e2e-1/messages/search') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(
+        JSON.stringify({
+          total_results: 1,
+          messages: [
+            [
+              {
+                id: SF_SEARCH_DM_HIT,
+                channel_id: 'dm-e2e-1',
+                author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
+                content: '先月分の領収書 PDF を送付しました',
+                hit: true,
+                timestamp: '2026-11-10T08:00:00.000Z',
+              },
+            ],
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (url.pathname === '/api/v9/channels/ch-guild-1/messages' && url.searchParams.get('around') === SF_SEARCH_GUILD_HIT) {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify([
           {
-            id: 'rest-dm-hist-1',
-            channel_id: 'dm-e2e-1',
+            id: SF_SEARCH_GUILD_A2,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
             author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
-            content: '昨日の件、資料を後ほど送りますね',
-            timestamp: '2026-11-24T09:00:00.000Z',
+            content: '後文脈2: 承知しました！',
+            timestamp: '2026-11-20T10:02:00.000Z',
+          },
+          {
+            id: SF_SEARCH_GUILD_A1,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-charlie', username: 'charlie' },
+            content: '後文脈1: 異論ありません',
+            timestamp: '2026-11-20T10:01:00.000Z',
+          },
+          {
+            id: SF_SEARCH_GUILD_HIT,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-bob', username: 'bob', global_name: 'ボブ' },
+            content: 'Phase 2 の仕様合意メモをここに残します',
+            timestamp: '2026-11-20T10:00:00.000Z',
+          },
+          {
+            id: SF_SEARCH_GUILD_B1,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
+            content: '前文脈1: 決まった内容をまとめてもらえますか？',
+            timestamp: '2026-11-20T09:59:00.000Z',
+          },
+          {
+            id: SF_SEARCH_GUILD_B2,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-bob', username: 'bob', global_name: 'ボブ' },
+            content: '前文脈2: 会議お疲れ様でした',
+            timestamp: '2026-11-20T09:58:00.000Z',
           },
         ]),
       );
@@ -301,16 +460,28 @@ async function startMockDiscordServer() {
             ],
           },
         },
-        // 2) DM 新着 1 通目（添付ファイルメタ付き・署名 URL は漏洩しないこと）
+        // 2) DM 新着 1 通目（添付メタ + リプライ付き）
         {
           op: 0,
           t: 'MESSAGE_CREATE',
           s: 2,
           d: {
-            id: 'ws-dm-1',
+            id: '1310000000000000701',
             channel_id: 'dm-e2e-1',
             author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
             content: 'E2E DM 1通目: 見積書を添付します',
+            message_reference: {
+              type: 0,
+              channel_id: 'dm-e2e-1',
+              message_id: SF_DM_HIST_NEW,
+            },
+            referenced_message: {
+              id: SF_DM_HIST_NEW,
+              channel_id: 'dm-e2e-1',
+              author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
+              content: '昨日の件、資料を後ほど送りますね',
+              timestamp: '2026-11-24T09:00:00.000Z',
+            },
             attachments: [
               {
                 id: 'att-e2e-1',
@@ -330,7 +501,7 @@ async function startMockDiscordServer() {
           t: 'MESSAGE_CREATE',
           s: 3,
           d: {
-            id: 'ws-dm-2',
+            id: '1310000000000000702',
             channel_id: 'dm-e2e-1',
             author: { id: 'u-alice', username: 'alice', global_name: 'アリス' },
             content: '',
@@ -338,7 +509,7 @@ async function startMockDiscordServer() {
               type: 1,
               channel_id: 'origin-ch-5',
               guild_id: 'origin-g-5',
-              message_id: 'origin-m-5',
+              message_id: '1310000000000000005',
             },
             message_snapshots: [
               {
@@ -369,27 +540,77 @@ async function startMockDiscordServer() {
             timestamp: '2026-11-24T12:00:02.000Z',
           },
         },
-        // 4) 無視される通常サーバーメッセージ（メンションなし・allowlist 外）
+        // 4) 通常サーバーメッセージ（部分更新＋編集テスト対象・通知対象外）
         {
           op: 0,
           t: 'MESSAGE_CREATE',
           s: 4,
           d: {
-            id: 'ws-guild-ignored',
+            id: SF_GUILD_EDITABLE,
             channel_id: 'ch-guild-1',
             guild_id: 'guild-e2e-1',
             author: { id: 'u-charlie', username: 'charlie' },
-            content: 'E2E 通常雑談メッセージ（通知対象外）',
+            content: '編集前の雑談メッセージ（火曜日予定）',
             timestamp: '2026-11-24T12:00:03.000Z',
+          },
+        },
+        // 4b) Embed 展開の部分 MESSAGE_UPDATE（content 欠落で元本文を壊さないこと）
+        {
+          op: 0,
+          t: 'MESSAGE_UPDATE',
+          s: 5,
+          d: {
+            id: SF_GUILD_EDITABLE,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
+            embeds: [{ title: '展開リンク見出し', url: `https://docs.example.test/?token=${DUMMY_SECRETS[9]}` }],
+          },
+        },
+        // 4c) テキスト編集 MESSAGE_UPDATE（FTS5 が最新文言へ追従すること）
+        {
+          op: 0,
+          t: 'MESSAGE_UPDATE',
+          s: 6,
+          d: {
+            id: SF_GUILD_EDITABLE,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-charlie', username: 'charlie' },
+            content: '編集後の雑談メッセージ（水曜日へ変更済）',
+            edited_timestamp: '2026-11-24T12:00:03.500Z',
+          },
+        },
+        // 4d) 削除される通常メッセージ + 直後に MESSAGE_DELETE
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 7,
+          d: {
+            id: SF_GUILD_DELETABLE,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-charlie', username: 'charlie' },
+            content: 'すぐ削除されるテスト発言です',
+            timestamp: '2026-11-24T12:00:03.800Z',
+          },
+        },
+        {
+          op: 0,
+          t: 'MESSAGE_DELETE',
+          s: 8,
+          d: {
+            id: SF_GUILD_DELETABLE,
+            channel_id: 'ch-guild-1',
+            guild_id: 'guild-e2e-1',
           },
         },
         // 5) サーバーでの自分宛てメンション（通知対象 reason='mention'）
         {
           op: 0,
           t: 'MESSAGE_CREATE',
-          s: 5,
+          s: 9,
           d: {
-            id: 'ws-guild-mention',
+            id: '1310000000000000705',
             channel_id: 'ch-guild-1',
             guild_id: 'guild-e2e-1',
             author: { id: 'u-bob', username: 'bob', global_name: 'ボブ' },
@@ -398,13 +619,13 @@ async function startMockDiscordServer() {
             timestamp: '2026-11-24T12:00:04.000Z',
           },
         },
-        // 6) オーナー返信キャンセルケース（DM 2 へ他人から送信 → 直後に self-owner-999 が返信）
+        // 6) オーナー返信キャンセルケース
         {
           op: 0,
           t: 'MESSAGE_CREATE',
-          s: 6,
+          s: 10,
           d: {
-            id: 'ws-cancel-incoming',
+            id: '1310000000000000706',
             channel_id: 'dm-e2e-cancel',
             author: { id: 'u-bob', username: 'bob' },
             content: 'E2E キャンセル対象のメッセージ',
@@ -414,9 +635,9 @@ async function startMockDiscordServer() {
         {
           op: 0,
           t: 'MESSAGE_CREATE',
-          s: 7,
+          s: 11,
           d: {
-            id: 'ws-cancel-owner-reply',
+            id: '1310000000000000707',
             channel_id: 'dm-e2e-cancel',
             author: { id: 'self-owner-999', username: 'owner' },
             content: '今すぐ対応しました！',
@@ -452,6 +673,12 @@ async function startMockDiscordServer() {
     isTrafficDone() {
       return trafficDone;
     },
+    triggerAroundJump() {
+      aroundTriggered = true;
+    },
+    isAroundDone() {
+      return aroundDone;
+    },
     close: () =>
       new Promise((r) => {
         for (const sock of activeSockets) {
@@ -461,6 +688,16 @@ async function startMockDiscordServer() {
         server.close(() => r());
       }),
   };
+}
+
+async function callMcpTool(server, name, args) {
+  const res = await server.handleMessage({
+    jsonrpc: '2.0',
+    id: Math.floor(Math.random() * 100000),
+    method: 'tools/call',
+    params: { name, arguments: args },
+  });
+  return JSON.parse(res.result.content[0].text);
 }
 
 async function runE2E() {
@@ -475,7 +712,7 @@ async function runE2E() {
 
   const tempDir = mkdtempSync(join(tmpdir(), 'osb-e2e-'));
   const userDataDir = join(tempDir, 'chrome-profile');
-  const historyFile = join(tempDir, 'history.json');
+  const dbFile = join(tempDir, 'bridge.sqlite');
   const pendingFile = join(tempDir, 'pending.json');
 
   const mockWebhook = await startMockOrcaWebhookServer();
@@ -490,7 +727,8 @@ async function runE2E() {
       DRY_RUN: '0',
       DEBOUNCE_MS: '450',
       MAX_WAIT_MS: '1200',
-      HISTORY_FILE: historyFile,
+      DB_FILE: dbFile,
+      HISTORY_FILE: '',
       PENDING_FILE: pendingFile,
     },
     { envFile: '__nonexistent__.env' },
@@ -504,6 +742,7 @@ async function runE2E() {
   console.log(`[e2e] Mock Discord: ${mockDiscord.origin}`);
 
   let context = null;
+  let mcpReader = null;
   try {
     context = await chromium.launchPersistentContext(userDataDir, {
       executablePath,
@@ -517,7 +756,6 @@ async function runE2E() {
       ],
     });
 
-    // 拡張機能の Service Worker 起動を待機して extensionId を取得
     let [sw] = context.serviceWorkers();
     if (!sw) {
       sw = await context.waitForEvent('serviceworker', { timeout: 15_000 });
@@ -526,16 +764,13 @@ async function runE2E() {
     const extensionOrigin = `${swUrl.protocol}//${swUrl.host}`;
     console.log(`[e2e] Extension loaded: ${extensionOrigin}`);
 
-    // モック Discord ページをタブで開く
     const mockPage = await context.newPage();
     await mockPage.goto(`${mockDiscord.origin}/channels/@me/dm-e2e-1`, { waitUntil: 'domcontentloaded' });
 
-    // Side Panel HTML を独立ページとして開き、UI から設定保存・接続テスト・アタッチを実行
     const uiPage = await context.newPage();
     await uiPage.goto(`${extensionOrigin}/sidepanel/sidepanel.html`, { waitUntil: 'domcontentloaded' });
     await uiPage.waitForSelector('#bridge-url');
 
-    // ローカルブリッジ設定を UI 経由で入力・保存・接続テスト
     await uiPage.check('#bridge-enabled');
     await uiPage.fill('#bridge-url', daemonInfo.url);
     await uiPage.fill('#bridge-token', E2E_BRIDGE_TOKEN);
@@ -552,7 +787,6 @@ async function runE2E() {
     );
     console.log('[e2e] Bridge connection test passed from Side Panel UI');
 
-    // タブ一覧からモックタブを特定し、実 chrome.debugger.attach + Network.enable を実行
     const attachResult = await uiPage.evaluate(async (origin) => {
       for (let i = 0; i < 20; i += 1) {
         const tabsRes = await chrome.runtime.sendMessage({ type: 'LIST_TABS' });
@@ -570,9 +804,8 @@ async function runE2E() {
     }
     console.log('[e2e] chrome.debugger attached to Mock Discord tab');
 
-    // モック Discord のトラフィックを開始
     mockDiscord.triggerTraffic();
-    for (let i = 0; i < 60; i += 1) {
+    for (let i = 0; i < 80; i += 1) {
       if (mockDiscord.isTrafficDone()) break;
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -580,11 +813,50 @@ async function runE2E() {
       throw new Error('モック Discord 通信の完了待機がタイムアウトしました');
     }
 
-    // 拡張→ブリッジ送信とデバウンス完了（450ms + 余裕）を待機
-    await new Promise((r) => setTimeout(r, 1200));
+    await new Promise((r) => setTimeout(r, 1300));
     await bridgeDaemon.tracker.whenIdle();
 
-    // 拡張機能の状態・storage・UI テキストを取得
+    // MCP サーバー（SQLite WAL query_only 直接読取）で Phase 2 検索・カバレッジ・編集/削除を検証
+    mcpReader = new SqliteHistoryStore({ dbPath: dbFile, readOnly: true });
+    const mcpServer = new McpHistoryServer(createSqliteDataProvider(mcpReader));
+
+    const searchGuild = await callMcpTool(mcpServer, 'search_messages', { query: '仕様合意' });
+    const searchDm = await callMcpTool(mcpServer, 'search_messages', { query: '領収書' });
+    const searchEditedOld = await callMcpTool(mcpServer, 'search_messages', { query: '火曜日予定' });
+    const searchEditedNew = await callMcpTool(mcpServer, 'search_messages', { query: '水曜日へ変更済' });
+    const searchDeletedDefault = await callMcpTool(mcpServer, 'search_messages', { query: 'すぐ削除される' });
+    const searchDeletedInclude = await callMcpTool(mcpServer, 'search_messages', {
+      query: 'すぐ削除される',
+      includeDeleted: true,
+    });
+    const dmCoverage = await callMcpTool(mcpServer, 'get_channel_coverage', { channelId: 'dm-e2e-1' });
+
+    // 検索ヒットメッセージは前後未取得なので hasBeforeGap=true + suggestedJumpUrl が返ること
+    const ctxBeforeAround = await callMcpTool(mcpServer, 'get_message_context', {
+      channelId: 'ch-guild-1',
+      messageId: SF_SEARCH_GUILD_HIT,
+      before: 2,
+      after: 2,
+    });
+
+    // オーナーがジャンプ URL を開いた際の around=50 取得を模擬
+    mockDiscord.triggerAroundJump();
+    for (let i = 0; i < 40; i += 1) {
+      if (mockDiscord.isAroundDone()) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!mockDiscord.isAroundDone()) {
+      throw new Error('around ジャンプ通信の完了待機がタイムアウトしました');
+    }
+    await new Promise((r) => setTimeout(r, 600));
+
+    const ctxAfterAround = await callMcpTool(mcpServer, 'get_message_context', {
+      channelId: 'ch-guild-1',
+      messageId: SF_SEARCH_GUILD_HIT,
+      before: 2,
+      after: 2,
+    });
+
     const extCapture = await uiPage.evaluate(async () => {
       const stateRes = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
       const sessionStorage = await chrome.storage.session.get(null);
@@ -595,23 +867,7 @@ async function runE2E() {
       };
     });
 
-    const historyFileRaw = existsSync(historyFile) ? readFileSync(historyFile, 'utf8') : '';
     const webhooks = mockWebhook.received;
-
-    console.log(`[e2e] Delivered webhooks count: ${webhooks.length}`);
-    console.log(
-      '[e2e] Delivered webhook summaries:',
-      JSON.stringify(
-        webhooks.map((w) => ({
-          conversationKey: w.conversationKey,
-          scope: w.scope,
-          reason: w.reason,
-          msgIds: w.messages.map((m) => m.id),
-          ctxIds: w.recentContext.map((c) => c.id),
-        })),
-      ),
-    );
-
     const dmHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-1');
     const mentionHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-guild-1');
     const cancelHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-cancel');
@@ -625,8 +881,14 @@ async function runE2E() {
       [dmHook?.schemaVersion === '1' && dmHook?.platform === 'discord' && dmHook?.source === 'browser-cdp', 'DM Webhook のトップレベル固定項目が正しいこと'],
       [dmHook?.scope === 'dm' && dmHook?.reason === 'dm', 'DM Webhook の scope/reason が dm であること'],
       [
-        JSON.stringify(dmHook?.messages.map((m) => m.id)) === JSON.stringify(['ws-dm-1', 'ws-dm-2']),
+        JSON.stringify(dmHook?.messages.map((m) => m.id)) ===
+          JSON.stringify(['1310000000000000701', '1310000000000000702']),
         'DM 連投 2 通がデバウンスで 1 つの Webhook にまとまっていること',
+      ],
+      [
+        dmHook?.messages[0]?.replyTo?.messageId === SF_DM_HIST_NEW &&
+          dmHook?.messages[0]?.replyTo?.contentPreview?.includes('資料を後ほど送りますね'),
+        'DM Webhook ペイロードに構造化 replyTo が含まれていること',
       ],
       [
         dmHook?.messages[0]?.attachments?.[0]?.filename === 'estimate.pdf' &&
@@ -635,11 +897,12 @@ async function runE2E() {
       ],
       [
         dmHook?.messages[1]?.forwards?.[0]?.content === 'E2E 転送本文: 明日の14時で確定しました' &&
-          dmHook?.messages[1]?.forwards?.[0]?.attachments?.[0]?.filename === 'agenda.png',
-        'DM メッセージの message_snapshots 転送内容・転送添付が届いていること',
+          dmHook?.messages[1]?.forwards?.[0]?.sourceJumpUrl ===
+            'https://discord.com/channels/origin-g-5/origin-ch-5/1310000000000000005',
+        'DM メッセージの message_snapshots 転送内容・sourceJumpUrl が届いていること',
       ],
       [
-        dmHook?.recentContext?.some((c) => c.id === 'rest-dm-hist-1'),
+        dmHook?.recentContext?.some((c) => c.id === SF_DM_HIST_NEW),
         'REST 履歴メッセージが recentContext として添付されていること',
       ],
       [
@@ -656,22 +919,48 @@ async function runE2E() {
         'メンション Webhook の Guild / Channel 解決結果が正しいこと',
       ],
       [
-        JSON.stringify(mentionHook?.messages.map((m) => m.id)) === JSON.stringify(['ws-guild-mention']),
-        '通常サーバーメッセージ (ws-guild-ignored) は Webhook に含まれず、メンションのみ含まれること',
+        JSON.stringify(mentionHook?.messages.map((m) => m.id)) === JSON.stringify(['1310000000000000705']),
+        '通常サーバーメッセージ・検索結果は Webhook に含まれず、メンションのみ含まれること',
       ],
       [
-        mentionHook?.recentContext?.some((c) => c.id === 'ws-guild-ignored'),
-        '無視された通常サーバーメッセージは履歴ストアには保存され recentContext で参照できること',
+        mentionHook?.recentContext?.some((c) => c.id === SF_GUILD_EDITABLE) &&
+          !mentionHook?.recentContext?.some((c) => c.id === SF_GUILD_DELETABLE),
+        '編集済み通常メッセージは recentContext に載り、削除済みメッセージは除外されること',
       ],
-      [!cancelHook, 'オーナー返信によりキャンセルされた DM (dm-e2e-cancel) が Webhook へ一切届いていないこと'],
+      [!cancelHook, 'オーナー返信によりキャンセルされた DM が Webhook へ一切届いていないこと'],
+      // Phase 2 MCP 検証
+      [searchGuild.results.map((r) => r.message.id).includes(SF_SEARCH_GUILD_HIT), 'Guild 検索受動取込結果が FTS5 でヒットすること'],
+      [searchDm.results.map((r) => r.message.id).includes(SF_SEARCH_DM_HIT), 'DM 検索受動取込結果が FTS5 でヒットすること'],
+      [searchEditedOld.results.length === 0 && searchEditedNew.results.length === 1, '部分更新で本文破壊せず、編集後の最新文言へ FTS5 が追従すること'],
       [
-        extCapture.uiText.includes('E2E 転送本文: 明日の14時で確定しました'),
-        'Side Panel UI 上に転送メッセージ内容が表示されていること',
+        searchDeletedDefault.results.length === 0 &&
+          searchDeletedInclude.results.length === 1 &&
+          searchDeletedInclude.results[0]?.message?.isDeleted === true,
+        'MESSAGE_DELETE が論理削除として反映され、既定検索から除外・includeDeleted で参照できること',
       ],
       [
-        extCapture.uiText.includes('estimate.pdf'),
-        'Side Panel UI 上に添付ファイルメタ情報が表示されていること',
+        dmCoverage.reachedBeginning === true && dmCoverage.coverageIntervals.length === 1,
+        'DM の latest + before 連続取得が 1 区間へ自動マージされ reachedBeginning=true になること',
       ],
+      [
+        ctxBeforeAround.coverage?.hasBeforeGap === true &&
+          ctxBeforeAround.coverage?.hasAfterGap === true &&
+          ctxBeforeAround.coverage?.suggestedJumpUrl ===
+            `https://discord.com/channels/guild-e2e-1/ch-guild-1/${SF_SEARCH_GUILD_HIT}`,
+        '検索単発メッセージは前後ギャップあり＋ジャンプ URL を案内すること',
+      ],
+      [
+        JSON.stringify(ctxAfterAround.before.map((m) => m.message.id)) ===
+          JSON.stringify([SF_SEARCH_GUILD_B2, SF_SEARCH_GUILD_B1]) &&
+          JSON.stringify(ctxAfterAround.after.map((m) => m.message.id)) ===
+            JSON.stringify([SF_SEARCH_GUILD_A1, SF_SEARCH_GUILD_A2]) &&
+          ctxAfterAround.coverage?.hasBeforeGap === false &&
+          ctxAfterAround.coverage?.hasAfterGap === false &&
+          ctxAfterAround.coverage?.suggestedJumpUrl === null,
+        'ジャンプ URL 遷移時の around=50 受動取込で前後文脈が連続補完されること',
+      ],
+      [extCapture.uiText.includes('E2E 転送本文: 明日の14時で確定しました'), 'Side Panel UI に転送本文が表示されていること'],
+      [extCapture.uiText.includes('estimate.pdf'), 'Side Panel UI に添付ファイルが表示されていること'],
     ];
 
     for (const [ok, label] of assertions) {
@@ -680,26 +969,30 @@ async function runE2E() {
       }
     }
 
-    // 機密非漏洩チェック（拡張状態・session storage・UI テキスト・履歴 JSON・Webhook ペイロードのすべて）
-    const leakTargets = JSON.stringify({
-      extCapture,
-      historyFileRaw,
-      webhooks,
-    });
+    // 機密非漏洩チェック（拡張状態・session storage・UI・Webhook・SQLite 本体＆WAL 生バイト列）
+    const dbRawBytes = existsSync(dbFile) ? readFileSync(dbFile).toString('latin1') : '';
+    const walPath = `${dbFile}-wal`;
+    const walRawBytes = existsSync(walPath) ? readFileSync(walPath).toString('latin1') : '';
+    const leakTargets = JSON.stringify({ extCapture, webhooks }) + '\n' + dbRawBytes + '\n' + walRawBytes;
+
     for (const secret of [...DUMMY_SECRETS, E2E_BRIDGE_TOKEN]) {
       if (leakTargets.includes(secret)) {
         throw new Error(`機密情報漏洩を検出しました: ${secret}`);
       }
     }
 
-    // デタッチ確認
     const detachRes = await uiPage.evaluate(async () => chrome.runtime.sendMessage({ type: 'DETACH_TAB' }));
     if (!detachRes?.ok || detachRes.state?.status !== 'idle') {
       throw new Error(`DETACH_TAB 失敗: ${JSON.stringify(detachRes)}`);
     }
 
-    console.log('[e2e] PASS: 拡張機能 → ローカルブリッジ → モック Orca Webhook 全 E2E アサーション＆機密非漏洩チェック合格！');
+    console.log(
+      '[e2e] PASS: 拡張機能 → ローカルブリッジ(SQLite+FTS5) → MCP(WAL直読) → モック Orca Webhook 全 Phase 1+2 E2E アサーション＆機密非漏洩チェック合格！',
+    );
   } finally {
+    if (mcpReader) {
+      mcpReader.close(false);
+    }
     if (context) {
       await context.close().catch(() => {});
     }

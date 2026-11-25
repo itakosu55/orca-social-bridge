@@ -27,7 +27,8 @@ function printUsage() {
   --bot-dir <path>          Bot ホームディレクトリを明示指定（通常は ~/.orca/bots/*/bot.json から自動解決）
   --dry-run                 実際のファイルコピーや orca CLI 実行を行わず計画のみ表示
   --orca-home <dir>         Orca データディレクトリ（既定: ~/.orca）
-  --history-file <path>     MCP が参照するローカル履歴 JSON パス（既定: <repo>/data/history.json）
+  --db-file <path>          MCP が参照する Phase 2 SQLite DB パス（既定: <repo>/data/bridge.sqlite）
+  --history-file <path>     レガシー互換: Phase 1 JSON 履歴ファイルパス（--db-file 未指定かつ明示時のみ使用）
   --automation-name <name>  作成する Automation 名（既定: "SNS新着 返信候補提示 (orca-social-bridge)"）
   --skip-mcp                MCP ツール登録をスキップ
   --skip-automation         Automation 作成をスキップ
@@ -49,7 +50,10 @@ export function parseArgs(argv) {
     botDir: '',
     dryRun: false,
     orcaHome: join(homedir(), '.orca'),
+    dbFile: resolve(repoRoot, 'data/bridge.sqlite'),
+    dbFileExplicit: false,
     historyFile: resolve(repoRoot, 'data/history.json'),
+    historyFileExplicit: false,
     automationName: 'SNS新着 返信候補提示 (orca-social-bridge)',
     skipMcp: false,
     skipAutomation: false,
@@ -78,8 +82,13 @@ export function parseArgs(argv) {
     } else if (arg === '--orca-home') {
       opts.orcaHome = resolve(readNextArg(argv, i, '--orca-home'));
       i += 1;
+    } else if (arg === '--db-file') {
+      opts.dbFile = resolve(readNextArg(argv, i, '--db-file'));
+      opts.dbFileExplicit = true;
+      i += 1;
     } else if (arg === '--history-file') {
       opts.historyFile = resolve(readNextArg(argv, i, '--history-file'));
+      opts.historyFileExplicit = true;
       i += 1;
     } else if (arg === '--automation-name') {
       opts.automationName = readNextArg(argv, i, '--automation-name');
@@ -267,8 +276,14 @@ export function buildInstallPlan(opts) {
   const skillDest = join(botDir, 'skills', 'social-reply-assistant', 'SKILL.md');
   const orcaExecutable = resolveOrcaExecutable();
 
-  const mcpCommand = `node "${mcpEntryPath}" --history-file "${opts.historyFile}"`;
-  const mcpNormalizedDetail = `node ${mcpEntryPath} --history-file ${opts.historyFile}`;
+  const useLegacyHistoryFlag = Boolean(opts.historyFileExplicit && !opts.dbFileExplicit);
+  const dbPath = opts.dbFile ?? resolve(repoRoot, 'data/bridge.sqlite');
+  const mcpCommand = useLegacyHistoryFlag
+    ? `node "${mcpEntryPath}" --history-file "${opts.historyFile}"`
+    : `node "${mcpEntryPath}" --db-file "${dbPath}"`;
+  const mcpNormalizedDetail = useLegacyHistoryFlag
+    ? `node ${mcpEntryPath} --history-file ${opts.historyFile}`
+    : `node ${mcpEntryPath} --db-file ${dbPath}`;
   const mcpCliArgs = ['bot', 'tools', 'add', mcpCommand, '--name', 'orca-social-bridge', '--bot', botName];
 
   const webhookOnRule = DEFAULT_WEBHOOK_ON_RULE;
