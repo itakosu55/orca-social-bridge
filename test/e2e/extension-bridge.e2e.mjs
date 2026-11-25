@@ -30,6 +30,7 @@ const DUMMY_SECRETS = [
   'E2E_SECRET_ATT_HM_PARAM',
   'E2E_SECRET_FWD_SIGNED_TOK',
   'E2E_SECRET_EMBED_TOK',
+  'E2E_SECRET_REACTION_MEMBER_PII',
 ];
 
 const E2E_BRIDGE_TOKEN = 'e2e-local-bridge-token-do-not-leak-777';
@@ -450,13 +451,25 @@ async function startMockDiscordServer() {
               {
                 id: 'guild-e2e-1',
                 properties: { name: 'E2E検証サーバー' },
-                channels: [{ id: 'ch-guild-1', type: 0, name: 'general' }],
+                channels: [
+                  { id: 'ch-guild-1', type: 0, name: 'general' },
+                  { id: 'ch-guild-2', type: 0, name: 'alerts' },
+                  { id: 'ch-guild-thread-cancel', type: 0, name: 'threads-demo' },
+                ],
+                threads: [],
+              },
+              {
+                id: 'guild-e2e-optout',
+                properties: { name: 'E2Eオプトアウトサーバー' },
+                channels: [{ id: 'ch-optout-1', type: 0, name: 'community' }],
                 threads: [],
               },
             ],
             private_channels: [
               { id: 'dm-e2e-1', type: 1 },
               { id: 'dm-e2e-cancel', type: 1 },
+              { id: 'dm-e2e-bot', type: 1 },
+              { id: 'dm-e2e-react', type: 1 },
             ],
           },
         },
@@ -644,6 +657,117 @@ async function startMockDiscordServer() {
             timestamp: '2026-11-24T12:00:06.000Z',
           },
         },
+        // 7) Phase 3: オプトアウトサーバー宛てメンション（SQLite保存のみ・Webhook非発火）
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 12,
+          d: {
+            id: '1310000000000000710',
+            channel_id: 'ch-optout-1',
+            guild_id: 'guild-e2e-optout',
+            author: { id: 'u-bob', username: 'bob', global_name: 'ボブ' },
+            content: '<@self-owner-999> オプトアウト外サーバーのメンション記録',
+            mentions: [{ id: 'self-owner-999', username: 'owner' }],
+            timestamp: '2026-11-24T12:00:07.000Z',
+          },
+        },
+        // 8) Phase 3: Bot 発言（DM・サーバーメンションともに SQLite 保存のみ・Webhook 非発火）
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 13,
+          d: {
+            id: '1310000000000000711',
+            channel_id: 'dm-e2e-bot',
+            author: { id: 'bot-e2e-1', username: 'deploy-bot', bot: true },
+            content: 'E2E Bot DM 通知（DB記録のみ対象）',
+            timestamp: '2026-11-24T12:00:08.000Z',
+          },
+        },
+        // 9) Phase 3: リアクションキャンセル（DM 新着 → 自分リアクション → Webhook 非発火、member PII 非漏洩）
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 14,
+          d: {
+            id: '1310000000000000720',
+            channel_id: 'dm-e2e-react',
+            author: { id: 'u-alice', username: 'alice' },
+            content: 'リアクションで完了予定のメッセージ',
+            timestamp: '2026-11-24T12:00:09.000Z',
+          },
+        },
+        {
+          op: 0,
+          t: 'MESSAGE_REACTION_ADD',
+          s: 15,
+          d: {
+            user_id: 'self-owner-999',
+            channel_id: 'dm-e2e-react',
+            message_id: '1310000000000000720',
+            emoji: { id: null, name: '👍' },
+            member: { nick: DUMMY_SECRETS[10] },
+          },
+        },
+        // 10) Phase 3: メッセージ起点スレッド作成キャンセル（newly_created=true → Webhook 非発火）
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 16,
+          d: {
+            id: '1310000000000000730',
+            channel_id: 'ch-guild-thread-cancel',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-bob', username: 'bob' },
+            content: '<@self-owner-999> スレッドを作って対応する案件',
+            mentions: [{ id: 'self-owner-999', username: 'owner' }],
+            timestamp: '2026-11-24T12:00:10.000Z',
+          },
+        },
+        {
+          op: 0,
+          t: 'THREAD_CREATE',
+          s: 17,
+          d: {
+            id: '1310000000000000730',
+            type: 11,
+            guild_id: 'guild-e2e-1',
+            parent_id: 'ch-guild-thread-cancel',
+            owner_id: 'self-owner-999',
+            name: '対応スレッド',
+            newly_created: true,
+          },
+        },
+        // 11) Phase 3: 既存スレッド同期（newly_created=false）では誤キャンセルされず Webhook 発火すること
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 18,
+          d: {
+            id: '1310000000000000731',
+            channel_id: 'ch-guild-2',
+            guild_id: 'guild-e2e-1',
+            author: { id: 'u-bob', username: 'bob' },
+            content: '<@self-owner-999> 既存スレッド同期では消えないメンション',
+            mentions: [{ id: 'self-owner-999', username: 'owner' }],
+            timestamp: '2026-11-24T12:00:11.000Z',
+          },
+        },
+        {
+          op: 0,
+          t: 'THREAD_CREATE',
+          s: 19,
+          d: {
+            id: '1310000000000000731',
+            type: 11,
+            guild_id: 'guild-e2e-1',
+            parent_id: 'ch-guild-2',
+            owner_id: 'self-owner-999',
+            name: '既存スレッド同期',
+            newly_created: false,
+          },
+        },
       ];
 
       for (const frame of frames) {
@@ -725,8 +849,9 @@ async function runE2E() {
       BRIDGE_TOKEN: E2E_BRIDGE_TOKEN,
       ORCA_WEBHOOK_URL: mockWebhook.url,
       DRY_RUN: '0',
-      DEBOUNCE_MS: '450',
-      MAX_WAIT_MS: '1200',
+      ALLOWED_GUILD_IDS: 'guild-e2e-1',
+      UNREPLIED_DELAY_MS: '700',
+      UNREPLIED_MAX_WAIT_MS: '1500',
       DB_FILE: dbFile,
       HISTORY_FILE: '',
       PENDING_FILE: pendingFile,
@@ -813,14 +938,17 @@ async function runE2E() {
       throw new Error('モック Discord 通信の完了待機がタイムアウトしました');
     }
 
-    await new Promise((r) => setTimeout(r, 1300));
+    await new Promise((r) => setTimeout(r, 1700));
     await bridgeDaemon.tracker.whenIdle();
 
-    // MCP サーバー（SQLite WAL query_only 直接読取）で Phase 2 検索・カバレッジ・編集/削除を検証
+    // MCP サーバー（SQLite WAL query_only 直接読取）で Phase 2 + Phase 3 検索・サーバー一覧・カバレッジ・編集/削除を検証
     mcpReader = new SqliteHistoryStore({ dbPath: dbFile, readOnly: true });
     const mcpServer = new McpHistoryServer(createSqliteDataProvider(mcpReader));
 
     const searchGuild = await callMcpTool(mcpServer, 'search_messages', { query: '仕様合意' });
+    const searchOptout = await callMcpTool(mcpServer, 'search_messages', { query: 'オプトアウト外サーバー' });
+    const searchBotDm = await callMcpTool(mcpServer, 'search_messages', { query: 'deploy-bot' });
+    const listSpacesRes = await callMcpTool(mcpServer, 'list_spaces', { platform: 'discord' });
     const searchDm = await callMcpTool(mcpServer, 'search_messages', { query: '領収書' });
     const searchEditedOld = await callMcpTool(mcpServer, 'search_messages', { query: '火曜日予定' });
     const searchEditedNew = await callMcpTool(mcpServer, 'search_messages', { query: '水曜日へ変更済' });
@@ -857,6 +985,7 @@ async function runE2E() {
       after: 2,
     });
 
+    await uiPage.click('#spaces-heading');
     const extCapture = await uiPage.evaluate(async () => {
       const stateRes = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
       const sessionStorage = await chrome.storage.session.get(null);
@@ -870,13 +999,18 @@ async function runE2E() {
     const webhooks = mockWebhook.received;
     const dmHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-1');
     const mentionHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-guild-1');
+    const threadSyncNonCancelHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-guild-2');
     const cancelHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-cancel');
+    const optoutHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-optout-1');
+    const botHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-bot');
+    const reactCancelHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-react');
+    const threadCancelHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-guild-thread-cancel');
 
     const assertions = [
       [extCapture.envelope.state.selfUserId === 'self-owner-999', 'READY から selfUserId を受動取得できていること'],
       [extCapture.envelope.bridgeStats.sentOk >= 7, '拡張機能からローカルブリッジへ全イベントが送信成功していること'],
       [extCapture.envelope.bridgeStats.sentErrors === 0, 'ブリッジ送信エラーが 0 件であること'],
-      [webhooks.length === 2, `モック Orca Webhook 配送件数が期待通り 2 件であること（実際=${webhooks.length}）`],
+      [webhooks.length === 3, `モック Orca Webhook 配送件数が期待通り 3 件であること（実際=${webhooks.length}）`],
       [Boolean(dmHook), 'DM バッチがモック Orca Webhook に届いていること'],
       [dmHook?.schemaVersion === '1' && dmHook?.platform === 'discord' && dmHook?.source === 'browser-cdp', 'DM Webhook のトップレベル固定項目が正しいこと'],
       [dmHook?.scope === 'dm' && dmHook?.reason === 'dm', 'DM Webhook の scope/reason が dm であること'],
@@ -961,6 +1095,34 @@ async function runE2E() {
       ],
       [extCapture.uiText.includes('E2E 転送本文: 明日の14時で確定しました'), 'Side Panel UI に転送本文が表示されていること'],
       [extCapture.uiText.includes('estimate.pdf'), 'Side Panel UI に添付ファイルが表示されていること'],
+      [extCapture.uiText.includes('E2E検証サーバー') && extCapture.uiText.includes('guild-e2e-optout'), 'Side Panel UI に観測済みサーバー一覧が表示されていること'],
+      // Phase 3 アサーション
+      [
+        Boolean(mentionHook?.timing) &&
+          mentionHook?.timing?.delayMs === 700 &&
+          mentionHook?.timing?.wasRestoredAfterRestart === false,
+        'Webhook ペイロードに Phase 3 timing メタが含まれていること',
+      ],
+      [
+        !optoutHook && searchOptout.results.map((r) => r.message.id).includes('1310000000000000710'),
+        'オプトアウトサーバーメンションは SQLite 検索ヒットしつつ Webhook 非発火であること',
+      ],
+      [
+        !botHook && searchBotDm.results.map((r) => r.message.id).includes('1310000000000000711'),
+        'Bot DM 発言は SQLite 検索ヒットしつつ Webhook 非発火であること',
+      ],
+      [!reactCancelHook, 'MESSAGE_REACTION_ADD によるリアクションキャンセルで Webhook 非発火であること'],
+      [!threadCancelHook, 'THREAD_CREATE(newly_created=true) によるスレッド作成キャンセルで Webhook 非発火であること'],
+      [
+        Boolean(threadSyncNonCancelHook) &&
+          threadSyncNonCancelHook?.messages?.some((m) => m.id === '1310000000000000731'),
+        'THREAD_CREATE(newly_created=false) の既存スレッド同期では誤キャンセルされず Webhook 発火すること',
+      ],
+      [
+        listSpacesRes.spaces?.some((s) => s.spaceId === 'guild-e2e-1') &&
+          listSpacesRes.spaces?.some((s) => s.spaceId === 'guild-e2e-optout'),
+        'MCP list_spaces が観測済みサーバー一覧を返すこと',
+      ],
     ];
 
     for (const [ok, label] of assertions) {

@@ -61,7 +61,7 @@ export interface SafeGuildInfo {
 export interface SafeChannelInfo {
   id: string;
   guildId: string | null;
-  scope: 'guild' | 'dm';
+  scope: 'guild' | 'dm' | 'group';
   name: string | null;
   parentId: string | null;
 }
@@ -80,7 +80,7 @@ export interface DiscordCapturedMessage {
   guildId: string | null;
   guildName: string | null;
   channelName: string | null;
-  scope: 'guild' | 'dm' | 'unknown';
+  scope: 'guild' | 'dm' | 'group' | 'unknown';
   isDm: boolean;
   authorId: string | null;
   authorName: string;
@@ -144,6 +144,18 @@ export interface GatewaySessionSignal {
   at: string;
 }
 
+export interface DiscordCapturedActivity {
+  activityType: 'reaction_add' | 'thread_create';
+  channelId: string;
+  guildId: string | null;
+  targetMessageId: string;
+  threadId: string | null;
+  actorId: string | null;
+  isSelf: boolean;
+  emojiName: string | null;
+  occurredAt: string;
+}
+
 export interface GatewayExtractionResult {
   op: number | null;
   eventType: string | null;
@@ -154,6 +166,8 @@ export interface GatewayExtractionResult {
   /** リプライ内 referenced_message から抽出した参照元スタブ（カバレッジ対象外・Webhook 対象外） */
   referencedMessages: DiscordCapturedMessage[];
   deletions: DiscordMessageDeletion[];
+  /** 反応シグナル（MESSAGE_REACTION_ADD / THREAD_CREATE newly_created=true 等） */
+  activities: DiscordCapturedActivity[];
   sessionSignal: GatewaySessionSignal | null;
   guilds: SafeGuildInfo[];
   channels: SafeChannelInfo[];
@@ -370,7 +384,7 @@ function extractSafeGuildInfo(rawGuild: unknown): SafeGuildInfo | null {
 
 function extractSafeChannelInfo(
   rawChannel: unknown,
-  options: { fallbackGuildId?: string | null; forcedScope?: 'guild' | 'dm' | null } = {},
+  options: { fallbackGuildId?: string | null; forcedScope?: 'guild' | 'dm' | 'group' | null } = {},
 ): SafeChannelInfo | null {
   if (!rawChannel || typeof rawChannel !== 'object') return null;
   const obj = rawChannel as Record<string, unknown>;
@@ -383,10 +397,12 @@ function extractSafeChannelInfo(
   const rawName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : null;
   const name = rawName ? safeTruncate(rawName, 80) : null;
 
-  let scope: 'guild' | 'dm' | null = null;
+  let scope: 'guild' | 'dm' | 'group' | null = null;
   if (guildId) {
     scope = 'guild';
-  } else if (options.forcedScope === 'dm' || type === 1 || type === 3) {
+  } else if (type === 3 || options.forcedScope === 'group') {
+    scope = 'group';
+  } else if (options.forcedScope === 'dm' || type === 1) {
     scope = 'dm';
   }
 
@@ -475,7 +491,7 @@ function formatAuthorDisplayName(authorRaw: Record<string, unknown> | null): {
  */
 function extractForwardSnapshots(
   rawObj: Record<string, unknown>,
-  fallbackScope: 'guild' | 'dm' | 'unknown',
+  fallbackScope: 'guild' | 'dm' | 'group' | 'unknown',
 ): ForwardSnapshot[] {
   const rawSnapshots = rawObj.message_snapshots;
   if (!Array.isArray(rawSnapshots) || rawSnapshots.length === 0) {
@@ -493,7 +509,11 @@ function extractForwardSnapshots(
     sourceChannelId && sourceMessageId
       ? buildDiscordJumpUrl({
           guildId: sourceGuildId,
-          scope: sourceGuildId ? 'guild' : fallbackScope === 'dm' && !sourceGuildId ? 'dm' : null,
+          scope: sourceGuildId
+            ? 'guild'
+            : (fallbackScope === 'dm' || fallbackScope === 'group') && !sourceGuildId
+              ? fallbackScope
+              : null,
           channelId: sourceChannelId,
           messageId: sourceMessageId,
         })
@@ -532,7 +552,7 @@ function extractForwardSnapshots(
  */
 function extractReplyReference(
   rawObj: Record<string, unknown>,
-  ctx: { channelId: string; guildId: string | null; scope: 'guild' | 'dm' | 'unknown' },
+  ctx: { channelId: string; guildId: string | null; scope: 'guild' | 'dm' | 'group' | 'unknown' },
 ): { referenceType: MessageReferenceType | null; replyTo: MessageReplyRef | null; repliedToUserId: string | null } {
   const refObj =
     rawObj.message_reference && typeof rawObj.message_reference === 'object'
@@ -630,7 +650,7 @@ export interface NormalizeMessageMeta {
   captureOrigin?: MessageCaptureOrigin;
   fallbackChannelId?: string | null;
   fallbackGuildId?: string | null;
-  fallbackScope?: 'guild' | 'dm' | 'unknown' | null;
+  fallbackScope?: 'guild' | 'dm' | 'group' | 'unknown' | null;
   isDm?: boolean;
   guildName?: string | null;
   channelName?: string | null;
@@ -660,11 +680,13 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
   const author = formatAuthorDisplayName(authorRaw);
 
   const guildId = nonEmptyString(obj.guild_id) ?? meta.fallbackGuildId ?? null;
-  const scope: 'guild' | 'dm' | 'unknown' = guildId
+  const scope: 'guild' | 'dm' | 'group' | 'unknown' = guildId
     ? 'guild'
-    : meta.fallbackScope === 'dm' || meta.isDm === true
-      ? 'dm'
-      : 'unknown';
+    : meta.fallbackScope === 'group'
+      ? 'group'
+      : meta.fallbackScope === 'dm' || meta.isDm === true
+        ? 'dm'
+        : 'unknown';
 
   const hasContent = typeof obj.content === 'string';
   const hasAttachments = Array.isArray(obj.attachments);
@@ -747,7 +769,7 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
 function extractEmbeddedReferencedMessage(
   raw: unknown,
   parentMeta: NormalizeMessageMeta,
-  parentResolved: { channelId: string; guildId: string | null; scope: 'guild' | 'dm' | 'unknown' },
+  parentResolved: { channelId: string; guildId: string | null; scope: 'guild' | 'dm' | 'group' | 'unknown' },
 ): DiscordCapturedMessage | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -790,6 +812,7 @@ export function extractFromGatewayPayload(
     messages: [],
     referencedMessages: [],
     deletions: [],
+    activities: [],
     sessionSignal: null,
     guilds,
     channels,
@@ -806,6 +829,23 @@ export function extractFromGatewayPayload(
   const eventType = typeof obj.t === 'string' ? obj.t : null;
   const seq = typeof obj.s === 'number' ? obj.s : null;
   const data = obj.d;
+
+  const buildResult = (partial: Partial<GatewayExtractionResult> = {}): GatewayExtractionResult => ({
+    op,
+    eventType,
+    seq,
+    selfUserId: null,
+    messages: [],
+    referencedMessages: [],
+    deletions: [],
+    activities: [],
+    sessionSignal: null,
+    guilds,
+    channels,
+    dmCandidateChannelIds,
+    summaryNote: null,
+    ...partial,
+  });
 
   if (op === 0 && (eventType === 'MESSAGE_CREATE' || eventType === 'MESSAGE_UPDATE')) {
     const dataObj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
@@ -848,22 +888,45 @@ export function extractFromGatewayPayload(
       if (refStub) referencedMessages.push(refStub);
     }
 
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
+    return buildResult({
       messages: msg ? [msg] : [],
       referencedMessages,
-      deletions: [],
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
       summaryNote: msg
-        ? `WS ${eventType}: ch=${msg.channelId} (${msg.scope === 'dm' ? 'DM' : msg.guildId ? `guild=${msg.guildId}` : 'Guild未特定'})`
+        ? `WS ${eventType}: ch=${msg.channelId} (${msg.scope === 'dm' ? 'DM' : msg.scope === 'group' ? 'GroupDM' : msg.guildId ? `guild=${msg.guildId}` : 'Guild未特定'})`
         : null,
-    };
+    });
+  }
+
+  // MESSAGE_REACTION_ADD: user_id, channel_id, message_id, guild_id, emoji.name のみ最小抽出（member 配下は絶対非参照）
+  if (op === 0 && eventType === 'MESSAGE_REACTION_ADD' && data && typeof data === 'object') {
+    const reactObj = data as Record<string, unknown>;
+    const actorId = nonEmptyString(reactObj.user_id);
+    const channelId = nonEmptyString(reactObj.channel_id);
+    const targetMessageId = nonEmptyString(reactObj.message_id);
+    const guildId = nonEmptyString(reactObj.guild_id);
+    const rawEmoji =
+      reactObj.emoji && typeof reactObj.emoji === 'object'
+        ? (reactObj.emoji as Record<string, unknown>)
+        : null;
+    const rawEmojiName = typeof rawEmoji?.name === 'string' && rawEmoji.name.trim() ? rawEmoji.name.trim() : null;
+    const emojiName = rawEmojiName ? safeTruncate(rawEmojiName, 64) : null;
+
+    const activities: DiscordCapturedActivity[] = [];
+    if (actorId && channelId && targetMessageId) {
+      activities.push({
+        activityType: 'reaction_add',
+        channelId,
+        guildId,
+        targetMessageId,
+        threadId: null,
+        actorId,
+        isSelf: Boolean(meta.selfUserId && actorId === meta.selfUserId),
+        emojiName,
+        occurredAt: capturedAt,
+      });
+    }
+
+    return buildResult({ activities });
   }
 
   // MESSAGE_DELETE / MESSAGE_DELETE_BULK
@@ -888,23 +951,13 @@ export function extractFromGatewayPayload(
         ? [{ eventType, channelId, guildId, messageIds: ids, deletedAt: capturedAt }]
         : [];
 
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
+    return buildResult({
       deletions,
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
       summaryNote:
         deletions.length > 0
           ? `WS ${eventType}: ch=${channelId} (${ids.length} 件削除)`
           : null,
-    };
+    });
   }
 
   // READY: d.user.id（PII 非保持）と Guild/Channel/Thread/private_channels マップのみ安全に抽出
@@ -928,37 +981,18 @@ export function extractFromGatewayPayload(
       if (info) channels.push(info);
     }
 
-    return {
-      op,
-      eventType,
-      seq,
+    return buildResult({
       selfUserId,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
       sessionSignal: { kind: 'ready', at: capturedAt },
-      guilds,
-      channels,
-      dmCandidateChannelIds,
       summaryNote: `Gateway READY 受信 (guilds=${rawGuilds.length}, private_channels=${rawPrivateChannels.length}${selfUserId ? ', selfUserId取得済' : ''})`,
-    };
+    });
   }
 
   if (op === 0 && eventType === 'RESUMED') {
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
+    return buildResult({
       sessionSignal: { kind: 'resumed', at: capturedAt },
-      guilds,
-      channels,
-      dmCandidateChannelIds,
       summaryNote: 'Gateway RESUMED 受信（オンライン観測を継続）',
-    };
+    });
   }
 
   if (op === 0 && eventType === 'READY_SUPPLEMENTAL' && data && typeof data === 'object') {
@@ -967,38 +1001,12 @@ export function extractFromGatewayPayload(
     for (const g of rawGuilds) {
       collectGuildAndNestedChannels(g, guilds, channels);
     }
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
-      summaryNote: null,
-    };
+    return buildResult();
   }
 
   if (op === 0 && (eventType === 'GUILD_CREATE' || eventType === 'GUILD_UPDATE') && data && typeof data === 'object') {
     collectGuildAndNestedChannels(data, guilds, channels);
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
-      summaryNote: null,
-    };
+    return buildResult();
   }
 
   if (
@@ -1011,10 +1019,10 @@ export function extractFromGatewayPayload(
     typeof data === 'object'
   ) {
     const info = extractSafeChannelInfo(data);
+    const objData = data as Record<string, unknown>;
     if (info) {
       channels.push(info);
     } else {
-      const objData = data as Record<string, unknown>;
       const id = nonEmptyString(objData.id);
       const parentId = nonEmptyString(objData.parent_id);
       const rawName =
@@ -1025,20 +1033,35 @@ export function extractFromGatewayPayload(
         channels.push({ id, guildId: null, scope: 'guild', name: rawName, parentId });
       }
     }
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
-      summaryNote: null,
-    };
+
+    // THREAD_CREATE は newly_created === true の新規スレッド作成のみ反応イベントとして抽出（既存スレッド同期は誤キャンセル防止のため除外）
+    const activities: DiscordCapturedActivity[] = [];
+    if (eventType === 'THREAD_CREATE' && objData.newly_created === true) {
+      const threadId = nonEmptyString(objData.id);
+      const parentId = nonEmptyString(objData.parent_id);
+      const ownerId = nonEmptyString(objData.owner_id);
+      const guildId = nonEmptyString(objData.guild_id);
+      if (threadId && parentId && ownerId) {
+        const threadMeta =
+          objData.thread_metadata && typeof objData.thread_metadata === 'object'
+            ? (objData.thread_metadata as Record<string, unknown>)
+            : null;
+        const occurredAt = nonEmptyString(threadMeta?.create_timestamp) ?? capturedAt;
+        activities.push({
+          activityType: 'thread_create',
+          channelId: parentId,
+          guildId,
+          targetMessageId: threadId,
+          threadId,
+          actorId: ownerId,
+          isSelf: Boolean(meta.selfUserId && ownerId === meta.selfUserId),
+          emojiName: null,
+          occurredAt,
+        });
+      }
+    }
+
+    return buildResult({ activities });
   }
 
   if (op === 0 && eventType === 'THREAD_LIST_SYNC' && data && typeof data === 'object') {
@@ -1060,20 +1083,7 @@ export function extractFromGatewayPayload(
         }
       }
     }
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
-      summaryNote: null,
-    };
+    return buildResult();
   }
 
   if (
@@ -1088,72 +1098,26 @@ export function extractFromGatewayPayload(
     if (threadId && guildId) {
       channels.push({ id: threadId, guildId, scope: 'guild', name: null, parentId: null });
     }
-    return {
-      op,
-      eventType,
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
-      summaryNote: null,
-    };
+    return buildResult();
   }
 
   if (op === 10 && data && typeof data === 'object') {
     const helloData = data as Record<string, unknown>;
     const heartbeat = typeof helloData.heartbeat_interval === 'number' ? helloData.heartbeat_interval : null;
-    return {
-      op,
+    return buildResult({
       eventType: 'HELLO',
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
-      sessionSignal: null,
-      guilds,
-      channels,
-      dmCandidateChannelIds,
       summaryNote: heartbeat ? `Gateway HELLO 受信 (heartbeat=${heartbeat}ms)` : 'Gateway HELLO 受信',
-    };
+    });
   }
 
   if (op === 11) {
-    return {
-      op,
+    return buildResult({
       eventType: 'HEARTBEAT_ACK',
-      seq,
-      selfUserId: null,
-      messages: [],
-      referencedMessages: [],
-      deletions: [],
       sessionSignal: { kind: 'heartbeat_ack', at: capturedAt },
-      guilds,
-      channels,
-      dmCandidateChannelIds,
-      summaryNote: null,
-    };
+    });
   }
 
-  return {
-    op,
-    eventType,
-    seq,
-    selfUserId: null,
-    messages: [],
-    referencedMessages: [],
-    deletions: [],
-    sessionSignal: null,
-    guilds,
-    channels,
-    dmCandidateChannelIds,
-    summaryNote: null,
-  };
+  return buildResult();
 }
 
 export interface ExtractRestMessagesResult {
@@ -1167,7 +1131,7 @@ export function extractMessagesFromRestBodyDetailed(
   meta: {
     channelIdFromUrl?: string | null;
     guildIdFromUrl?: string | null;
-    fallbackScope?: 'guild' | 'dm' | 'unknown' | null;
+    fallbackScope?: 'guild' | 'dm' | 'group' | 'unknown' | null;
     isDm?: boolean;
     isSearchResult?: boolean;
     guildName?: string | null;
@@ -1251,7 +1215,7 @@ export function extractMessagesFromRestBody(
   meta: {
     channelIdFromUrl?: string | null;
     guildIdFromUrl?: string | null;
-    fallbackScope?: 'guild' | 'dm' | 'unknown' | null;
+    fallbackScope?: 'guild' | 'dm' | 'group' | 'unknown' | null;
     isDm?: boolean;
     isSearchResult?: boolean;
     guildName?: string | null;

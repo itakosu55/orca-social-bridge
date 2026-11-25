@@ -7,6 +7,7 @@ import {
   type OrcaWebhookContextItem,
   type OrcaWebhookMessageItem,
   type OrcaWebhookPayload,
+  type OrcaWebhookTimingMeta,
   type PendingGroup,
   type SafeLogger,
 } from '@orca-social-bridge/core';
@@ -28,6 +29,7 @@ export const MAX_WEBHOOK_MESSAGE_CHARS = 1500;
 export function buildOrcaWebhookPayload(
   group: PendingGroup,
   recentContext: OrcaWebhookContextItem[] = [],
+  nowMs = Date.now(),
 ): OrcaWebhookPayload {
   const messages: OrcaWebhookMessageItem[] = group.messages.map((ev) => ({
     id: ev.message.id,
@@ -44,6 +46,22 @@ export function buildOrcaWebhookPayload(
     capturedAt: ev.message.capturedAt,
     jumpUrl: ev.message.jumpUrl,
   }));
+
+  const delayMs =
+    typeof group.delayMs === 'number' && Number.isFinite(group.delayMs)
+      ? group.delayMs
+      : Math.max(0, group.deadline - group.lastSeenAt);
+  const unrepliedMs = Math.max(0, nowMs - group.lastSeenAt);
+  const unrepliedMinutes = Math.round((unrepliedMs / 60_000) * 10) / 10;
+
+  const timing: OrcaWebhookTimingMeta = {
+    firstUnrepliedAt: new Date(group.firstSeenAt).toISOString(),
+    lastMessageAt: new Date(group.lastSeenAt).toISOString(),
+    dispatchedAt: new Date(nowMs).toISOString(),
+    unrepliedMinutes,
+    delayMs,
+    wasRestoredAfterRestart: Boolean(group.restoredAfterRestart),
+  };
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -64,6 +82,7 @@ export function buildOrcaWebhookPayload(
       canAutoReply: false,
       canDraftInBrowser: false,
     },
+    timing,
   };
 }
 

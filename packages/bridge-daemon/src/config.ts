@@ -1,9 +1,18 @@
-// ローカル常駐ブリッジ設定ローダー（.env 読み込み・ループバック強制・トークン・SQLite 設定管理）
+// ローカル常駐ブリッジ設定ローダー（filters.local.json + .env 読み込み・ループバック強制・トークン・SQLite 設定管理）
 
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import type { FilterConfig } from '@orca-social-bridge/core';
+import {
+  mergeFilterConfig,
+  mergeTimingConfig,
+  parseFiltersJson,
+  type FilterConfig,
+  type MentionGuildMode,
+  type ParsedFiltersFile,
+  type ReactionCancelScope,
+  type TimingOverridesConfig,
+} from '@orca-social-bridge/core';
 import { decodeWebhookSecret } from '@orca-social-bridge/orca-sink';
 
 export class ConfigError extends Error {
@@ -24,8 +33,26 @@ export interface BridgeDaemonConfig {
   orcaWebhookSecret: string;
   dryRun: boolean;
   filter: FilterConfig;
+  /** 主設定: 最後の通知対象メッセージからの未反応待機時間（ms） */
+  unrepliedDelayMs: number;
+  /** 連投時の強制上限（ms、0 = 上限なし） */
+  unrepliedMaxWaitMs: number;
+  /** レガシー互換エイリアス（unrepliedDelayMs と同値） */
   debounceMs: number;
+  /** レガシー互換エイリアス（unrepliedMaxWaitMs と同値） */
   maxWaitMs: number;
+  /** 再起動・スリープ復帰時の滞留破棄上限（ms、0 = 無制限） */
+  pendingMaxAgeMs: number;
+  /** 起動・スリープ復帰時の猶予時間（ms） */
+  startupGraceMs: number;
+  /** 複数保留時の部分リアクション／スレッド作成キャンセル範囲 */
+  reactionCancelScope: ReactionCancelScope;
+  /** チャンネル／サーバー／通知理由ごとの待機時間オーバーライド */
+  timingOverrides: TimingOverridesConfig;
+  /** レガシー DEBOUNCE_MS 経由で待機時間が解決されたか（起動時移行案内用） */
+  usedLegacyDebounce: boolean;
+  /** 読み込んだ filters JSON ファイルパス（未読込時は null） */
+  filtersFilePath: string | null;
   /** Phase 2 SQLite データベースファイルパス（null 時はインメモリ ':memory:'） */
   dbFile: string | null;
   /** SQLite メッセージ保持日数（0 = 無制限保持） */
@@ -68,6 +95,10 @@ export function loadEnvFile(envPath: string): Record<string, string> {
   return parseDotEnv(readFileSync(envPath, 'utf8'));
 }
 
+function hasEnvValue(value: string | undefined): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
 function parseBool(value: string | undefined, defaultValue: boolean): boolean {
   if (value === undefined || value.trim() === '') return defaultValue;
   const lower = value.trim().toLowerCase();
@@ -93,12 +124,29 @@ function parseCsvList(value: string | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
+function parseMentionGuildMode(value: string | undefined): MentionGuildMode {
+  const lower = value?.trim().toLowerCase();
+  if (lower === 'allowlist' || lower === 'all') return lower;
+  throw new ConfigError(`MENTION_GUILD_MODE は 'allowlist' または 'all' で指定してください: ${value}`);
+}
+
+function parseReactionCancelScope(value: string | undefined): ReactionCancelScope {
+  const lower = value?.trim().toLowerCase();
+  if (lower === 'up_to_message' || lower === 'message_only' || lower === 'conversation') {
+    return lower;
+  }
+  throw new ConfigError(
+    `REACTION_CANCEL_SCOPE は 'up_to_message' / 'message_only' / 'conversation' で指定してください: ${value}`,
+  );
+}
+
 /**
- * 環境変数（および任意の .env ファイル）からローカルブリッジ設定を読み込む。
+ * filters.local.json（または FILTERS_FILE）および環境変数・.env ファイルからローカルブリッジ設定を読み込む。
+ * 優先順位: コード内既定値 < filters.local.json < 明示指定された .env / 環境変数
  */
 export function loadBridgeConfig(
   env: Record<string, string | undefined> = process.env,
-  opts: { cwd?: string; envFile?: string } = {},
+  opts: { cwd?: string; envFile?: string; filtersFile?: string } = {},
 ): BridgeDaemonConfig {
   const cwd = opts.cwd ?? process.cwd();
   const envFilePath = opts.envFile ? resolve(cwd, opts.envFile) : resolve(cwd, '.env');
@@ -154,8 +202,114 @@ export function loadBridgeConfig(
     }
   }
 
-  const debounceMs = parseNonNegInt(merged.DEBOUNCE_MS, 5000, 'DEBOUNCE_MS');
-  const maxWaitMs = Math.max(debounceMs, parseNonNegInt(merged.MAX_WAIT_MS, 15000, 'MAX_WAIT_MS'));
+  // filters.local.json / FILTERS_FILE の読み込み
+  const explicitFiltersRaw = opts.filtersFile ?? (hasEnvValue(merged.FILTERS_FILE) ? merged.FILTERS_FILE.trim() : undefined);
+  let filtersFilePath: string | null = null;
+  let parsedFilters: ParsedFiltersFile = { filter: {}, timing: {} };
+
+  if (explicitFiltersRaw !== undefined) {
+    const resolved = resolve(cwd, explicitFiltersRaw);
+    if (!existsSync(resolved)) {
+      throw new ConfigError(`指定された FILTERS_FILE が見つかりません: ${resolved}`);
+    }
+    filtersFilePath = resolved;
+    try {
+      parsedFilters = parseFiltersJson(readFileSync(resolved, 'utf8'));
+    } catch (err) {
+      throw new ConfigError((err as Error).message);
+    }
+  } else if (opts.envFile === undefined || existsSync(resolve(cwd, './filters.local.json'))) {
+    // テスト等で __nonexistent__.env を明示したケースでも ./filters.local.json がリポジトリ直下に存在する可能性はない前提だが、
+    // テストの独立性のため opts.envFile === '__nonexistent__.env' 時は自動読込を抑止する
+    const defaultFiltersPath = resolve(cwd, './filters.local.json');
+    if (opts.envFile !== '__nonexistent__.env' && existsSync(defaultFiltersPath)) {
+      filtersFilePath = defaultFiltersPath;
+      try {
+        parsedFilters = parseFiltersJson(readFileSync(defaultFiltersPath, 'utf8'));
+      } catch (err) {
+        throw new ConfigError((err as Error).message);
+      }
+    }
+  }
+
+  const envFilterOverrides: Partial<FilterConfig> = {};
+  if (hasEnvValue(merged.INCLUDE_DMS)) {
+    envFilterOverrides.includeDms = parseBool(merged.INCLUDE_DMS, true);
+  }
+  if (hasEnvValue(merged.INCLUDE_GROUP_DMS)) {
+    envFilterOverrides.includeGroupDms = parseBool(merged.INCLUDE_GROUP_DMS, true);
+  }
+  if (hasEnvValue(merged.INCLUDE_MENTIONS)) {
+    envFilterOverrides.includeMentions = parseBool(merged.INCLUDE_MENTIONS, true);
+  }
+  if (hasEnvValue(merged.MENTION_GUILD_MODE)) {
+    envFilterOverrides.mentionGuildMode = parseMentionGuildMode(merged.MENTION_GUILD_MODE);
+  }
+  if (merged.ALLOWED_GUILD_IDS !== undefined) {
+    const list = parseCsvList(merged.ALLOWED_GUILD_IDS);
+    if (hasEnvValue(merged.ALLOWED_GUILD_IDS) || parsedFilters.filter.allowedGuildIds === undefined) {
+      envFilterOverrides.allowedGuildIds = list;
+    }
+  }
+  if (merged.ALLOWED_CHANNEL_IDS !== undefined) {
+    const list = parseCsvList(merged.ALLOWED_CHANNEL_IDS);
+    if (hasEnvValue(merged.ALLOWED_CHANNEL_IDS) || parsedFilters.filter.allowedChannelIds === undefined) {
+      envFilterOverrides.allowedChannelIds = list;
+    }
+  }
+  if (hasEnvValue(merged.EXCLUDE_GUILD_IDS)) {
+    envFilterOverrides.excludeGuildIds = parseCsvList(merged.EXCLUDE_GUILD_IDS);
+  }
+  if (hasEnvValue(merged.EXCLUDE_CHANNEL_IDS)) {
+    envFilterOverrides.excludeChannelIds = parseCsvList(merged.EXCLUDE_CHANNEL_IDS);
+  }
+  if (hasEnvValue(merged.EXCLUDE_AUTHOR_IDS)) {
+    envFilterOverrides.excludeAuthorIds = parseCsvList(merged.EXCLUDE_AUTHOR_IDS);
+  }
+  if (hasEnvValue(merged.IGNORE_BOTS)) {
+    envFilterOverrides.ignoreBots = parseBool(merged.IGNORE_BOTS, true);
+  }
+  if (hasEnvValue(merged.ALLOWED_BOT_AUTHOR_IDS)) {
+    envFilterOverrides.allowedBotAuthorIds = parseCsvList(merged.ALLOWED_BOT_AUTHOR_IDS);
+  }
+  if (hasEnvValue(merged.SELF_USER_IDS)) {
+    envFilterOverrides.selfUserIds = parseCsvList(merged.SELF_USER_IDS);
+  }
+
+  const effectiveFilter = mergeFilterConfig(parsedFilters.filter, envFilterOverrides);
+
+  // Timing 設定解決（UNREPLIED_DELAY_MS 優先、未設定時のみ DEBOUNCE_MS フォールバック）
+  const envTimingOverrides: Partial<import('@orca-social-bridge/core').TimingConfig> = {};
+  let usedLegacyDebounce = false;
+
+  if (hasEnvValue(merged.UNREPLIED_DELAY_MS)) {
+    envTimingOverrides.unrepliedDelayMs = parseNonNegInt(merged.UNREPLIED_DELAY_MS, 1_800_000, 'UNREPLIED_DELAY_MS');
+  } else if (hasEnvValue(merged.DEBOUNCE_MS) && parsedFilters.timing.unrepliedDelayMs === undefined) {
+    envTimingOverrides.unrepliedDelayMs = parseNonNegInt(merged.DEBOUNCE_MS, 1_800_000, 'DEBOUNCE_MS');
+    usedLegacyDebounce = true;
+  } else if (hasEnvValue(merged.DEBOUNCE_MS)) {
+    // filters.local.json があっても明示指定の環境変数が上書きする
+    envTimingOverrides.unrepliedDelayMs = parseNonNegInt(merged.DEBOUNCE_MS, 1_800_000, 'DEBOUNCE_MS');
+    usedLegacyDebounce = true;
+  }
+
+  if (hasEnvValue(merged.UNREPLIED_MAX_WAIT_MS)) {
+    envTimingOverrides.maxWaitMs = parseNonNegInt(merged.UNREPLIED_MAX_WAIT_MS, 0, 'UNREPLIED_MAX_WAIT_MS');
+  } else if (usedLegacyDebounce && hasEnvValue(merged.MAX_WAIT_MS)) {
+    envTimingOverrides.maxWaitMs = parseNonNegInt(merged.MAX_WAIT_MS, 0, 'MAX_WAIT_MS');
+  }
+
+  if (hasEnvValue(merged.PENDING_MAX_AGE_MS)) {
+    envTimingOverrides.pendingMaxAgeMs = parseNonNegInt(merged.PENDING_MAX_AGE_MS, 86_400_000, 'PENDING_MAX_AGE_MS');
+  }
+  if (hasEnvValue(merged.STARTUP_GRACE_MS)) {
+    envTimingOverrides.startupGraceMs = parseNonNegInt(merged.STARTUP_GRACE_MS, 15_000, 'STARTUP_GRACE_MS');
+  }
+  if (hasEnvValue(merged.REACTION_CANCEL_SCOPE)) {
+    envTimingOverrides.reactionCancelScope = parseReactionCancelScope(merged.REACTION_CANCEL_SCOPE);
+  }
+
+  const effectiveTiming = mergeTimingConfig(parsedFilters.timing, envTimingOverrides);
 
   const hasExplicitDbFile = merged.DB_FILE !== undefined;
   const hasExplicitHistoryFile = merged.HISTORY_FILE !== undefined;
@@ -184,15 +338,17 @@ export function loadBridgeConfig(
     orcaWebhookUrl,
     orcaWebhookSecret,
     dryRun: parseBool(merged.DRY_RUN, false),
-    filter: {
-      includeDms: parseBool(merged.INCLUDE_DMS, true),
-      includeMentions: parseBool(merged.INCLUDE_MENTIONS, true),
-      ignoreBots: parseBool(merged.IGNORE_BOTS, true),
-      allowedChannelIds: parseCsvList(merged.ALLOWED_CHANNEL_IDS),
-      selfUserIds: parseCsvList(merged.SELF_USER_IDS),
-    },
-    debounceMs,
-    maxWaitMs,
+    filter: effectiveFilter,
+    unrepliedDelayMs: effectiveTiming.unrepliedDelayMs,
+    unrepliedMaxWaitMs: effectiveTiming.maxWaitMs,
+    debounceMs: effectiveTiming.unrepliedDelayMs,
+    maxWaitMs: effectiveTiming.maxWaitMs,
+    pendingMaxAgeMs: effectiveTiming.pendingMaxAgeMs,
+    startupGraceMs: effectiveTiming.startupGraceMs,
+    reactionCancelScope: effectiveTiming.reactionCancelScope,
+    timingOverrides: effectiveTiming.overrides ?? {},
+    usedLegacyDebounce,
+    filtersFilePath,
     dbFile: resolvedDbFile,
     dbRetentionDays,
     historyFile: resolvedHistoryFile,

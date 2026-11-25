@@ -111,6 +111,7 @@ export async function postIngestBatchToBridge(
   const hasPayload =
     (batch.events && batch.events.length > 0) ||
     (batch.deletions && batch.deletions.length > 0) ||
+    (batch.activities && batch.activities.length > 0) ||
     (batch.coverageObservations && batch.coverageObservations.length > 0) ||
     (batch.sessionEvents && batch.sessionEvents.length > 0) ||
     Boolean(batch.directory && ((batch.directory.spaces?.length ?? 0) > 0 || (batch.directory.channels?.length ?? 0) > 0));

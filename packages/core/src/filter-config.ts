@@ -1,0 +1,293 @@
+// filters.local.json のパース・バリデーション・既定値/環境変数マージ（fs 非依存の純粋ロジック）
+
+import {
+  DEFAULT_FILTER_CONFIG,
+  DEFAULT_TIMING_CONFIG,
+  type FilterConfig,
+  type MentionGuildMode,
+  type ReactionCancelScope,
+  type TimingConfig,
+  type TimingOverridesConfig,
+} from './filter.js';
+import type { ForwardReason } from './schema.js';
+
+export type RawIdEntry = string | { id: string; label?: string };
+
+export interface FiltersFileSchema {
+  version?: number;
+  description?: string;
+  dm?: {
+    enabled?: boolean;
+    includeGroupDms?: boolean;
+    excludeChannelIds?: RawIdEntry[];
+  };
+  mentions?: {
+    enabled?: boolean;
+    guildMode?: MentionGuildMode;
+    includeReplies?: boolean;
+    allowedGuilds?: RawIdEntry[];
+  };
+  allowedChannels?: RawIdEntry[];
+  exclude?: {
+    guildIds?: RawIdEntry[];
+    channelIds?: RawIdEntry[];
+    authorIds?: RawIdEntry[];
+  };
+  bots?: {
+    ignore?: boolean;
+    allowAuthorIds?: RawIdEntry[];
+  };
+  selfUserIds?: RawIdEntry[];
+  timing?: {
+    unrepliedDelayMs?: number;
+    maxWaitMs?: number;
+    pendingMaxAgeMs?: number;
+    startupGraceMs?: number;
+    reactionCancelScope?: ReactionCancelScope;
+    overrides?: {
+      byReason?: Partial<Record<ForwardReason, number>>;
+      byGuildId?: Record<string, number>;
+      byChannelId?: Record<string, number>;
+    };
+  };
+}
+
+export interface ParsedFiltersFile {
+  filter: Partial<FilterConfig>;
+  timing: Partial<TimingConfig>;
+}
+
+const VALID_GUILD_MODES = new Set<MentionGuildMode>(['allowlist', 'all']);
+const VALID_CANCEL_SCOPES = new Set<ReactionCancelScope>([
+  'up_to_message',
+  'message_only',
+  'conversation',
+]);
+const VALID_REASONS = new Set<ForwardReason>(['dm', 'mention', 'allowed_channel']);
+
+function assertPlainObject(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label} は JSON オブジェクトである必要があります`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function parseOptionalBool(value: unknown, label: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new Error(`${label} は真偽値（boolean）で指定してください`);
+  }
+  return value;
+}
+
+function parseOptionalNonNegInt(value: unknown, label: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new Error(`${label} は 0 以上の整数で指定してください`);
+  }
+  return value;
+}
+
+/**
+ * 文字列（`"123"`）または `{ "id": "123", "label": "..." }` 形式の配列から ID 文字列配列を正規化する。
+ */
+export function parseIdEntryList(raw: unknown, fieldName: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error(`${fieldName} は配列で指定してください`);
+  }
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    let idVal: string | null = null;
+    if (typeof item === 'string') {
+      idVal = item.trim();
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const obj = item as Record<string, unknown>;
+      if (typeof obj.id !== 'string') {
+        throw new Error(`${fieldName}[${i}].id は文字列で指定してください`);
+      }
+      idVal = obj.id.trim();
+    } else {
+      throw new Error(`${fieldName}[${i}] は文字列または { "id": "..." } オブジェクトで指定してください`);
+    }
+    if (!idVal) {
+      throw new Error(`${fieldName}[${i}] の ID が空です`);
+    }
+    if (!seen.has(idVal)) {
+      seen.add(idVal);
+      result.push(idVal);
+    }
+  }
+  return result;
+}
+
+function parseDelayMap(raw: unknown, fieldName: string, allowedKeys?: Set<string>): Record<string, number> | undefined {
+  if (raw === undefined) return undefined;
+  const obj = assertPlainObject(raw, fieldName);
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const key = k.trim();
+    if (!key) continue;
+    if (allowedKeys && !allowedKeys.has(key)) {
+      throw new Error(`${fieldName} に未対応のキーが含まれています: ${key}`);
+    }
+    const ms = parseOptionalNonNegInt(v, `${fieldName}.${key}`);
+    if (ms !== undefined) {
+      out[key] = ms;
+    }
+  }
+  return out;
+}
+
+/**
+ * パース済みオブジェクトからフィルタ設定およびタイミング設定を厳密に検証・抽出する。
+ */
+export function parseFiltersObject(raw: unknown): ParsedFiltersFile {
+  const root = assertPlainObject(raw, 'filters 設定');
+  if (root.version !== undefined && root.version !== 1) {
+    throw new Error(`未対応の filters 設定 version です: ${String(root.version)}`);
+  }
+
+  const filter: Partial<FilterConfig> = {};
+  const timing: Partial<TimingConfig> = {};
+
+  if (root.dm !== undefined) {
+    const dm = assertPlainObject(root.dm, 'dm');
+    const enabled = parseOptionalBool(dm.enabled, 'dm.enabled');
+    if (enabled !== undefined) filter.includeDms = enabled;
+    const includeGroupDms = parseOptionalBool(dm.includeGroupDms, 'dm.includeGroupDms');
+    if (includeGroupDms !== undefined) filter.includeGroupDms = includeGroupDms;
+    const excludeChannelIds = parseIdEntryList(dm.excludeChannelIds, 'dm.excludeChannelIds');
+    if (excludeChannelIds !== undefined) filter.dmExcludeChannelIds = excludeChannelIds;
+  }
+
+  if (root.mentions !== undefined) {
+    const mentions = assertPlainObject(root.mentions, 'mentions');
+    const enabled = parseOptionalBool(mentions.enabled, 'mentions.enabled');
+    if (enabled !== undefined) filter.includeMentions = enabled;
+    if (mentions.guildMode !== undefined) {
+      if (typeof mentions.guildMode !== 'string' || !VALID_GUILD_MODES.has(mentions.guildMode as MentionGuildMode)) {
+        throw new Error(`mentions.guildMode は 'allowlist' または 'all' で指定してください`);
+      }
+      filter.mentionGuildMode = mentions.guildMode as MentionGuildMode;
+    }
+    const includeReplies = parseOptionalBool(mentions.includeReplies, 'mentions.includeReplies');
+    if (includeReplies !== undefined) filter.includeMentionReplies = includeReplies;
+    const allowedGuilds = parseIdEntryList(mentions.allowedGuilds, 'mentions.allowedGuilds');
+    if (allowedGuilds !== undefined) filter.allowedGuildIds = allowedGuilds;
+  }
+
+  const allowedChannels = parseIdEntryList(root.allowedChannels, 'allowedChannels');
+  if (allowedChannels !== undefined) filter.allowedChannelIds = allowedChannels;
+
+  if (root.exclude !== undefined) {
+    const exc = assertPlainObject(root.exclude, 'exclude');
+    const guildIds = parseIdEntryList(exc.guildIds, 'exclude.guildIds');
+    if (guildIds !== undefined) filter.excludeGuildIds = guildIds;
+    const channelIds = parseIdEntryList(exc.channelIds, 'exclude.channelIds');
+    if (channelIds !== undefined) filter.excludeChannelIds = channelIds;
+    const authorIds = parseIdEntryList(exc.authorIds, 'exclude.authorIds');
+    if (authorIds !== undefined) filter.excludeAuthorIds = authorIds;
+  }
+
+  if (root.bots !== undefined) {
+    const bots = assertPlainObject(root.bots, 'bots');
+    const ignore = parseOptionalBool(bots.ignore, 'bots.ignore');
+    if (ignore !== undefined) filter.ignoreBots = ignore;
+    const allowAuthorIds = parseIdEntryList(bots.allowAuthorIds, 'bots.allowAuthorIds');
+    if (allowAuthorIds !== undefined) filter.allowedBotAuthorIds = allowAuthorIds;
+  }
+
+  const selfUserIds = parseIdEntryList(root.selfUserIds, 'selfUserIds');
+  if (selfUserIds !== undefined) filter.selfUserIds = selfUserIds;
+
+  if (root.timing !== undefined) {
+    const t = assertPlainObject(root.timing, 'timing');
+    const unrepliedDelayMs = parseOptionalNonNegInt(t.unrepliedDelayMs, 'timing.unrepliedDelayMs');
+    if (unrepliedDelayMs !== undefined) timing.unrepliedDelayMs = unrepliedDelayMs;
+    const maxWaitMs = parseOptionalNonNegInt(t.maxWaitMs, 'timing.maxWaitMs');
+    if (maxWaitMs !== undefined) timing.maxWaitMs = maxWaitMs;
+    const pendingMaxAgeMs = parseOptionalNonNegInt(t.pendingMaxAgeMs, 'timing.pendingMaxAgeMs');
+    if (pendingMaxAgeMs !== undefined) timing.pendingMaxAgeMs = pendingMaxAgeMs;
+    const startupGraceMs = parseOptionalNonNegInt(t.startupGraceMs, 'timing.startupGraceMs');
+    if (startupGraceMs !== undefined) timing.startupGraceMs = startupGraceMs;
+
+    if (t.reactionCancelScope !== undefined) {
+      if (
+        typeof t.reactionCancelScope !== 'string' ||
+        !VALID_CANCEL_SCOPES.has(t.reactionCancelScope as ReactionCancelScope)
+      ) {
+        throw new Error(
+          `timing.reactionCancelScope は 'up_to_message' / 'message_only' / 'conversation' のいずれかを指定してください`,
+        );
+      }
+      timing.reactionCancelScope = t.reactionCancelScope as ReactionCancelScope;
+    }
+
+    if (t.overrides !== undefined) {
+      const ov = assertPlainObject(t.overrides, 'timing.overrides');
+      const overrides: TimingOverridesConfig = {};
+      const byReason = parseDelayMap(ov.byReason, 'timing.overrides.byReason', VALID_REASONS);
+      if (byReason !== undefined) overrides.byReason = byReason as Partial<Record<ForwardReason, number>>;
+      const byGuildId = parseDelayMap(ov.byGuildId, 'timing.overrides.byGuildId');
+      if (byGuildId !== undefined) overrides.byGuildId = byGuildId;
+      const byChannelId = parseDelayMap(ov.byChannelId, 'timing.overrides.byChannelId');
+      if (byChannelId !== undefined) overrides.byChannelId = byChannelId;
+      timing.overrides = overrides;
+    }
+  }
+
+  return { filter, timing };
+}
+
+/**
+ * filters.local.json の JSON 文字列をパース・検証する。
+ */
+export function parseFiltersJson(rawJsonText: string): ParsedFiltersFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJsonText);
+  } catch (err) {
+    throw new Error(`filters 設定の JSON パースに失敗しました: ${(err as Error).message}`);
+  }
+  return parseFiltersObject(parsed);
+}
+
+/**
+ * 既定値 < filters.local.json < 明示指定された環境変数 の順で FilterConfig をマージする。
+ */
+export function mergeFilterConfig(
+  fromFile: Partial<FilterConfig> = {},
+  fromEnv: Partial<FilterConfig> = {},
+): FilterConfig {
+  const merged: FilterConfig = { ...DEFAULT_FILTER_CONFIG };
+  for (const layer of [fromFile, fromEnv]) {
+    for (const [key, val] of Object.entries(layer)) {
+      if (val !== undefined) {
+        (merged as unknown as Record<string, unknown>)[key] = val;
+      }
+    }
+  }
+  return merged;
+}
+
+/**
+ * 既定値 < filters.local.json < 明示指定された環境変数 の順で TimingConfig をマージする。
+ */
+export function mergeTimingConfig(
+  fromFile: Partial<TimingConfig> = {},
+  fromEnv: Partial<TimingConfig> = {},
+): TimingConfig {
+  return {
+    ...DEFAULT_TIMING_CONFIG,
+    ...fromFile,
+    ...fromEnv,
+    overrides: {
+      ...(DEFAULT_TIMING_CONFIG.overrides ?? {}),
+      ...(fromFile.overrides ?? {}),
+      ...(fromEnv.overrides ?? {}),
+    },
+  };
+}

@@ -2,7 +2,12 @@
 // 規約: 生の HTML 文字列代入は一切使用せず、document.createElement + textContent のみで安全に描画する。
 
 import type { AttachmentMeta } from '@orca-social-bridge/core';
-import type { DiscordCapturedMessage, PassiveCdpSnapshot, SocketMeta } from '@orca-social-bridge/adapter-discord-cdp';
+import type {
+  DiscordCapturedMessage,
+  PassiveCdpSnapshot,
+  SafeGuildInfo,
+  SocketMeta,
+} from '@orca-social-bridge/adapter-discord-cdp';
 import type { BridgeDeliveryStats } from '@orca-social-bridge/extension-core';
 
 interface SafeBridgeSettingsView {
@@ -69,6 +74,8 @@ const statRestMatchedEl = document.getElementById('stat-rest-matched') as HTMLEl
 const statRestMessagesEl = document.getElementById('stat-rest-messages') as HTMLElement;
 
 const socketsListEl = document.getElementById('sockets-list') as HTMLElement;
+const spacesCountEl = document.getElementById('spaces-count') as HTMLElement;
+const spacesListEl = document.getElementById('spaces-list') as HTMLElement;
 const messagesCountEl = document.getElementById('messages-count') as HTMLElement;
 const sourceFilterEl = document.getElementById('source-filter') as HTMLSelectElement;
 const textFilterEl = document.getElementById('text-filter') as HTMLInputElement;
@@ -273,8 +280,66 @@ function renderState(state?: PassiveCdpSnapshot): void {
   statRestMessagesEl.textContent = String(s.restMessagesExtracted);
 
   renderSockets(state.sockets);
+  renderSpaces(state.guilds);
   renderMessages(state.messages);
   renderDiagnostics(state.diagnostics);
+}
+
+function renderSpaces(guilds: Record<string, SafeGuildInfo>): void {
+  const entries = Object.values(guilds ?? {}).sort((a, b) =>
+    (a.name ?? a.id).localeCompare(b.name ?? b.id, 'ja'),
+  );
+  spacesCountEl.textContent = `${entries.length} 件`;
+  spacesListEl.replaceChildren();
+
+  if (entries.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'empty-text';
+    li.textContent = 'まだサーバー情報は観測されていません。';
+    spacesListEl.appendChild(li);
+    return;
+  }
+
+  for (const g of entries) {
+    const li = document.createElement('li');
+    li.className = 'space-item';
+
+    const infoDiv = document.createElement('div');
+    infoDiv.className = 'space-info';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'space-name';
+    nameSpan.textContent = g.name ?? '(名称未取得)';
+    infoDiv.appendChild(nameSpan);
+
+    const idCode = document.createElement('code');
+    idCode.className = 'space-id';
+    idCode.textContent = g.id;
+    infoDiv.appendChild(idCode);
+
+    li.appendChild(infoDiv);
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn btn-secondary btn-compact';
+    copyBtn.textContent = 'IDコピー';
+    copyBtn.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(g.id).then(
+        () => {
+          copyBtn.textContent = 'コピー済';
+          setTimeout(() => {
+            copyBtn.textContent = 'IDコピー';
+          }, 1500);
+        },
+        () => {
+          copyBtn.textContent = 'コピー不可';
+        },
+      );
+    });
+    li.appendChild(copyBtn);
+
+    spacesListEl.appendChild(li);
+  }
 }
 
 function renderSockets(sockets: SocketMeta[]): void {
@@ -364,6 +429,9 @@ function renderMessages(messages: DiscordCapturedMessage[]): void {
     if (msg.scope === 'dm') {
       scopeTag.className = 'tag tag-dm';
       scopeTag.textContent = 'DM';
+    } else if (msg.scope === 'group') {
+      scopeTag.className = 'tag tag-dm';
+      scopeTag.textContent = 'グループDM';
     } else if (msg.scope === 'guild' && msg.guildId) {
       scopeTag.className = 'tag tag-guild';
       scopeTag.textContent = msg.guildName ? `Guild:${msg.guildName} (${msg.guildId})` : `Guild:${msg.guildId}`;

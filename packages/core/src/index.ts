@@ -4,6 +4,7 @@ export * from './snowflake.js';
 export * from './query-parser.js';
 export * from './coverage.js';
 export * from './filter.js';
+export * from './filter-config.js';
 export * from './pending-tracker.js';
 export * from './store.js';
 export * from './sqlite-store.js';

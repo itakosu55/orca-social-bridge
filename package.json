@@ -16,6 +16,7 @@
     "test": "vitest run",
     "test:e2e": "node test/e2e/extension-bridge.e2e.mjs",
     "daemon": "node packages/bridge-daemon/dist/index.js",
+    "spaces": "node packages/bridge-daemon/dist/cli-spaces.js",
     "mcp": "node packages/orca-sink/dist/mcp-cli.js"
   },
   "devDependencies": {

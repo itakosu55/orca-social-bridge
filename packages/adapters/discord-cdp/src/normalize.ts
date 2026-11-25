@@ -4,10 +4,15 @@ import {
   SCHEMA_VERSION,
   type DeliveryMode,
   type MessageEventType,
+  type NormalizedActivityEvent,
   type NormalizedMessageDeleteEvent,
   type NormalizedMessageEvent,
 } from '@orca-social-bridge/core';
-import type { DiscordCapturedMessage, DiscordMessageDeletion } from './extractor.js';
+import type {
+  DiscordCapturedActivity,
+  DiscordCapturedMessage,
+  DiscordMessageDeletion,
+} from './extractor.js';
 
 export const DISCORD_PLATFORM = 'discord' as const;
 export const DISCORD_CDP_SOURCE = 'browser-cdp' as const;
@@ -93,5 +98,26 @@ export function toNormalizedMessageDeleteEvent(del: DiscordMessageDeletion): Nor
     guildId: del.guildId,
     messageIds: [...del.messageIds],
     deletedAt: del.deletedAt,
+  };
+}
+
+/**
+ * Discord の反応シグナル（MESSAGE_REACTION_ADD / THREAD_CREATE）を共通反応イベントへ変換する。
+ */
+export function toNormalizedActivityEvent(activity: DiscordCapturedActivity): NormalizedActivityEvent {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    platform: DISCORD_PLATFORM,
+    source: DISCORD_CDP_SOURCE,
+    activityType: activity.activityType,
+    conversationKey: buildDiscordConversationKey(activity.channelId),
+    channelId: activity.channelId,
+    guildId: activity.guildId,
+    targetMessageId: activity.targetMessageId,
+    ...(activity.threadId ? { threadId: activity.threadId } : {}),
+    actorId: activity.actorId,
+    isSelf: activity.isSelf,
+    ...(activity.emojiName ? { emojiName: activity.emojiName } : {}),
+    occurredAt: activity.occurredAt,
   };
 }

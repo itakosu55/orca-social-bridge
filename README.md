@@ -1,14 +1,18 @@
 # orca-social-bridge
 
-マルチ SNS 対応の**完全受動読み取りローカルブリッジ**および **Orca Bot 連携**モノレポです（Phase 2: Discord CDP 受動監視 + SQLite/FTS5 横断検索・カバレッジ管理・編集／削除追従・リプライ／転送周辺取得 → Orca `連絡対応` Bot 連携）。
+マルチ SNS 対応の**完全受動読み取りローカルブリッジ**および **Orca Bot 連携**モノレポです（Phase 3: 30 分未反応 Sliding Window・リアクション／スレッド作成反応検知・サーバーメンションのオプトイン化 + SQLite/FTS5 横断検索・カバレッジ管理 → Orca `連絡対応` Bot 連携）。
 
-- **SNS 非依存コア + アダプタ分離**: 今後の LINE 等の SNS 追加を見据え、共通イベントスキーマ・フィルタ・デバウンス・SQLite+FTS5 履歴ストア（`@orca-social-bridge/core`）と SNS 固有アダプタ（`@orca-social-bridge/adapter-discord-cdp`）を分離しています。
-- **完全受動読み取り・機密非漏洩**: Chrome 拡張（Manifest V3）は `chrome.debugger`（CDP `Network.enable` / `Network.getResponseBody`）による受動監視のみを行い、Discord 内部 API の直接呼び出し・UI 自動操作・自動送信は一切行いません。`Authorization`・Cookie・トークン・Discord `session_id`・メール・電話番号・署名付き添付 URL は保存・送信・表示しません。
+- **SNS 非依存コア + アダプタ分離**: 今後の LINE 等の SNS 追加を見据え、共通イベントスキーマ・フィルタ・30 分未反応タイマー・SQLite+FTS5 履歴ストア（`@orca-social-bridge/core`）と SNS 固有アダプタ（`@orca-social-bridge/adapter-discord-cdp`）を分離しています。
+- **完全受動読み取り・機密非漏洩**: Chrome 拡張（Manifest V3）は `chrome.debugger`（CDP `Network.enable` / `Network.getResponseBody`）による受動監視のみを行い、Discord 内部 API の直接呼び出し・UI 自動操作・自動送信は一切行いません。`Authorization`・Cookie・トークン・Discord `session_id`・`member` PII・メール・電話番号・署名付き添付 URL は保存・送信・表示しません。
 - **ハイブリッド検索・カバレッジ・周辺文脈導線（Phase 2）**:
   - Node.js 組み込み `node:sqlite`（WAL + FTS5 `trigram` + 1〜2文字 `LIKE` フォールバック）により、サーバー横断・DM 横断検索をローカルで高速実行します（ネイティブビルド不要・ゼロ依存）。
   - Gateway（`MESSAGE_UPDATE` 部分更新保護 / `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` / `READY`・`RESUMED` オンラインセッション追跡）と REST（`/channels/{id}/messages` の `before`/`after`/`around`/`limit` 連続区間マージ、`/guilds/{id}/messages/search`・`/channels/{id}/messages/search` の受動取込）を統合管理します。
   - リプライ（`replyTo`）・転送（`forwards[]`）の周辺文脈がローカル未取得の場合は Discord ジャンプ URL を案内し、オーナーが開いた際の `messages?around=<id>&limit=50` をそのまま受動取り込みします。
-- **返信候補提示フロー**: 捕捉した全メッセージはローカル SQLite に保持しつつ、Orca Bot への Webhook 通知は **「DM・自分宛てメンション・明示許可チャンネル（allowlist）」のリアルタイム新着（自分以外）」** に限定します。短時間の連投はチャンネル単位でデバウンス集約し、待機中にオーナー自身が返信または送信者が削除した場合は自動キャンセル／除外します。
+- **30 分未反応通知・反応検知・サーバーメンション オプトイン（Phase 3）**:
+  - ローカル SQLite への受動保存・横断検索は**全サーバー・全チャンネル・Bot 発言を含め常に維持**します。
+  - 一方 Orca Bot への Webhook 通知は、**DM（グループ DM 含む）・オプトイン許可済みサーバーの自分宛てメンション・明示許可チャンネル（`allowedChannels`）** のリアルタイム新着（Bot 発言は既定除外）に限定します。
+  - 通知対象メッセージを受信すると最後の通知対象メッセージから **既定 30 分（`UNREPLIED_DELAY_MS=1800000`）の Sliding Window** で待機し、待機中にオーナー自身の **同一チャンネル返信**・**対象メッセージへのリアクション付与**・**メッセージ起点スレッド作成**・**スレッド内返信** を検知した場合は通知を自動キャンセルします（既読のみ・リアクション解除ではキャンセルしません）。
+  - 再起動や PC スリープ復帰時は 15 秒の猶予（`STARTUP_GRACE_MS`）後に SQLite の最新状態（削除・編集・`owner_activities`・REST backfill 自分返信）を再検証してから配送します。
 
 ---
 
@@ -69,8 +73,10 @@ cp .env.example .env
 - `BRIDGE_TOKEN`: Chrome 拡張とローカルブリッジ間の認証トークン（任意の長いランダム文字列）
 - `ORCA_WEBHOOK_URL`: Orca の Bot Automation 作成後に「Copy URL」で取得した Webhook URL（手順は [docs/setup-orca-bot.md](docs/setup-orca-bot.md) を参照）
 - `ORCA_WEBHOOK_SECRET`: 任意。Orca の Automation 側で Standard Webhooks 署名検証（`standard signature`）を有効化している場合に、Orca UI で生成・コピーしたシークレット（`whsec_...`）を設定します。設定時のみ `webhook-id` / `webhook-timestamp` / `webhook-signature` ヘッダを自動付与します（**機密情報のためチャット・ログ・Git 等へ絶対に貼り付けないでください**）。
-- `ALLOWED_CHANNEL_IDS`: DM・自分宛てメンション以外に追加監視したいチャンネル ID（カンマ区切り・任意）
-- `DB_FILE`: Phase 2 SQLite データベースパス（既定: `./data/bridge.sqlite`。既存の `./data/history.json` があれば初回起動時に自動移行します）
+- `MENTION_GUILD_MODE` / `ALLOWED_GUILD_IDS`: Phase 3 よりサーバーメンション通知は既定オプトイン制（`allowlist`、未指定時はサーバーメンション通知なし）です。`pnpm run spaces` または拡張 Side Panel の「観測済みサーバー一覧」で確認した Guild ID を `.env` の `ALLOWED_GUILD_IDS` または `./filters.local.json`（`orca/templates/filters.example.json` 参照）へ設定してください。
+- `ALLOWED_CHANNEL_IDS`: DM・許可サーバーメンション以外に追加監視したいチャンネル ID（カンマ区切り・任意）
+- `UNREPLIED_DELAY_MS`: 最後の通知対象メッセージから Webhook 通知までの待機時間（既定: `1800000` = 30 分）
+- `DB_FILE`: Phase 2/3 SQLite データベースパス（既定: `./data/bridge.sqlite`。既存の `./data/history.json` があれば初回起動時に自動移行します）
 - `DB_RETENTION_DAYS`: メッセージ保持日数（既定 `0` = 無制限保持。正の整数を指定した場合のみ古いメッセージを自動パージ）
 
 ローカルブリッジを起動します（`127.0.0.1:48731` のみ待受）：
@@ -110,4 +116,5 @@ node orca/scripts/install-to-bot.mjs --bot "連絡対応" --dry-run
 | `pnpm test` | Vitest 単体・結合テストの実行 |
 | `pnpm run test:e2e` | 実 Chromium（Playwright）による拡張 → ローカルブリッジ → モック Orca Webhook 一気通貫 E2E |
 | `pnpm run daemon` | ローカル常駐ブリッジの起動（`127.0.0.1` 限定） |
+| `pnpm run spaces` | 観測済み Discord サーバー・チャンネル ID とオプトイン状態の読み取り専用一覧表示 |
 | `pnpm run mcp` | 読み取り専用 MCP サーバー（stdio / JSON-RPC）の単体起動 |

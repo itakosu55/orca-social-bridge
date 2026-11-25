@@ -122,7 +122,7 @@ function enqueueBridgeBatch(batch: IngestBatchPayload): void {
       if (res.ok) {
         const countDelta = Math.max(
           res.accepted ?? 0,
-          (batch.events?.length ?? 0) + (batch.deletions?.length ?? 0),
+          (batch.events?.length ?? 0) + (batch.deletions?.length ?? 0) + (batch.activities?.length ?? 0),
           1,
         );
         bridgeStats.sentOk += countDelta;

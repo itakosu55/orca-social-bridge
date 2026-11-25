@@ -129,7 +129,7 @@ export function buildDiscordJumpUrl(opts: {
   let guildSegment: string | null = null;
   if (typeof opts.guildId === 'string' && opts.guildId.trim().length > 0) {
     guildSegment = opts.guildId.trim();
-  } else if (opts.scope === 'dm') {
+  } else if (opts.scope === 'dm' || opts.scope === 'group') {
     guildSegment = '@me';
   }
 

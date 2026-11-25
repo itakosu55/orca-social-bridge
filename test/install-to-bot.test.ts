@@ -149,7 +149,7 @@ describe('orca/scripts/install-to-bot.mjs', () => {
 
       // Orca CLI 仕様に準拠した webhook.call ルールが生成されること
       expect(result.plan.automation.onRule).toBe(
-        'webhook.call where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext',
+        'webhook.call where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext,body.timing',
       );
       expect(result.plan.automation.onRule).not.toContain('==');
       expect(result.plan.automation.orcaArgs).toEqual(

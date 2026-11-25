@@ -14,6 +14,7 @@ import {
   type CoverageQueryKind,
   type DirectoryUpdatePayload,
   type IngestBatchPayload,
+  type NormalizedActivityEvent,
   type NormalizedMessageEvent,
   type OnlineSessionEvent,
 } from '@orca-social-bridge/core';
@@ -26,6 +27,7 @@ import {
   matchDiscordMessageRestUrl,
   matchDiscordMetaRestUrl,
   parseDiscordChannelRouteUrl,
+  type DiscordCapturedActivity,
   type DiscordCapturedMessage,
   type DiscordMessagesQueryParams,
   type ParsedDiscordRoute,
@@ -36,6 +38,7 @@ import {
   buildDiscordConversationKey,
   DISCORD_CDP_SOURCE,
   DISCORD_PLATFORM,
+  toNormalizedActivityEvent,
   toNormalizedMessageDeleteEvent,
   toNormalizedMessageEvent,
 } from './normalize.js';
@@ -202,6 +205,8 @@ export class PassiveCdpSession {
     lastHeartbeatMs: number;
     hadDecodeGap: boolean;
   } | null = null;
+  /** selfUserId 未確定時の反応イベント送信レート制限（1秒あたり最大20件） */
+  private unverifiedActivityWindow = { windowStartMs: 0, count: 0 };
 
   constructor(deps: PassiveCdpSessionDeps) {
     this.getResponseBody = deps.getResponseBody;
@@ -236,7 +241,13 @@ export class PassiveCdpSession {
         if (!entry || typeof entry !== 'object') continue;
         const id = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : cid;
         const guildId = typeof entry.guildId === 'string' && entry.guildId.length > 0 ? entry.guildId : null;
-        const scope = guildId ? 'guild' : entry.scope === 'dm' ? 'dm' : null;
+        const scope = guildId
+          ? 'guild'
+          : entry.scope === 'group'
+            ? 'group'
+            : entry.scope === 'dm'
+              ? 'dm'
+              : null;
         if (!id || !scope) continue;
         channels[id] = {
           id,
@@ -680,18 +691,23 @@ export class PassiveCdpSession {
       return toNormalizedMessageDeleteEvent(del);
     });
 
+    // 反応イベント（selfUserId 確定時は本人のみ通過させ、未確定時はレート制限付きで daemon 照合へ送出）
+    const batchActivities = this.filterAndNormalizeActivities(extracted.activities, capturedAt);
+
     // ディレクトリ更新（Guild/Channel 名の同期）
     const directoryPayload = this.buildDirectoryUpdatePayload(extracted.guilds, extracted.channels);
 
     if (
       batchEvents.length > 0 ||
       batchDeletions.length > 0 ||
+      batchActivities.length > 0 ||
       batchSessionEvents.length > 0 ||
       directoryPayload !== undefined
     ) {
       this.emitIngestBatch({
         ...(batchEvents.length > 0 ? { events: batchEvents } : {}),
         ...(batchDeletions.length > 0 ? { deletions: batchDeletions } : {}),
+        ...(batchActivities.length > 0 ? { activities: batchActivities } : {}),
         ...(batchSessionEvents.length > 0 ? { sessionEvents: batchSessionEvents } : {}),
         ...(directoryPayload ? { directory: directoryPayload } : {}),
       });
@@ -702,6 +718,7 @@ export class PassiveCdpSession {
       selfChanged ||
       extracted.messages.length > 0 ||
       extracted.deletions.length > 0 ||
+      batchActivities.length > 0 ||
       extracted.summaryNote ||
       extracted.eventType
     ) {
@@ -856,7 +873,13 @@ export class PassiveCdpSession {
         : null;
       const resolvedGuildId = tracked.guildIdFromUrl ?? channelEntry?.guildId ?? null;
       const guildEntry = resolvedGuildId ? this.state.guilds[resolvedGuildId] ?? null : null;
-      const resolvedScope = resolvedGuildId ? 'guild' : channelEntry?.scope === 'dm' ? 'dm' : null;
+      const resolvedScope = resolvedGuildId
+        ? 'guild'
+        : channelEntry?.scope === 'group'
+          ? 'group'
+          : channelEntry?.scope === 'dm'
+            ? 'dm'
+            : null;
       const isSearchResult = tracked.kind === 'guild_search' || tracked.kind === 'channel_search';
       const observedAt = this.now();
 
@@ -1090,7 +1113,13 @@ export class PassiveCdpSession {
       const parentGuildId = parentId ? this.state.channels[parentId]?.guildId ?? null : null;
       const candidateGuildId = ch.guildId ?? parentGuildId ?? existing?.guildId ?? null;
 
-      const nextScope = candidateGuildId ? 'guild' : ch.scope === 'dm' ? 'dm' : existing?.scope ?? null;
+      const nextScope = candidateGuildId
+        ? 'guild'
+        : ch.scope === 'group'
+          ? 'group'
+          : ch.scope === 'dm'
+            ? 'dm'
+            : existing?.scope ?? null;
       if (!nextScope) continue;
 
       const nextGuildId = nextScope === 'guild' ? candidateGuildId : null;
@@ -1148,11 +1177,13 @@ export class PassiveCdpSession {
     const ch = this.state.channels[msg.channelId];
     const resolvedGuildId = msg.guildId ?? ch?.guildId ?? null;
     const guildEntry = resolvedGuildId ? this.state.guilds[resolvedGuildId] ?? null : null;
-    const resolvedScope: 'guild' | 'dm' | 'unknown' = resolvedGuildId
+    const resolvedScope: 'guild' | 'dm' | 'group' | 'unknown' = resolvedGuildId
       ? 'guild'
-      : ch?.scope === 'dm' || msg.scope === 'dm'
-        ? 'dm'
-        : 'unknown';
+      : ch?.scope === 'group' || msg.scope === 'group'
+        ? 'group'
+        : ch?.scope === 'dm' || msg.scope === 'dm'
+          ? 'dm'
+          : 'unknown';
     const resolvedGuildName = guildEntry?.name ?? msg.guildName ?? null;
     const resolvedChannelName = ch?.name ?? msg.channelName ?? null;
     const resolvedParentChannelId = ch?.parentId ?? msg.parentChannelId ?? null;
@@ -1265,6 +1296,37 @@ export class PassiveCdpSession {
     if (this.state.messages.length > MAX_MESSAGES) {
       this.state.messages.length = MAX_MESSAGES;
     }
+  }
+
+  private filterAndNormalizeActivities(
+    activities: readonly DiscordCapturedActivity[],
+    capturedAt: string,
+  ): NormalizedActivityEvent[] {
+    if (activities.length === 0) return [];
+    const selfId = this.state.selfUserId;
+    const out: NormalizedActivityEvent[] = [];
+
+    if (selfId) {
+      for (const act of activities) {
+        if (act.actorId === selfId) {
+          out.push(toNormalizedActivityEvent({ ...act, isSelf: true }));
+        }
+      }
+      return out;
+    }
+
+    // selfUserId 未確定時は大規模サーバーのトラフィック抑制のため 1 秒あたり最大 20 件に制限して daemon へ送出
+    const nowMs = Date.parse(capturedAt);
+    const effectiveMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
+    if (effectiveMs - this.unverifiedActivityWindow.windowStartMs >= 1000) {
+      this.unverifiedActivityWindow = { windowStartMs: effectiveMs, count: 0 };
+    }
+    for (const act of activities) {
+      if (this.unverifiedActivityWindow.count >= 20) break;
+      this.unverifiedActivityWindow.count += 1;
+      out.push(toNormalizedActivityEvent({ ...act, isSelf: false }));
+    }
+    return out;
   }
 
   private emitLegacySingleMessage(event: NormalizedMessageEvent): void {

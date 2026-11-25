@@ -9,6 +9,7 @@ import { createBridgeServer } from './server.js';
 
 export * from './config.js';
 export * from './server.js';
+export * from './cli-spaces.js';
 
 async function main(): Promise<void> {
   const config = loadBridgeConfig();
@@ -25,8 +26,14 @@ async function main(): Promise<void> {
     );
   }
 
+  if (config.usedLegacyDebounce) {
+    handle.logger.warn(
+      `[非推奨] レガシー設定 DEBOUNCE_MS (${config.unrepliedDelayMs}ms) で動作中です。Phase 3 の 30 分未反応通知へ移行するには .env から DEBOUNCE_MS を削除するか UNREPLIED_DELAY_MS=1800000 を設定してください。`,
+    );
+  }
+
   handle.logger.info(
-    `orca-social-bridge ローカルブリッジを起動しました (${info.url}, dryRun=${config.dryRun || !config.orcaWebhookUrl}, webhookSigned=${config.orcaWebhookSecret.length > 0}, debounceMs=${config.debounceMs})`,
+    `orca-social-bridge ローカルブリッジを起動しました (${info.url}, dryRun=${config.dryRun || !config.orcaWebhookUrl}, webhookSigned=${config.orcaWebhookSecret.length > 0}, unrepliedDelayMs=${config.unrepliedDelayMs}, mentionGuildMode=${config.filter.mentionGuildMode}, allowedGuilds=${config.filter.allowedGuildIds.length}, ignoreBots=${config.filter.ignoreBots})`,
   );
 
   const shutdown = async (signal: string) => {

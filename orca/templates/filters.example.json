@@ -1,18 +1,44 @@
 {
-  "description": "orca-social-bridge Phase 1 フィルタ設定例（.env および Orca webhook.call 連携用）",
-  "bridgeDaemonEnv": {
-    "INCLUDE_DMS": true,
-    "INCLUDE_MENTIONS": true,
-    "IGNORE_BOTS": true,
-    "ALLOWED_CHANNEL_IDS": [
-      "123456789012345678",
-      "987654321098765432"
-    ],
-    "DEBOUNCE_MS": 5000,
-    "MAX_WAIT_MS": 15000
+  "version": 1,
+  "description": "orca-social-bridge Phase 3 通知フィルタ設定（リポジトリ直下 ./filters.local.json へコピーして使用）",
+  "dm": {
+    "enabled": true,
+    "includeGroupDms": true,
+    "excludeChannelIds": []
   },
-  "orcaWebhookRuleExamples": {
-    "allDiscordEvents": "webhook.call where=\"body.platform = discord\" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext",
-    "dmAndMentionsOnly": "webhook.call where=\"body.reason in dm,mention\" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext"
+  "mentions": {
+    "enabled": true,
+    "guildMode": "allowlist",
+    "includeReplies": true,
+    "allowedGuilds": [
+      { "id": "123456789012345678", "label": "社内開発サーバー（例：pnpm run spaces で取得した ID を記載）" }
+    ]
+  },
+  "allowedChannels": [
+    { "id": "987654321098765432", "label": "#urgent-alerts（メンションなしでも通知）" }
+  ],
+  "exclude": {
+    "guildIds": [],
+    "channelIds": [],
+    "authorIds": []
+  },
+  "bots": {
+    "ignore": true,
+    "allowAuthorIds": []
+  },
+  "selfUserIds": [],
+  "timing": {
+    "unrepliedDelayMs": 1800000,
+    "maxWaitMs": 0,
+    "pendingMaxAgeMs": 86400000,
+    "startupGraceMs": 15000,
+    "reactionCancelScope": "up_to_message",
+    "overrides": {
+      "byReason": {
+        "dm": 1800000
+      },
+      "byGuildId": {},
+      "byChannelId": {}
+    }
   }
 }

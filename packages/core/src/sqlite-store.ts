@@ -15,6 +15,7 @@ import {
   type RawCoverageInterval,
 } from './coverage.js';
 import { buildContainsLikePattern, parseSearchQuery } from './query-parser.js';
+import type { MentionGuildMode } from './filter.js';
 import { safeTruncate, type SafeLogger } from './sanitize.js';
 import {
   SCHEMA_VERSION,
@@ -42,6 +43,7 @@ import {
   type SearchMessageHit,
   type SearchMessagesOptions,
   type SearchMessagesResult,
+  type SpaceSummary,
 } from './schema.js';
 import {
   buildDiscordJumpUrl,
@@ -220,6 +222,20 @@ CREATE TABLE IF NOT EXISTS online_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_online_sessions_platform_time
   ON online_sessions(platform, started_at, ended_at);
+
+CREATE TABLE IF NOT EXISTS owner_activities (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  platform TEXT NOT NULL,
+  conversation_key TEXT NOT NULL,
+  target_message_id TEXT NOT NULL,
+  activity_type TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(platform, conversation_key, target_message_id, activity_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_owner_activities_lookup
+  ON owner_activities(platform, conversation_key, target_message_id);
 `;
 
 const SEARCH_DISCLAIMER =
@@ -2215,6 +2231,292 @@ export class SqliteHistoryStore {
 
     selected.reverse();
     return selected;
+  }
+
+  /**
+   * オーナー自身の反応シグナル（リアクション・メッセージ起点スレッド作成・スレッド内返信）を記録する。
+   * 第三者の行動は絶対に記録しない前提で呼び出すこと。
+   */
+  recordOwnerActivity(activity: {
+    platform: string;
+    conversationKey: string;
+    targetMessageId: string;
+    activityType: 'reaction_add' | 'thread_create' | 'thread_reply';
+    occurredAt: string;
+  }): boolean {
+    const db = this.requireWritableDb();
+    const nowIso = new Date().toISOString();
+    const res = db
+      .prepare(
+        `INSERT OR IGNORE INTO owner_activities(
+           platform, conversation_key, target_message_id, activity_type, occurred_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        activity.platform,
+        activity.conversationKey,
+        activity.targetMessageId,
+        activity.activityType,
+        activity.occurredAt,
+        nowIso,
+      );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  /**
+   * 指定メッセージに対するオーナー反応記録が存在するか確認する。
+   */
+  hasOwnerActivityForMessage(platform: string, conversationKey: string, targetMessageId: string): boolean {
+    const db = this.getReadableDb();
+    if (!db) return false;
+    try {
+      const row = db
+        .prepare(
+          `SELECT 1 FROM owner_activities
+           WHERE platform = ? AND conversation_key = ? AND target_message_id = ?
+           LIMIT 1`,
+        )
+        .get(platform, conversationKey, targetMessageId);
+      return Boolean(row);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 指定会話で記録されたオーナー反応一覧を取得する（beforeDispatch 再検証用）。
+   */
+  listOwnerActivitiesForConversation(
+    platform: string,
+    conversationKey: string,
+  ): Array<{ targetMessageId: string; activityType: string; occurredAt: string }> {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const rows = db
+        .prepare(
+          `SELECT target_message_id, activity_type, occurred_at
+           FROM owner_activities
+           WHERE platform = ? AND conversation_key = ?`,
+        )
+        .all(platform, conversationKey) as Array<{
+        target_message_id: string;
+        activity_type: string;
+        occurred_at: string;
+      }>;
+      return rows.map((r) => ({
+        targetMessageId: r.target_message_id,
+        activityType: r.activity_type,
+        occurredAt: r.occurred_at,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 保留メッセージ群の最新状態（削除フラグ・編集後本文・編集時刻・ソートキー）を一括照会する。
+   */
+  getMessagesStatus(
+    conversationKey: string,
+    messageIds: readonly string[],
+  ): Map<string, { isDeleted: boolean; content: string; editedTimestamp: string | null; sortKey: string }> {
+    const result = new Map<
+      string,
+      { isDeleted: boolean; content: string; editedTimestamp: string | null; sortKey: string }
+    >();
+    if (messageIds.length === 0) return result;
+    const db = this.getReadableDb();
+    if (!db) return result;
+
+    const placeholders = messageIds.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT message_id, is_deleted, content, edited_timestamp, sort_key
+         FROM messages
+         WHERE conversation_key = ? AND message_id IN (${placeholders})`,
+      )
+      .all(conversationKey, ...messageIds) as Array<{
+      message_id: string;
+      is_deleted: number;
+      content: string;
+      edited_timestamp: string | null;
+      sort_key: string;
+    }>;
+
+    for (const r of rows) {
+      result.set(r.message_id, {
+        isDeleted: r.is_deleted === 1,
+        content: r.content,
+        editedTimestamp: r.edited_timestamp,
+        sortKey: r.sort_key,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * 指定会話におけるオーナー自身による最新（最大 sort_key）の発言ソートキーを取得する。
+   */
+  getLatestSelfMessageSortKey(conversationKey: string, selfUserIds: readonly string[] = []): string | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+
+    const params: SQLInputValue[] = [conversationKey];
+    let selfCond = 'is_self = 1';
+    if (selfUserIds.length > 0) {
+      const ph = selfUserIds.map(() => '?').join(', ');
+      selfCond = `(is_self = 1 OR author_id IN (${ph}))`;
+      params.push(...selfUserIds);
+    }
+
+    const row = db
+      .prepare(
+        `SELECT sort_key FROM messages
+         WHERE conversation_key = ? AND is_deleted = 0 AND ${selfCond}
+         ORDER BY sort_key DESC
+         LIMIT 1`,
+      )
+      .get(...params) as { sort_key?: string } | undefined;
+    return typeof row?.sort_key === 'string' ? row.sort_key : null;
+  }
+
+  /**
+   * 指定 sort_key 以降（>=）にオーナー自身の発言が存在するか判定する。
+   */
+  hasSelfMessageAfter(
+    conversationKey: string,
+    afterSortKey: string,
+    selfUserIds: readonly string[] = [],
+  ): boolean {
+    const latest = this.getLatestSelfMessageSortKey(conversationKey, selfUserIds);
+    return latest !== null && latest >= afterSortKey;
+  }
+
+  /**
+   * メッセージ起点スレッド（conversation_key = '<platform>:channel:<threadMessageId>'）内に
+   * オーナー自身の非削除発言が存在するか判定する。
+   */
+  hasSelfMessageInThread(
+    threadMessageId: string,
+    platform = 'discord',
+    selfUserIds: readonly string[] = [],
+  ): boolean {
+    const db = this.getReadableDb();
+    if (!db) return false;
+    const threadConvKey = `${platform}:channel:${threadMessageId}`;
+    const params: SQLInputValue[] = [threadConvKey];
+    let selfCond = 'is_self = 1';
+    if (selfUserIds.length > 0) {
+      const ph = selfUserIds.map(() => '?').join(', ');
+      selfCond = `(is_self = 1 OR author_id IN (${ph}))`;
+      params.push(...selfUserIds);
+    }
+    const row = db
+      .prepare(
+        `SELECT 1 FROM messages
+         WHERE conversation_key = ? AND is_deleted = 0 AND ${selfCond}
+         LIMIT 1`,
+      )
+      .get(...params);
+    return Boolean(row);
+  }
+
+  /**
+   * スレッド等の conversationKey に対する親チャンネル ID を取得する。
+   */
+  getParentChannelId(conversationKey: string): string | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+    const row = db
+      .prepare('SELECT parent_channel_id FROM conversations WHERE conversation_key = ?')
+      .get(conversationKey) as { parent_channel_id?: string | null } | undefined;
+    return typeof row?.parent_channel_id === 'string' && row.parent_channel_id.length > 0
+      ? row.parent_channel_id
+      : null;
+  }
+
+  /**
+   * 観測済みサーバー（スペース）の一覧・チャンネル数・メッセージ数・オプトイン状態を返す。
+   */
+  listSpaces(
+    opts: {
+      platform?: string;
+      query?: string;
+      allowedGuildIds?: readonly string[];
+      mentionGuildMode?: MentionGuildMode;
+    } = {},
+  ): SpaceSummary[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+
+    const where: string[] = [];
+    const params: SQLInputValue[] = [];
+    if (opts.platform) {
+      where.push('ds.platform = ?');
+      params.push(opts.platform);
+    }
+    if (opts.query && opts.query.trim().length > 0) {
+      const pat = buildContainsLikePattern(opts.query.trim());
+      where.push("(COALESCE(ds.name, '') LIKE ? ESCAPE '\\' OR ds.space_id LIKE ? ESCAPE '\\')");
+      params.push(pat, pat);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+
+    const rows = db
+      .prepare(
+        `WITH all_spaces AS (
+           SELECT platform, space_id, name FROM spaces
+           UNION
+           SELECT DISTINCT platform, space_id, space_name AS name
+           FROM conversations
+           WHERE space_id IS NOT NULL AND space_id != ''
+         ),
+         dedup_spaces AS (
+           SELECT platform, space_id, MAX(name) AS name
+           FROM all_spaces
+           GROUP BY platform, space_id
+         )
+         SELECT
+           ds.platform,
+           ds.space_id,
+           ds.name,
+           COUNT(DISTINCT c.conversation_key) AS channel_count,
+           COALESCE((
+             SELECT COUNT(*)
+             FROM messages m
+             JOIN conversations c2 ON c2.conversation_key = m.conversation_key
+             WHERE c2.platform = ds.platform AND c2.space_id = ds.space_id AND m.is_deleted = 0
+           ), 0) AS message_count,
+           MAX(c.last_message_at) AS last_message_at
+         FROM dedup_spaces ds
+         LEFT JOIN conversations c
+           ON c.platform = ds.platform AND c.space_id = ds.space_id
+         ${whereSql}
+         GROUP BY ds.platform, ds.space_id
+         ORDER BY COALESCE(MAX(c.last_message_at), '') DESC, ds.space_id ASC`,
+      )
+      .all(...params) as Array<{
+      platform: string;
+      space_id: string;
+      name: string | null;
+      channel_count: number;
+      message_count: number;
+      last_message_at: string | null;
+    }>;
+
+    const allowedSet = new Set(opts.allowedGuildIds ?? []);
+    const mode = opts.mentionGuildMode ?? 'allowlist';
+
+    return rows.map((r) => ({
+      platform: r.platform,
+      spaceId: r.space_id,
+      name: r.name ?? null,
+      channelCount: Number(r.channel_count ?? 0),
+      messageCount: Number(r.message_count ?? 0),
+      lastMessageAt: r.last_message_at ?? null,
+      mentionOptedIn: mode === 'all' || allowedSet.has(r.space_id),
+    }));
   }
 
   /**

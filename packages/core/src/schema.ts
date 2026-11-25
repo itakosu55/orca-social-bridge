@@ -12,6 +12,7 @@ export type MessageEventType =
   | 'history_message'
   | 'search_result';
 export type DeliveryMode = 'realtime' | 'backfill' | 'search';
+export type ActivityEventType = 'reaction_add' | 'thread_create';
 export type MessageReferenceType = 'reply' | 'forward';
 export type MessageCaptureOrigin =
   | 'ws_create'
@@ -204,11 +205,40 @@ export interface DirectoryUpdatePayload {
 }
 
 /**
+ * オーナーの反応シグナル（リアクション付与・メッセージ起点スレッド作成等）の正規化イベント。
+ * PII（member 情報・ユーザー名・メール等）は一切含めない。
+ */
+export interface NormalizedActivityEvent {
+  schemaVersion: typeof SCHEMA_VERSION;
+  platform: string;
+  source: string;
+  activityType: ActivityEventType;
+  /** 対象メッセージが存在する会話キー（THREAD_CREATE の場合は親チャンネルの conversationKey） */
+  conversationKey: string;
+  /** 対象メッセージが存在するチャンネル ID（THREAD_CREATE の場合は parent_id） */
+  channelId: string;
+  guildId: string | null;
+  /** 反応対象メッセージ ID（THREAD_CREATE の場合は thread.id === starterMessage.id） */
+  targetMessageId: string;
+  /** 作成されたスレッド ID（activityType === 'thread_create' 時） */
+  threadId?: string | null;
+  /** 実行ユーザー ID（selfUserId 未確定時の daemon 側照合用。非自己イベントは破棄し保存しない） */
+  actorId: string | null;
+  /** アダプタ側で selfUserId と一致確認済みなら true */
+  isSelf: boolean;
+  /** 任意の非機密絵文字ラベル（診断ログ用、最大 64 文字） */
+  emojiName?: string | null;
+  /** 発生時刻 (ISO-8601) */
+  occurredAt: string;
+}
+
+/**
  * 拡張機能 → bridge-daemon (`POST /v1/events`) への原子バッチ送信ペイロード。
  */
 export interface IngestBatchPayload {
   events?: NormalizedMessageEvent[];
   deletions?: NormalizedMessageDeleteEvent[];
+  activities?: NormalizedActivityEvent[];
   coverageObservations?: CoverageObservation[];
   sessionEvents?: OnlineSessionEvent[];
   directory?: DirectoryUpdatePayload;
@@ -247,6 +277,24 @@ export interface OrcaWebhookCapabilities {
 }
 
 /**
+ * 未反応遅延通知（Sliding Window）および再起動/スリープ復帰猶予のタイミングメタ情報。
+ */
+export interface OrcaWebhookTimingMeta {
+  /** 最初の未反応トリガーメッセージ受信時刻 (ISO-8601) */
+  firstUnrepliedAt: string;
+  /** 最後の未反応トリガーメッセージ受信時刻 (ISO-8601) */
+  lastMessageAt: string;
+  /** Webhook 発火時刻 (ISO-8601) */
+  dispatchedAt: string;
+  /** 最後の未反応メッセージからの経過分数 */
+  unrepliedMinutes: number;
+  /** 適用された待機時間（ms） */
+  delayMs: number;
+  /** 再起動・スリープ復帰後の遅延確認を経由したか */
+  wasRestoredAfterRestart: boolean;
+}
+
+/**
  * Orca Automation `webhook.call` に配送するトップレベルペイロード。
  * Orca の `where=` / `subject-from=` / `pick=` でそのまま参照しやすい構造に統一している。
  */
@@ -263,6 +311,20 @@ export interface OrcaWebhookPayload {
   messages: OrcaWebhookMessageItem[];
   recentContext: OrcaWebhookContextItem[];
   capabilities: OrcaWebhookCapabilities;
+  timing?: OrcaWebhookTimingMeta;
+}
+
+/**
+ * 観測済みサーバー／スペースの集計サマリ（読み取り専用 API・CLI・MCP 用）。
+ */
+export interface SpaceSummary {
+  platform: string;
+  spaceId: string;
+  name: string | null;
+  channelCount: number;
+  messageCount: number;
+  lastMessageAt: string | null;
+  mentionOptedIn: boolean;
 }
 
 /**
@@ -453,6 +515,7 @@ const VALID_CAPTURE_ORIGINS = new Set<MessageCaptureOrigin>([
 ]);
 const VALID_COVERAGE_KINDS = new Set<CoverageQueryKind>(['latest', 'before', 'after', 'around']);
 const VALID_SESSION_ACTIONS = new Set<'start' | 'heartbeat' | 'end'>(['start', 'heartbeat', 'end']);
+const VALID_ACTIVITY_TYPES = new Set<ActivityEventType>(['reaction_add', 'thread_create']);
 
 function asNonEmptyString(value: unknown, maxLength = 200): string | null {
   if (typeof value !== 'string') return null;
@@ -934,6 +997,52 @@ export function parseDirectoryUpdate(input: unknown): ValidationResult<Directory
       source,
       spaces,
       channels,
+    },
+  };
+}
+
+/**
+ * 反応シグナルイベント（リアクション・スレッド作成等）の厳密なホワイトリスト検証。
+ * member / user / token 等の未知フィールドは構造上すべて破棄する。
+ */
+export function parseNormalizedActivityEvent(input: unknown): ValidationResult<NormalizedActivityEvent> {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: '反応イベントは JSON オブジェクトである必要があります' };
+  }
+  const obj = input as Record<string, unknown>;
+  if (obj.schemaVersion !== SCHEMA_VERSION) {
+    return { ok: false, error: `未対応の schemaVersion です: ${String(obj.schemaVersion)}` };
+  }
+  const platform = asNonEmptyString(obj.platform, 40);
+  const source = asNonEmptyString(obj.source, 60);
+  const activityType = obj.activityType as ActivityEventType;
+  const conversationKey = asNonEmptyString(obj.conversationKey, 180);
+  const channelId = asNonEmptyString(obj.channelId, 120);
+  const targetMessageId = asNonEmptyString(obj.targetMessageId, 120);
+
+  if (!platform || !source || !VALID_ACTIVITY_TYPES.has(activityType) || !conversationKey || !channelId || !targetMessageId) {
+    return { ok: false, error: '反応イベントの必須項目が不正です' };
+  }
+
+  const threadId = obj.threadId !== undefined ? asNonEmptyString(obj.threadId, 120) : undefined;
+  const emojiName = obj.emojiName !== undefined ? asNonEmptyString(obj.emojiName, 64) : undefined;
+
+  return {
+    ok: true,
+    value: {
+      schemaVersion: SCHEMA_VERSION,
+      platform,
+      source,
+      activityType,
+      conversationKey,
+      channelId,
+      guildId: asNonEmptyString(obj.guildId, 120),
+      targetMessageId,
+      ...(threadId !== undefined ? { threadId } : {}),
+      actorId: asNonEmptyString(obj.actorId, 120),
+      isSelf: Boolean(obj.isSelf),
+      ...(emojiName !== undefined ? { emojiName } : {}),
+      occurredAt: asNonEmptyString(obj.occurredAt, 64) ?? new Date().toISOString(),
     },
   };
 }

@@ -35,8 +35,8 @@ node orca/scripts/install-to-bot.mjs --bot "連絡対応"
 これにより以下が実行されます：
 
 1. **スキル配置**: `orca/skills/social-reply-assistant/SKILL.md` を対象 Bot の実ホームディレクトリ（`~/.orca/bots/*/bot.json` から自動解決。例: `連絡対応` Bot の場合は `~/.orca/bots/bot/skills/social-reply-assistant/SKILL.md`）へコピー
-2. **読み取り専用 MCP サーバー登録**: `orca bot tools add` で `orca-social-bridge`（`--db-file <repo>/data/bridge.sqlite` を WAL `PRAGMA query_only=ON` で直接参照する読み取り専用 5 ツール: `list_conversations` / `get_recent_messages` / `get_message_context` / `search_messages` / `get_channel_coverage`）を登録（同一コマンドで既に登録済みの場合は自動でスキップ）
-3. **Webhook Automation 作成**: `orca automations create` で `webhook.call` トリガー（`where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,...`）の自動化を作成（対象 Bot に同名 Automation が既にある場合は自動でスキップ）
+2. **読み取り専用 MCP サーバー登録**: `orca bot tools add` で `orca-social-bridge`（`--db-file <repo>/data/bridge.sqlite` を WAL `PRAGMA query_only=ON` で直接参照する読み取り専用 6 ツール: `list_conversations` / `list_spaces` / `get_recent_messages` / `get_message_context` / `search_messages` / `get_channel_coverage`）を登録（同一コマンドで既に登録済みの場合は自動でスキップ）
+3. **Webhook Automation 作成**: `orca automations create` で `webhook.call` トリガー（`where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,...,body.timing`）の自動化を作成（対象 Bot に同名 Automation が既にある場合は自動でスキップ）
 
 > [!NOTE]
 > - Bot ホームディレクトリの自動解決を上書きしたい場合は `--bot-dir <path>` を指定できます。
@@ -65,14 +65,25 @@ ORCA_WEBHOOK_URL=<Copy URL でコピーした Webhook URL>
 ORCA_WEBHOOK_SECRET=<Orca UI で生成・コピーした whsec_... シークレット>
 DRY_RUN=0
 
-# DM・自分宛てメンション以外の通常チャンネルも通知対象にしたい場合のみ指定
+# 通知フィルタ（既定: DM / グループ DM は ON、サーバーメンションはオプトイン制・Bot 除外 ON）
+MENTION_GUILD_MODE=allowlist
+# サーバーメンション通知を有効にしたいサーバー ID（`pnpm run spaces` で確認可）
+ALLOWED_GUILD_IDS=
+# DM・メンション以外の通常チャンネルも通知対象にしたい場合のみ指定
 ALLOWED_CHANNEL_IDS=
 
-# Phase 2 SQLite データベースパス（既定 ./data/bridge.sqlite、既存 history.json は自動移行）
+# Phase 3: 30 分未反応通知（Sliding Window。テスト等で短縮したい場合は 5000 等を指定）
+UNREPLIED_DELAY_MS=1800000
+UNREPLIED_MAX_WAIT_MS=0
+
+# Phase 2/3 SQLite データベースパス（既定 ./data/bridge.sqlite、既存 history.json は自動移行）
 DB_FILE=./data/bridge.sqlite
 # 保持日数（0 = 無制限保持）
 DB_RETENTION_DAYS=0
 ```
+
+> [!TIP]
+> より詳細なチャンネル／サーバー／送信者除外や待機時間オーバーライドを設定したい場合は、`orca/templates/filters.example.json` をリポジトリ直下の `filters.local.json` へコピーして編集できます（`*.local.json` は `.gitignore` 済み）。観測済みサーバー ID は `pnpm run spaces`、拡張 Side Panel の「観測済みサーバー一覧」、または Bot へ `list_spaces` で質問して確認できます。
 
 > [!CAUTION]
 > `.env` には `ORCA_WEBHOOK_URL`、`ORCA_WEBHOOK_SECRET`、`BRIDGE_TOKEN` などの機密情報が含まれます。**チャット・AI へのメッセージ・Issue・ログ・Git コミットへ絶対に貼り付けないでください**（`.env` は `.gitignore` により除外済み）。ローカルブリッジ起動時のログには署名有効化フラグ（`webhookSigned=true/false`）のみが出力され、シークレット本体や署名値は出力されません。
@@ -97,7 +108,10 @@ DB_RETENTION_DAYS=0
 
 ## 5. 動作確認チェックリスト
 
-1. 別アカウントから Discord の DM または自分宛てメンション（`@自分`）を送る。
-2. 拡張 Side Panel の「ブリッジ送信成功」カウントが増え、約 5 秒（`DEBOUNCE_MS`）後にローカルブリッジから Orca Webhook へ配送される。
-3. Orca の `連絡対応` Bot チャットに受信サマリと返信候補 2〜3 案が届く。
-4. 次に別アカウントから DM を送り、5 秒以内に自分自身で返信すると、ローカルブリッジが自動キャンセルして Bot が起動しないことを確認する。
+1. **観測済みサーバー ID の確認とオプトイン設定（サーバーメンションも通知したい場合）**:
+   - `pnpm run spaces`（または拡張 Side Panel の「観測済みサーバー一覧」）でサーバー ID を確認し、`filters.local.json` の `mentions.allowedGuilds` または `.env` の `ALLOWED_GUILD_IDS` へ追加する。
+   - オプトイン外のサーバーでのメンションや Bot の発言は、ローカル SQLite（`search_messages`）へは記録されつつ、Webhook 通知は発火しないことを確認する。
+2. 別アカウントから Discord の DM またはオプトイン済みサーバー宛てメンション（`@自分`）を送る。
+3. 拡張 Side Panel の「ブリッジ送信成功」カウントが増え、設定した未反応待機時間（既定 30 分 = `UNREPLIED_DELAY_MS=1800000`、動作確認時は一時的に `5000` 等へ短縮可）後にローカルブリッジから Orca Webhook へ配送される。
+4. Orca の `連絡対応` Bot チャットに経過時間（`timing`）付きの受信サマリと返信候補 2〜3 案が届く。
+5. 次に別アカウントから DM を送り、待機時間内に **自分自身で返信**・**対象メッセージへリアクション付与**・**対象メッセージから新規スレッド作成** のいずれかを行うと、ローカルブリッジが自動キャンセルして Bot が起動しないことを確認する（既読だけではキャンセルされない）。

@@ -18,6 +18,7 @@ import {
   type SearchMessagesOptions,
   type SearchMessagesResult,
   type SearchSortOrder,
+  type SpaceSummary,
 } from '@orca-social-bridge/core';
 import { UNTRUSTED_DATA_NOTE } from './webhook-client.js';
 
@@ -59,6 +60,7 @@ export interface McpDataProvider {
     conversationKey: string,
     opts?: { after?: string; before?: string },
   ): Promise<ChannelCoverageReport>;
+  listSpaces(opts?: { platform?: string; query?: string }): Promise<SpaceSummary[]>;
 }
 
 /**
@@ -81,6 +83,9 @@ export function createSqliteDataProvider(store: SqliteHistoryStore): McpDataProv
     },
     async getChannelCoverage(conversationKey, opts) {
       return store.getChannelCoverage(conversationKey, opts);
+    },
+    async listSpaces(opts) {
+      return store.listSpaces(opts);
     },
   };
 }
@@ -252,6 +257,39 @@ export function createStoreDataProvider(store: LocalHistoryStore): McpDataProvid
         channelJumpUrl: null,
       };
     },
+    async listSpaces(opts) {
+      store.reloadFromDisk();
+      const convs = store.listConversations({ platform: opts?.platform, limit: 200 });
+      const spaceMap = new Map<string, SpaceSummary>();
+      const q = opts?.query?.trim().toLowerCase() ?? '';
+      for (const c of convs) {
+        if (!c.guild?.id) continue;
+        if (q && !(c.guild.name ?? '').toLowerCase().includes(q) && !c.guild.id.toLowerCase().includes(q)) {
+          continue;
+        }
+        const key = `${c.platform}:${c.guild.id}`;
+        const existing = spaceMap.get(key);
+        if (!existing) {
+          spaceMap.set(key, {
+            platform: c.platform,
+            spaceId: c.guild.id,
+            name: c.guild.name,
+            channelCount: 1,
+            messageCount: c.messageCount,
+            lastMessageAt: c.lastMessageAt,
+            mentionOptedIn: false,
+          });
+        } else {
+          existing.channelCount += 1;
+          existing.messageCount += c.messageCount;
+          if (!existing.name && c.guild.name) existing.name = c.guild.name;
+          if (c.lastMessageAt && (!existing.lastMessageAt || c.lastMessageAt > existing.lastMessageAt)) {
+            existing.lastMessageAt = c.lastMessageAt;
+          }
+        }
+      }
+      return [...spaceMap.values()];
+    },
   };
 }
 
@@ -356,6 +394,14 @@ export function createHttpBridgeDataProvider(opts: {
       if (params?.after) qs.set('after', params.after);
       if (params?.before) qs.set('before', params.before);
       return getJson<ChannelCoverageReport>(`/v1/coverage?${qs.toString()}`);
+    },
+    async listSpaces(params) {
+      const qs = new URLSearchParams();
+      if (params?.platform) qs.set('platform', params.platform);
+      if (params?.query) qs.set('q', params.query);
+      const qStr = qs.toString();
+      const data = await getJson<{ spaces: SpaceSummary[] }>(`/v1/spaces${qStr ? `?${qStr}` : ''}`);
+      return data.spaces ?? [];
     },
   };
 }
@@ -597,6 +643,25 @@ export const MCP_TOOLS = [
         before: {
           type: 'string',
           description: 'オンラインセッション照会の上限日時 (ISO-8601)',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_spaces',
+    description:
+      'ローカル DB に観測・記録されている Discord サーバー（スペース）の一覧・ID・チャンネル数・メッセージ数を取得します（読み取り専用）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        platform: {
+          type: 'string',
+          description: 'SNS プラットフォームで絞り込み（例: discord）',
+        },
+        query: {
+          type: 'string',
+          description: 'サーバー名またはサーバー ID の部分一致フィルタ',
         },
       },
       additionalProperties: false,
@@ -845,6 +910,14 @@ export class McpHistoryServer {
         before: optString(args.before),
       });
       return { ...report };
+    }
+
+    if (name === 'list_spaces') {
+      const spaces = await this.provider.listSpaces({
+        platform: optString(args.platform),
+        query: optString(args.query),
+      });
+      return { count: spaces.length, spaces };
     }
 
     throw new Error(`未定義のツールです: ${name}`);

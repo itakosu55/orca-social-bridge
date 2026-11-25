@@ -77,7 +77,7 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
       serverInfo: { name: 'orca-social-bridge-mcp' },
     });
 
-    // tools/list: 読み取り専用 5 ツールのみ公開（送信・削除系ツールが存在しないこと）
+    // tools/list: 読み取り専用 6 ツールのみ公開（送信・削除系ツールが存在しないこと）
     const listRes = await server.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const tools = (listRes?.result as { tools: Array<{ name: string }> }).tools;
     expect(tools.map((t) => t.name)).toEqual([
@@ -86,6 +86,7 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
       'get_message_context',
       'search_messages',
       'get_channel_coverage',
+      'list_spaces',
     ]);
 
     const convCall = await server.handleMessage({
@@ -286,6 +287,23 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
       expect(covData.messageCount).toBe(3);
       expect(covData.coverageIntervals).toHaveLength(1);
       expect(covData.channelJumpUrl).toBe('https://discord.com/channels/g-biz/ch-biz');
+
+      // 5) list_spaces（観測済みサーバー一覧取得）
+      const spacesCall = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 24,
+        method: 'tools/call',
+        params: { name: 'list_spaces', arguments: { platform: 'discord' } },
+      });
+      const spacesData = JSON.parse(
+        (spacesCall?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as { count: number; spaces: Array<{ spaceId: string; name: string | null; messageCount: number }> };
+      expect(spacesData.count).toBe(1);
+      expect(spacesData.spaces[0]).toMatchObject({
+        spaceId: 'g-biz',
+        name: '経営サーバー',
+        messageCount: 3,
+      });
     } finally {
       reader.close(false);
       writer.close(true);

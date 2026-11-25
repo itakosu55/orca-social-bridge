@@ -193,7 +193,12 @@ describe('core: filter 判定', () => {
     expect(evaluateMessageEvent(dm)).toMatchObject({ action: 'forward', reason: 'dm' });
 
     const mention = makeEvent({ message: { mentionsSelf: true } });
-    expect(evaluateMessageEvent(mention)).toMatchObject({ action: 'forward', reason: 'mention' });
+    // Phase 3 既定: サーバーメンションはオプトイン制のため、allowedGuildIds 未指定時は履歴保存のみ
+    expect(evaluateMessageEvent(mention)).toMatchObject({ action: 'store_only', reason: null });
+    expect(evaluateMessageEvent(mention, { allowedGuildIds: ['g-1'] })).toMatchObject({
+      action: 'forward',
+      reason: 'mention',
+    });
 
     const allowed = makeEvent({ channel: { id: 'ch-vip', name: 'vip' } });
     expect(evaluateMessageEvent(allowed, { allowedChannelIds: ['ch-vip'] })).toMatchObject({
@@ -232,7 +237,9 @@ describe('core: filter 判定', () => {
     });
 
     const replyToSelf = makeEvent({ message: { mentionsSelf: false, repliedToUserId: 'owner-99' } });
-    expect(evaluateMessageEvent(replyToSelf, { selfUserIds: ['owner-99'] })).toMatchObject({
+    expect(
+      evaluateMessageEvent(replyToSelf, { selfUserIds: ['owner-99'], allowedGuildIds: ['g-1'] }),
+    ).toMatchObject({
       action: 'forward',
       reason: 'mention',
     });

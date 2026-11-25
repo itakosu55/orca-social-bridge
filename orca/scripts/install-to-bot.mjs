@@ -16,7 +16,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '../..');
 
 export const DEFAULT_WEBHOOK_ON_RULE =
-  'webhook.call where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext';
+  'webhook.call where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,body.scope,body.reason,body.guild.name,body.channel.name,body.messages,body.recentContext,body.timing';
 
 function printUsage() {
   console.log(`使い方:

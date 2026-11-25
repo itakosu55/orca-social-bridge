@@ -123,6 +123,21 @@
       </div>
     </section>
 
+    <section class="card" aria-labelledby="spaces-heading">
+      <details id="spaces-details" class="spaces-details">
+        <summary id="spaces-heading" class="spaces-summary">
+          <span>観測済みサーバー一覧（Guild ID 確認）</span>
+          <span id="spaces-count" class="count-pill">0 件</span>
+        </summary>
+        <p class="hint">
+          サーバーメンション通知をオプトインしたい場合、以下の Guild ID をコピーして <code>filters.local.json</code> の <code>mentions.allowedGuilds</code> または <code>.env</code> の <code>ALLOWED_GUILD_IDS</code> へ設定してください。
+        </p>
+        <ul id="spaces-list" class="spaces-list">
+          <li class="empty-text">まだサーバー情報は観測されていません。</li>
+        </ul>
+      </details>
+    </section>
+
     <section class="card" aria-labelledby="messages-heading">
       <div class="section-header">
         <h2 id="messages-heading">抽出メッセージ</h2>
