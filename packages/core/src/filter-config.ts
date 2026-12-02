@@ -25,7 +25,14 @@ export interface FiltersFileSchema {
     enabled?: boolean;
     guildMode?: MentionGuildMode;
     includeReplies?: boolean;
+    includeEveryone?: boolean;
     allowedGuilds?: RawIdEntry[];
+    roles?: {
+      enabled?: boolean;
+      peerCancelEnabled?: boolean;
+      excludeRoleIds?: RawIdEntry[];
+      noPeerCancelRoleIds?: RawIdEntry[];
+    };
   };
   allowedChannels?: RawIdEntry[];
   exclude?: {
@@ -63,7 +70,7 @@ const VALID_CANCEL_SCOPES = new Set<ReactionCancelScope>([
   'message_only',
   'conversation',
 ]);
-const VALID_REASONS = new Set<ForwardReason>(['dm', 'mention', 'allowed_channel']);
+const VALID_REASONS = new Set<ForwardReason>(['dm', 'mention', 'role_mention', 'allowed_channel']);
 
 function assertPlainObject(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -175,8 +182,28 @@ export function parseFiltersObject(raw: unknown): ParsedFiltersFile {
     }
     const includeReplies = parseOptionalBool(mentions.includeReplies, 'mentions.includeReplies');
     if (includeReplies !== undefined) filter.includeMentionReplies = includeReplies;
+    const includeEveryone = parseOptionalBool(mentions.includeEveryone, 'mentions.includeEveryone');
+    if (includeEveryone !== undefined) filter.includeEveryoneMentions = includeEveryone;
     const allowedGuilds = parseIdEntryList(mentions.allowedGuilds, 'mentions.allowedGuilds');
     if (allowedGuilds !== undefined) filter.allowedGuildIds = allowedGuilds;
+
+    if (mentions.roles !== undefined) {
+      const roles = assertPlainObject(mentions.roles, 'mentions.roles');
+      const roleEnabled = parseOptionalBool(roles.enabled, 'mentions.roles.enabled');
+      if (roleEnabled !== undefined) filter.includeRoleMentions = roleEnabled;
+      const peerCancelEnabled = parseOptionalBool(
+        roles.peerCancelEnabled,
+        'mentions.roles.peerCancelEnabled',
+      );
+      if (peerCancelEnabled !== undefined) filter.roleMentionPeerCancel = peerCancelEnabled;
+      const excludeRoleIds = parseIdEntryList(roles.excludeRoleIds, 'mentions.roles.excludeRoleIds');
+      if (excludeRoleIds !== undefined) filter.excludeRoleIds = excludeRoleIds;
+      const noPeerCancelRoleIds = parseIdEntryList(
+        roles.noPeerCancelRoleIds,
+        'mentions.roles.noPeerCancelRoleIds',
+      );
+      if (noPeerCancelRoleIds !== undefined) filter.noPeerCancelRoleIds = noPeerCancelRoleIds;
+    }
   }
 
   const allowedChannels = parseIdEntryList(root.allowedChannels, 'allowedChannels');

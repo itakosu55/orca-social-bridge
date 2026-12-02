@@ -10,9 +10,9 @@
    ▼
 [apps/browser-extension (Chrome MV3 拡張)]
    ├─ @orca-social-bridge/adapter-discord-cdp
-   │    ・v9 zlib-stream / REST / READY・RESUMED (selfUserId・Guild・DM・Group DM・オンラインセッション)
-   │    ・MESSAGE_UPDATE (部分更新保護) / MESSAGE_DELETE / MESSAGE_DELETE_BULK
-   │    ・反応シグナル受動抽出: MESSAGE_REACTION_ADD (member等PII非参照) / THREAD_CREATE (newly_created=true)
+   │    ・v9 zlib-stream / REST / READY・READY_SUPPLEMENTAL・RESUMED (selfUserId・Guild・DM・Group DM・自己所属ロール・ロールカタログ)
+   │    ・MESSAGE_UPDATE (部分更新保護) / MESSAGE_DELETE / MESSAGE_DELETE_BULK / GUILD_MEMBER_UPDATE / GUILD_ROLE_*
+   │    ・反応シグナル受動抽出: MESSAGE_REACTION_ADD (member.rolesのみ自己限定補完・PII非参照) / THREAD_CREATE (newly_created=true)
    │    ・REST GET クエリ(before/after/around/limit) カバレッジ観測 + /messages/search 受動取込
    │    ・replyTo / message_snapshots -> forwards[] (sourceJumpUrl) / attachments メタ抽出
    └─ @orca-social-bridge/extension-core
@@ -21,11 +21,12 @@
    ▼  POST http://127.0.0.1:48731/v1/events
 [packages/bridge-daemon (ローカル常駐ブリッジ: 127.0.0.1 固定)]
    ├─ @orca-social-bridge/core
-   │    ・ホワイトリスト検証 (parseNormalizedMessageEvent / parseNormalizedActivityEvent 等)
-   │    ・SQLite + FTS5 ストア (SqliteHistoryStore: node:sqlite / WAL / owner_activities / カバレッジ管理)
+   │    ・ホワイトリスト検証 (parseNormalizedMessageEvent / parseSelfRoleUpdateEvent / parseMemberRoleUpdateEvent 等)
+   │    ・SQLite + FTS5 ストア (SqliteHistoryStore: node:sqlite / WAL / owner_activities / self_guild_roles / space_roles)
+   │    ・RAM 限定 LRU+TTL 揮発キャッシュ (VolatileMemberRoleCache: 第三者ロール一時照合専用・非永続)
    │    ・Phase 1 history.json -> bridge.sqlite 初回自動移行 (migrateLegacyHistoryJsonToSqlite)
-   │    ・フィルタ判定 (DM・Group DM / オプトイン許可サーバーメンション / allowedChannels / Bot既定除外)
-   │    ・30 分未反応 Sliding Window & 反応キャンセル & スリープ/再起動猶予 & SQLite再検証 (PendingTracker)
+   │    ・フィルタ判定 (DM・Group DM / オプトイン許可サーバーの個人宛て＆ロール宛てメンション / allowedChannels / Bot既定除外)
+   │    ・30 分未反応 Sliding Window & オーナー反応・同ロール他メンバー対応キャンセル & スリープ/再起動猶予 & SQLite再検証 (PendingTracker)
    └─ @orca-social-bridge/orca-sink
         ・Webhook クライアント (timing メタ付与・Standard Webhooks HMAC-SHA256 署名・指数バックオフリトライ)
         ・読み取り専用 MCP サーバー (WAL PRAGMA query_only=ON 直接読取:
@@ -99,11 +100,11 @@ Orca の `where=` / `subject-from=` / `pick=` でそのまま参照しやすい�
 | `source` | `"browser-cdp"` |
 | `conversationKey` | `"discord:channel:<channelId>"`（`subject-from=` 用キー） |
 | `scope` | `"dm" \| "guild" \| "group" \| "unknown"` |
-| `reason` | `"dm" \| "mention" \| "allowed_channel"` |
+| `reason` | `"dm" \| "mention" \| "role_mention" \| "allowed_channel"` |
 | `guild` | `{ id, name }` または `null` |
 | `channel` | `{ id, name }` |
 | `note` | 外部テキストを信頼できないデータとして扱うための注意書き |
-| `messages` | 待機期間でまとまった今回の未反応メッセージ配列（`forwards`, `attachments` メタ含む） |
+| `messages` | 待機期間でまとまった今回の未反応メッセージ配列（`forwards`, `attachments`, `triggerReason`, `matchedRoleIds`, `matchedRoleNames`, `peerCancelable` 含む） |
 | `recentContext` | ローカル履歴ストアから抽出した発火時点の直近メッセージ（件数・文字数上限付き） |
 | `capabilities` | `{ canAutoReply: false, canDraftInBrowser: false }` |
 | `timing` | 任意（Phase 3）。`{ firstUnrepliedAt, lastMessageAt, dispatchedAt, unrepliedMinutes, delayMs, wasRestoredAfterRestart }` |
@@ -122,8 +123,10 @@ Orca の `where=` / `subject-from=` / `pick=` でそのまま参照しやすい�
    - URL 表示・保存時は `sanitizeUrl()` で userinfo および機密クエリパラメータを `[REDACTED]` 化します。
 3. **ローカルブリッジの最小公開面**:
    - `bridge-daemon` は `127.0.0.1` のみにバインドし、`HOST` にそれ以外を指定した場合は起動エラーとします。
-   - `POST /v1/events`、`GET /v1/conversations`、`GET /v1/spaces`、`GET /v1/pending`、`GET /v1/messages`、`GET /v1/search`、`GET /v1/coverage` はすべてタイミングセーフな `Authorization: Bearer <BRIDGE_TOKEN>` 認証を必須とします。
-   - 反応イベント（`MESSAGE_REACTION_ADD` / `THREAD_CREATE`）はアダプタ側で `d.member` 等の PII を一切読まず、非自己イベントは `bridge-daemon` 側で DB 保存もログ出力もせず即破棄し、オーナー自身の反応のみ `owner_activities` に記録します。
+   - `POST /v1/events`、`GET /v1/conversations`、`GET /v1/spaces`、`GET /v1/roles`、`GET /v1/pending`、`GET /v1/messages`、`GET /v1/search`、`GET /v1/coverage` はすべてタイミングセーフな `Authorization: Bearer <BRIDGE_TOKEN>` 認証を必須とします。
+   - 反応イベント（`MESSAGE_REACTION_ADD` / `THREAD_CREATE`）はアダプタ側で `nick` / `avatar` / `email` 等の PII を一切読まず、非自己リアクションは即破棄してオーナー自身の反応のみ `owner_activities` に記録します。
+   - 自分の所属ロール（`self_guild_roles`）は `READY` / `READY_SUPPLEMENTAL` / `GUILD_CREATE` / `GUILD_MEMBER_UPDATE` / 自分の `MESSAGE_CREATE`・`MESSAGE_REACTION_ADD` から受動観測のみで収集します（大規模サーバーで `READY` に自分エントリが含まれない場合は、そのサーバーで 1 回リアクションまたは発言すると即取得されます）。
+   - 第三者の `authorRoleIds`（`d.member.roles`）および `memberRoles` は `bridge-daemon` の RAM 上の `VolatileMemberRoleCache`（上限 2,000 件・TTL 6 時間）でのみ一時照合し、SQLite・`pending.json`・`PassiveCdpSnapshot.messages`・ログへは一切保存・出力しません。
    - SQLite ストア（`data/bridge.sqlite`）は `bridge-daemon` が WAL モードで書き込み、`mcp-cli` は `PRAGMA query_only = ON` で読み取り専用アクセスします。オンラインセッション管理に使う `session_id` はローカル生成 UUID であり、Discord の `d.session_id` は一切保存しません。
 4. **Standard Webhooks 署名による配送真正性検証（任意・設定時有効）**:
    - `.env` に `ORCA_WEBHOOK_SECRET`（Orca UI の Automation 設定で生成・コピーした `whsec_...` 等）を設定すると、Node 標準の `node:crypto` のみで Standard Webhooks 仕様に準拠した 3 ヘッダ（`webhook-id`, `webhook-timestamp`, `webhook-signature`）を自動付与します。

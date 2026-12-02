@@ -55,6 +55,16 @@ export interface FilterConfig {
   includeMentionReplies: boolean;
   /** mentionGuildMode='allowlist' 時にメンション通知を許可するサーバー ID 一覧 */
   allowedGuildIds: readonly string[];
+  /** オプトイン済みサーバー内の自分所属ロール宛てメンションを転送するか（既定: true） */
+  includeRoleMentions: boolean;
+  /** ロール宛てメンション待機中に同ロール他メンバーが対応したらキャンセルするか（既定: true） */
+  roleMentionPeerCancel: boolean;
+  /** 自分が所属していても通知対象外とするロール ID 一覧 */
+  excludeRoleIds: readonly string[];
+  /** 同ロール他メンバーの対応があってもキャンセルしないロール ID 一覧 */
+  noPeerCancelRoleIds: readonly string[];
+  /** @everyone / @here メンションを通知対象に含めるか（既定: false） */
+  includeEveryoneMentions: boolean;
   /** 明示的に通知対象へ含めるチャンネル ID / conversationKey 一覧 */
   allowedChannelIds: readonly string[];
   /** 通知から強制除外するサーバー ID 一覧（常に許可より優先） */
@@ -79,6 +89,11 @@ export const DEFAULT_FILTER_CONFIG: FilterConfig = {
   mentionGuildMode: 'allowlist',
   includeMentionReplies: true,
   allowedGuildIds: [],
+  includeRoleMentions: true,
+  roleMentionPeerCancel: true,
+  excludeRoleIds: [],
+  noPeerCancelRoleIds: [],
+  includeEveryoneMentions: false,
   allowedChannelIds: [],
   excludeGuildIds: [],
   excludeChannelIds: [],
@@ -92,6 +107,13 @@ export interface FilterDecision {
   action: 'forward' | 'cancel_pending' | 'store_only';
   reason: ForwardReason | null;
   detail: string;
+  matchedRoleIds?: string[];
+  peerCancelable?: boolean;
+}
+
+export interface EvaluateMessageRuntimeContext {
+  /** 受動観測済み（＋SQLite 永続化済み）のサーバー別オーナー所属ロール ID 一覧 */
+  selfRolesByGuild?: Readonly<Record<string, readonly string[]>>;
 }
 
 /**
@@ -211,6 +233,7 @@ export function resolveDelayMs(
 export function evaluateMessageEvent(
   event: NormalizedMessageEvent,
   config: Partial<FilterConfig> = {},
+  runtimeCtx?: EvaluateMessageRuntimeContext,
 ): FilterDecision {
   const effective: FilterConfig = {
     ...DEFAULT_FILTER_CONFIG,
@@ -279,32 +302,84 @@ export function evaluateMessageEvent(
       action: 'forward',
       reason: 'dm',
       detail: event.scope === 'group' ? 'グループ DM のリアルタイム新着メッセージ' : 'DM のリアルタイム新着メッセージ',
+      peerCancelable: false,
     };
   }
 
-  // 6. サーバーメンション・自分への返信（既定は allowlist オプトイン）
+  // 6. サーバーメンション・自分への返信・ロール宛てメンション（既定は allowlist オプトイン）
+  const guildAllowed =
+    event.scope === 'guild'
+      ? effective.mentionGuildMode === 'all' ||
+        Boolean(event.guild?.id && effective.allowedGuildIds.includes(event.guild.id))
+      : event.scope === 'unknown' && effective.mentionGuildMode === 'all';
+
+  // 6a. 個人宛てメンション・自分への直接返信（常にロール宛てより最優先）
   if (
     effective.includeMentions &&
+    guildAllowed &&
     resolveMentionsSelf(event, effective.selfUserIds, effective.includeMentionReplies)
   ) {
-    if (event.scope === 'guild') {
-      const guildAllowed =
-        effective.mentionGuildMode === 'all' ||
-        Boolean(event.guild?.id && effective.allowedGuildIds.includes(event.guild.id));
-      if (guildAllowed) {
-        return {
-          action: 'forward',
-          reason: 'mention',
-          detail: '許可サーバーでの自分宛てメンションまたは返信',
-        };
+    return {
+      action: 'forward',
+      reason: 'mention',
+      detail: event.scope === 'guild' ? '許可サーバーでの自分宛てメンションまたは返信' : '自分宛てメンションまたは返信',
+      peerCancelable: false,
+    };
+  }
+
+  // 6b. ロール宛てメンション（オプトイン済みサーバー内の観測済み自分所属ロールのみ）
+  if (
+    effective.includeMentions &&
+    effective.includeRoleMentions &&
+    guildAllowed &&
+    event.guild?.id &&
+    Array.isArray(event.message.mentionedRoleIds) &&
+    event.message.mentionedRoleIds.length > 0
+  ) {
+    const guildId = event.guild.id;
+    const observedSelfRoles = runtimeCtx?.selfRolesByGuild?.[guildId] ?? [];
+    const excludeSet = new Set(effective.excludeRoleIds);
+    const effectiveSelfRoleSet = new Set<string>();
+    for (const rid of observedSelfRoles) {
+      if (rid && rid !== guildId && !excludeSet.has(rid)) {
+        effectiveSelfRoleSet.add(rid);
       }
-    } else if (event.scope === 'unknown' && effective.mentionGuildMode === 'all') {
+    }
+
+    const matchedRoleIds: string[] = [];
+    for (const rid of event.message.mentionedRoleIds) {
+      if (effectiveSelfRoleSet.has(rid) && !matchedRoleIds.includes(rid)) {
+        matchedRoleIds.push(rid);
+      }
+    }
+
+    if (matchedRoleIds.length > 0) {
+      const noPeerCancelSet = new Set(effective.noPeerCancelRoleIds);
+      const hasNoPeerCancelRole = matchedRoleIds.some((rid) => noPeerCancelSet.has(rid));
+      const peerCancelable = effective.roleMentionPeerCancel && !hasNoPeerCancelRole;
       return {
         action: 'forward',
-        reason: 'mention',
-        detail: '自分宛てメンションまたは返信',
+        reason: 'role_mention',
+        detail: '許可サーバーでの自分所属ロール宛てメンション',
+        matchedRoleIds,
+        peerCancelable,
       };
     }
+  }
+
+  // 6c. @everyone / @here（既定 OFF、ロール宛てとは完全別枠）
+  if (
+    effective.includeMentions &&
+    effective.includeEveryoneMentions &&
+    guildAllowed &&
+    event.message.mentionsEveryone === true
+  ) {
+    return {
+      action: 'forward',
+      reason: 'mention',
+      detail: '許可サーバーでの @everyone / @here メンション',
+      peerCancelable: false,
+    };
   }
 
   // 7. 明示許可リストチャンネル（サーバー全体がオプトイン外でも通過）
@@ -313,6 +388,7 @@ export function evaluateMessageEvent(
       action: 'forward',
       reason: 'allowed_channel',
       detail: '明示指定チャンネル（allowedChannels）のリアルタイム新着メッセージ',
+      peerCancelable: false,
     };
   }
 

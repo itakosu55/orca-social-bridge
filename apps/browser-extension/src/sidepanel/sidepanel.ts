@@ -1,7 +1,7 @@
 // Side Panel UI ロジック
 // 規約: 生の HTML 文字列代入は一切使用せず、document.createElement + textContent のみで安全に描画する。
 
-import type { AttachmentMeta } from '@orca-social-bridge/core';
+import type { AttachmentMeta, SafeRoleDirectoryItem } from '@orca-social-bridge/core';
 import type {
   DiscordCapturedMessage,
   PassiveCdpSnapshot,
@@ -280,12 +280,15 @@ function renderState(state?: PassiveCdpSnapshot): void {
   statRestMessagesEl.textContent = String(s.restMessagesExtracted);
 
   renderSockets(state.sockets);
-  renderSpaces(state.guilds);
-  renderMessages(state.messages);
+  renderSpaces(state.guilds, state.selfRolesByGuild);
+  renderMessages(state.messages, state.selfRolesByGuild, state.roles);
   renderDiagnostics(state.diagnostics);
 }
 
-function renderSpaces(guilds: Record<string, SafeGuildInfo>): void {
+function renderSpaces(
+  guilds: Record<string, SafeGuildInfo>,
+  selfRolesByGuild: Record<string, string[]> = {},
+): void {
   const entries = Object.values(guilds ?? {}).sort((a, b) =>
     (a.name ?? a.id).localeCompare(b.name ?? b.id, 'ja'),
   );
@@ -314,7 +317,8 @@ function renderSpaces(guilds: Record<string, SafeGuildInfo>): void {
 
     const idCode = document.createElement('code');
     idCode.className = 'space-id';
-    idCode.textContent = g.id;
+    const selfCount = Array.isArray(selfRolesByGuild?.[g.id]) ? selfRolesByGuild[g.id]!.length : 0;
+    idCode.textContent = `${g.id} (自ロール: ${selfCount}件)`;
     infoDiv.appendChild(idCode);
 
     li.appendChild(infoDiv);
@@ -384,7 +388,11 @@ function renderSockets(sockets: SocketMeta[]): void {
   }
 }
 
-function renderMessages(messages: DiscordCapturedMessage[]): void {
+function renderMessages(
+  messages: DiscordCapturedMessage[],
+  selfRolesByGuild: Record<string, string[]> = {},
+  roles: Record<string, SafeRoleDirectoryItem> = {},
+): void {
   const sourceFilter = sourceFilterEl.value;
   const keyword = textFilterEl.value.trim().toLowerCase();
 
@@ -452,6 +460,20 @@ function renderMessages(messages: DiscordCapturedMessage[]): void {
       mentionTag.className = 'tag tag-mention';
       mentionTag.textContent = '@自分';
       header.appendChild(mentionTag);
+    }
+    if (msg.guildId && Array.isArray(msg.mentionedRoleIds) && msg.mentionedRoleIds.length > 0) {
+      const myRoles = selfRolesByGuild?.[msg.guildId] ?? [];
+      const matchedRoles = msg.mentionedRoleIds.filter((rid) => myRoles.includes(rid));
+      if (matchedRoles.length > 0) {
+        const roleLabels = matchedRoles.map((rid) => {
+          const info = roles?.[`${msg.guildId}:${rid}`];
+          return info?.name ? `@${info.name}` : `@ロール(${rid})`;
+        });
+        const roleTag = document.createElement('span');
+        roleTag.className = 'tag tag-mention';
+        roleTag.textContent = roleLabels.join(', ');
+        header.appendChild(roleTag);
+      }
     }
     if (msg.editedTimestamp) {
       const editTag = document.createElement('span');

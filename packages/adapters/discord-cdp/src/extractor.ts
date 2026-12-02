@@ -7,6 +7,8 @@ import {
   safeTruncate,
   sanitizeAttachmentMeta,
   sanitizeEmbedSummaries,
+  sanitizeSafeRoleIds,
+  sanitizeSafeRoleName,
   sanitizeUrl,
   type AttachmentMeta,
   type ForwardEmbedSummary,
@@ -15,6 +17,7 @@ import {
   type MessagePresentFields,
   type MessageReferenceType,
   type MessageReplyRef,
+  type SafeRoleDirectoryItem,
 } from '@orca-social-bridge/core';
 
 const DISCORD_API_HOSTS = new Set([
@@ -88,6 +91,10 @@ export interface DiscordCapturedMessage {
   isSelf: boolean;
   mentionsSelf: boolean;
   mentionedUserIds: string[];
+  mentionedRoleIds: string[];
+  mentionsEveryone: boolean;
+  /** 一過性: WS MESSAGE_CREATE/UPDATE の d.member.roles のみ（スナップショット・SQLite には保存しない） */
+  authorRoleIds?: string[];
   repliedToUserId: string | null;
   content: string;
   forwards: ForwardSnapshot[];
@@ -156,6 +163,26 @@ export interface DiscordCapturedActivity {
   occurredAt: string;
 }
 
+export interface ExtractedSelfRoleUpdate {
+  guildId: string;
+  roleIds: string[];
+  updatedAt: string;
+}
+
+export interface ExtractedSupplementalSelfRoleUpdate {
+  guildIndex: number;
+  roleIds: string[];
+  updatedAt: string;
+}
+
+export interface ExtractedMemberRoleUpdate {
+  guildId: string;
+  userId: string;
+  isBot: boolean;
+  roleIds: string[];
+  updatedAt: string;
+}
+
 export interface GatewayExtractionResult {
   op: number | null;
   eventType: string | null;
@@ -171,6 +198,17 @@ export interface GatewayExtractionResult {
   sessionSignal: GatewaySessionSignal | null;
   guilds: SafeGuildInfo[];
   channels: SafeChannelInfo[];
+  /** 非 PII ロールカタログ（id, guildId, name のみ） */
+  roles: SafeRoleDirectoryItem[];
+  deletedRoles: Array<{ guildId: string; roleId: string }>;
+  /** READY_SUPPLEMENTAL.merged_members のインデックス紐付け用 */
+  readyGuildOrder?: string[];
+  /** オーナー自身のサーバー別所属ロール更新（PII 非参照） */
+  selfRoleUpdates: ExtractedSelfRoleUpdate[];
+  /** READY_SUPPLEMENTAL 由来の未解決インデックス自己ロール更新 */
+  supplementalSelfRoleUpdates: ExtractedSupplementalSelfRoleUpdate[];
+  /** 第三者メンバーのロール更新（GUILD_MEMBER_UPDATE・揮発キャッシュ用・PII 非参照） */
+  memberRoleUpdates: ExtractedMemberRoleUpdate[];
   dmCandidateChannelIds: string[];
   summaryNote: string | null;
 }
@@ -417,10 +455,65 @@ function extractSafeChannelInfo(
   };
 }
 
+function extractSafeRoleCatalog(
+  rawRoles: unknown,
+  guildId: string,
+  rolesOut: SafeRoleDirectoryItem[],
+): void {
+  if (!Array.isArray(rawRoles) || !isSnowflakeId(guildId)) return;
+  for (const item of rawRoles) {
+    if (!item || typeof item !== 'object') continue;
+    const ro = item as Record<string, unknown>;
+    const id = nonEmptyString(ro.id);
+    if (!id || !isSnowflakeId(id) || id === guildId) continue;
+    const name = sanitizeSafeRoleName(ro.name, 80);
+    if (!name || name === '@everyone') continue;
+    rolesOut.push({ id, guildId, name });
+  }
+}
+
+function findSelfRolesInMemberArray(
+  rawMembers: unknown,
+  selfUserId: string,
+  guildId: string | null,
+): string[] | null {
+  if (!Array.isArray(rawMembers)) return null;
+  for (const m of rawMembers) {
+    if (!m || typeof m !== 'object') continue;
+    const mo = m as Record<string, unknown>;
+    const userObj = mo.user && typeof mo.user === 'object' ? (mo.user as Record<string, unknown>) : null;
+    const uid = nonEmptyString(mo.user_id) ?? nonEmptyString(userObj?.id);
+    if (uid === selfUserId && Array.isArray(mo.roles)) {
+      return sanitizeSafeRoleIds(mo.roles, guildId);
+    }
+  }
+  return null;
+}
+
+function findSelfRolesInMergedMemberEntry(
+  entry: unknown,
+  selfUserId: string,
+  guildId: string | null,
+): string[] | null {
+  if (Array.isArray(entry)) {
+    return findSelfRolesInMemberArray(entry, selfUserId, guildId);
+  }
+  if (entry && typeof entry === 'object') {
+    const mo = entry as Record<string, unknown>;
+    const userObj = mo.user && typeof mo.user === 'object' ? (mo.user as Record<string, unknown>) : null;
+    const uid = nonEmptyString(mo.user_id) ?? nonEmptyString(userObj?.id);
+    if (uid === selfUserId && Array.isArray(mo.roles)) {
+      return sanitizeSafeRoleIds(mo.roles, guildId);
+    }
+  }
+  return null;
+}
+
 function collectGuildAndNestedChannels(
   rawGuild: unknown,
   guildsOut: SafeGuildInfo[],
   channelsOut: SafeChannelInfo[],
+  rolesOut?: SafeRoleDirectoryItem[],
 ): void {
   const guildInfo = extractSafeGuildInfo(rawGuild);
   if (!guildInfo) return;
@@ -438,6 +531,9 @@ function collectGuildAndNestedChannels(
       const info = extractSafeChannelInfo(th, { fallbackGuildId: guildInfo.id });
       if (info) channelsOut.push(info);
     }
+  }
+  if (rolesOut && Array.isArray(obj.roles)) {
+    extractSafeRoleCatalog(obj.roles, guildInfo.id, rolesOut);
   }
 }
 
@@ -702,6 +798,18 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
 
   const rawContent = hasContent ? (obj.content as string) : '';
   const mentionedUserIds = extractMentionedUserIds(obj, rawContent);
+  // 誤検知（コードブロック内 <@&id> 等）を防ぐため、Discord が確定させた mention_roles のみ参照する
+  const mentionedRoleIds = sanitizeSafeRoleIds(obj.mention_roles, guildId);
+  const mentionsEveryone = Boolean(obj.mention_everyone);
+
+  let authorRoleIds: string[] | undefined;
+  if (meta.source === 'WS' && guildId && obj.member && typeof obj.member === 'object') {
+    const rawMember = obj.member as Record<string, unknown>;
+    if (Array.isArray(rawMember.roles)) {
+      // PII（nick / avatar / user.email 等）は一切参照せず roles 配列のみ抽出
+      authorRoleIds = sanitizeSafeRoleIds(rawMember.roles, guildId);
+    }
+  }
 
   const { referenceType, replyTo, repliedToUserId } = extractReplyReference(obj, {
     channelId,
@@ -735,6 +843,9 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
     isSelf,
     mentionsSelf,
     mentionedUserIds,
+    mentionedRoleIds,
+    mentionsEveryone,
+    ...(authorRoleIds !== undefined ? { authorRoleIds } : {}),
     repliedToUserId,
     content,
     forwards,
@@ -802,6 +913,11 @@ export function extractFromGatewayPayload(
   const capturedAt = meta.capturedAt ?? new Date().toISOString();
   const guilds: SafeGuildInfo[] = [];
   const channels: SafeChannelInfo[] = [];
+  const roles: SafeRoleDirectoryItem[] = [];
+  const deletedRoles: Array<{ guildId: string; roleId: string }> = [];
+  const selfRoleUpdates: ExtractedSelfRoleUpdate[] = [];
+  const supplementalSelfRoleUpdates: ExtractedSupplementalSelfRoleUpdate[] = [];
+  const memberRoleUpdates: ExtractedMemberRoleUpdate[] = [];
   const dmCandidateChannelIds: string[] = [];
 
   const empty: GatewayExtractionResult = {
@@ -816,6 +932,11 @@ export function extractFromGatewayPayload(
     sessionSignal: null,
     guilds,
     channels,
+    roles,
+    deletedRoles,
+    selfRoleUpdates,
+    supplementalSelfRoleUpdates,
+    memberRoleUpdates,
     dmCandidateChannelIds,
     summaryNote: null,
   };
@@ -842,6 +963,11 @@ export function extractFromGatewayPayload(
     sessionSignal: null,
     guilds,
     channels,
+    roles,
+    deletedRoles,
+    selfRoleUpdates,
+    supplementalSelfRoleUpdates,
+    memberRoleUpdates,
     dmCandidateChannelIds,
     summaryNote: null,
     ...partial,
@@ -886,6 +1012,15 @@ export function extractFromGatewayPayload(
         scope: msg.scope,
       });
       if (refStub) referencedMessages.push(refStub);
+
+      // 経路 5: 自分の MESSAGE_CREATE に付属する member.roles で自己ロールを補完
+      if (eventType === 'MESSAGE_CREATE' && msg.isSelf && msg.guildId && Array.isArray(msg.authorRoleIds)) {
+        selfRoleUpdates.push({
+          guildId: msg.guildId,
+          roleIds: msg.authorRoleIds,
+          updatedAt: capturedAt,
+        });
+      }
     }
 
     return buildResult({
@@ -897,7 +1032,8 @@ export function extractFromGatewayPayload(
     });
   }
 
-  // MESSAGE_REACTION_ADD: user_id, channel_id, message_id, guild_id, emoji.name のみ最小抽出（member 配下は絶対非参照）
+  // MESSAGE_REACTION_ADD: user_id, channel_id, message_id, guild_id, emoji.name のみ最小抽出
+  // ※ 大規模サーバー補完のため、自分のリアクションに限り member.roles (Snowflake 配列のみ) を selfRoleUpdates へ抽出し、activities や PII には混ぜない
   if (op === 0 && eventType === 'MESSAGE_REACTION_ADD' && data && typeof data === 'object') {
     const reactObj = data as Record<string, unknown>;
     const actorId = nonEmptyString(reactObj.user_id);
@@ -911,6 +1047,18 @@ export function extractFromGatewayPayload(
     const rawEmojiName = typeof rawEmoji?.name === 'string' && rawEmoji.name.trim() ? rawEmoji.name.trim() : null;
     const emojiName = rawEmojiName ? safeTruncate(rawEmojiName, 64) : null;
 
+    const isSelfActor = Boolean(meta.selfUserId && actorId && actorId === meta.selfUserId);
+    if (isSelfActor && guildId && reactObj.member && typeof reactObj.member === 'object') {
+      const memberRoles = (reactObj.member as Record<string, unknown>).roles;
+      if (Array.isArray(memberRoles)) {
+        selfRoleUpdates.push({
+          guildId,
+          roleIds: sanitizeSafeRoleIds(memberRoles, guildId),
+          updatedAt: capturedAt,
+        });
+      }
+    }
+
     const activities: DiscordCapturedActivity[] = [];
     if (actorId && channelId && targetMessageId) {
       activities.push({
@@ -920,7 +1068,7 @@ export function extractFromGatewayPayload(
         targetMessageId,
         threadId: null,
         actorId,
-        isSelf: Boolean(meta.selfUserId && actorId === meta.selfUserId),
+        isSelf: isSelfActor,
         emojiName,
         occurredAt: capturedAt,
       });
@@ -960,7 +1108,7 @@ export function extractFromGatewayPayload(
     });
   }
 
-  // READY: d.user.id（PII 非保持）と Guild/Channel/Thread/private_channels マップのみ安全に抽出
+  // READY: d.user.id（PII 非保持）と Guild/Channel/Thread/private_channels/Role/自己ロールのみ安全に抽出
   if (op === 0 && eventType === 'READY' && data && typeof data === 'object') {
     const readyData = data as Record<string, unknown>;
     const rawUser =
@@ -969,12 +1117,37 @@ export function extractFromGatewayPayload(
         : null;
     // ユーザーIDのみを受動取得（email / phone / global_name / session_id 等は一切取得しない）
     const selfUserId = nonEmptyString(rawUser?.id);
+    const effectiveSelfId = selfUserId ?? meta.selfUserId ?? null;
 
     const rawGuilds = Array.isArray(readyData.guilds) ? readyData.guilds : [];
+    const rawMergedMembers = Array.isArray(readyData.merged_members) ? readyData.merged_members : [];
     const rawPrivateChannels = Array.isArray(readyData.private_channels) ? readyData.private_channels : [];
+    const readyGuildOrder: string[] = [];
 
-    for (const g of rawGuilds) {
-      collectGuildAndNestedChannels(g, guilds, channels);
+    for (let i = 0; i < rawGuilds.length; i += 1) {
+      const g = rawGuilds[i];
+      collectGuildAndNestedChannels(g, guilds, channels, roles);
+      const gInfo = extractSafeGuildInfo(g);
+      readyGuildOrder.push(gInfo?.id ?? '');
+
+      if (effectiveSelfId && gInfo?.id) {
+        const gObj = g && typeof g === 'object' ? (g as Record<string, unknown>) : null;
+        const fromMerged =
+          i < rawMergedMembers.length
+            ? findSelfRolesInMergedMemberEntry(rawMergedMembers[i], effectiveSelfId, gInfo.id)
+            : null;
+        const fromMembers =
+          fromMerged !== null
+            ? fromMerged
+            : findSelfRolesInMemberArray(gObj?.members, effectiveSelfId, gInfo.id);
+        if (fromMembers !== null) {
+          selfRoleUpdates.push({
+            guildId: gInfo.id,
+            roleIds: fromMembers,
+            updatedAt: capturedAt,
+          });
+        }
+      }
     }
     for (const pc of rawPrivateChannels) {
       const info = extractSafeChannelInfo(pc, { forcedScope: 'dm' });
@@ -983,6 +1156,7 @@ export function extractFromGatewayPayload(
 
     return buildResult({
       selfUserId,
+      readyGuildOrder,
       sessionSignal: { kind: 'ready', at: capturedAt },
       summaryNote: `Gateway READY 受信 (guilds=${rawGuilds.length}, private_channels=${rawPrivateChannels.length}${selfUserId ? ', selfUserId取得済' : ''})`,
     });
@@ -998,14 +1172,109 @@ export function extractFromGatewayPayload(
   if (op === 0 && eventType === 'READY_SUPPLEMENTAL' && data && typeof data === 'object') {
     const suppData = data as Record<string, unknown>;
     const rawGuilds = Array.isArray(suppData.guilds) ? suppData.guilds : [];
-    for (const g of rawGuilds) {
-      collectGuildAndNestedChannels(g, guilds, channels);
+    const rawMergedMembers = Array.isArray(suppData.merged_members) ? suppData.merged_members : [];
+    const effectiveSelfId = meta.selfUserId ?? null;
+
+    for (let i = 0; i < rawGuilds.length; i += 1) {
+      collectGuildAndNestedChannels(rawGuilds[i], guilds, channels, roles);
+    }
+
+    if (effectiveSelfId && rawMergedMembers.length > 0) {
+      for (let i = 0; i < rawMergedMembers.length; i += 1) {
+        const inlineGuild = i < rawGuilds.length ? extractSafeGuildInfo(rawGuilds[i]) : null;
+        if (inlineGuild?.id) {
+          const found = findSelfRolesInMergedMemberEntry(rawMergedMembers[i], effectiveSelfId, inlineGuild.id);
+          if (found !== null) {
+            selfRoleUpdates.push({
+              guildId: inlineGuild.id,
+              roleIds: found,
+              updatedAt: capturedAt,
+            });
+          }
+        } else {
+          const found = findSelfRolesInMergedMemberEntry(rawMergedMembers[i], effectiveSelfId, null);
+          if (found !== null) {
+            supplementalSelfRoleUpdates.push({
+              guildIndex: i,
+              roleIds: found,
+              updatedAt: capturedAt,
+            });
+          }
+        }
+      }
     }
     return buildResult();
   }
 
   if (op === 0 && (eventType === 'GUILD_CREATE' || eventType === 'GUILD_UPDATE') && data && typeof data === 'object') {
-    collectGuildAndNestedChannels(data, guilds, channels);
+    collectGuildAndNestedChannels(data, guilds, channels, roles);
+    const effectiveSelfId = meta.selfUserId ?? null;
+    if (eventType === 'GUILD_CREATE' && effectiveSelfId) {
+      const gInfo = extractSafeGuildInfo(data);
+      const gObj = data as Record<string, unknown>;
+      if (gInfo?.id) {
+        const found = findSelfRolesInMemberArray(gObj.members, effectiveSelfId, gInfo.id);
+        if (found !== null) {
+          selfRoleUpdates.push({
+            guildId: gInfo.id,
+            roleIds: found,
+            updatedAt: capturedAt,
+          });
+        }
+      }
+    }
+    return buildResult();
+  }
+
+  // GUILD_MEMBER_UPDATE: 自分・第三者のロール配列のみ安全抽出（nick / avatar / email 等は一切非参照）
+  if (op === 0 && eventType === 'GUILD_MEMBER_UPDATE' && data && typeof data === 'object') {
+    const gmData = data as Record<string, unknown>;
+    const guildId = nonEmptyString(gmData.guild_id);
+    const userObj =
+      gmData.user && typeof gmData.user === 'object' ? (gmData.user as Record<string, unknown>) : null;
+    const userId = nonEmptyString(userObj?.id);
+    if (guildId && userId && Array.isArray(gmData.roles)) {
+      const roleIds = sanitizeSafeRoleIds(gmData.roles, guildId);
+      if (meta.selfUserId && userId === meta.selfUserId) {
+        selfRoleUpdates.push({
+          guildId,
+          roleIds,
+          updatedAt: capturedAt,
+        });
+      } else {
+        memberRoleUpdates.push({
+          guildId,
+          userId,
+          isBot: Boolean(userObj?.bot),
+          roleIds,
+          updatedAt: capturedAt,
+        });
+      }
+    }
+    return buildResult();
+  }
+
+  if (
+    op === 0 &&
+    (eventType === 'GUILD_ROLE_CREATE' || eventType === 'GUILD_ROLE_UPDATE') &&
+    data &&
+    typeof data === 'object'
+  ) {
+    const grData = data as Record<string, unknown>;
+    const guildId = nonEmptyString(grData.guild_id);
+    if (guildId && grData.role && typeof grData.role === 'object') {
+      extractSafeRoleCatalog([grData.role], guildId, roles);
+    }
+    return buildResult();
+  }
+
+  if (op === 0 && eventType === 'GUILD_ROLE_DELETE' && data && typeof data === 'object') {
+    const grData = data as Record<string, unknown>;
+    const guildId = nonEmptyString(grData.guild_id);
+    const roleId = nonEmptyString(grData.role_id);
+    if (guildId && roleId && isSnowflakeId(guildId) && isSnowflakeId(roleId)) {
+      deletedRoles.push({ guildId, roleId });
+    }
     return buildResult();
   }
 

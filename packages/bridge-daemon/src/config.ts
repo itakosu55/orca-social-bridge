@@ -245,6 +245,21 @@ export function loadBridgeConfig(
   if (hasEnvValue(merged.MENTION_GUILD_MODE)) {
     envFilterOverrides.mentionGuildMode = parseMentionGuildMode(merged.MENTION_GUILD_MODE);
   }
+  if (hasEnvValue(merged.INCLUDE_ROLE_MENTIONS)) {
+    envFilterOverrides.includeRoleMentions = parseBool(merged.INCLUDE_ROLE_MENTIONS, true);
+  }
+  if (hasEnvValue(merged.ROLE_MENTION_PEER_CANCEL)) {
+    envFilterOverrides.roleMentionPeerCancel = parseBool(merged.ROLE_MENTION_PEER_CANCEL, true);
+  }
+  if (hasEnvValue(merged.EXCLUDE_ROLE_IDS)) {
+    envFilterOverrides.excludeRoleIds = parseCsvList(merged.EXCLUDE_ROLE_IDS);
+  }
+  if (hasEnvValue(merged.NO_PEER_CANCEL_ROLE_IDS)) {
+    envFilterOverrides.noPeerCancelRoleIds = parseCsvList(merged.NO_PEER_CANCEL_ROLE_IDS);
+  }
+  if (hasEnvValue(merged.INCLUDE_EVERYONE_MENTIONS)) {
+    envFilterOverrides.includeEveryoneMentions = parseBool(merged.INCLUDE_EVERYONE_MENTIONS, false);
+  }
   if (merged.ALLOWED_GUILD_IDS !== undefined) {
     const list = parseCsvList(merged.ALLOWED_GUILD_IDS);
     if (hasEnvValue(merged.ALLOWED_GUILD_IDS) || parsedFilters.filter.allowedGuildIds === undefined) {

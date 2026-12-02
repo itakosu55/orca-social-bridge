@@ -1,11 +1,12 @@
 // マルチ SNS 共通イベントスキーマおよび Orca Webhook・検索・カバレッジ型定義・バリデーション
 
 import { safeTruncate, sanitizeUrl } from './sanitize.js';
+import { isSnowflakeId } from './snowflake.js';
 
 export const SCHEMA_VERSION = '1' as const;
 
 export type ConversationScope = 'dm' | 'guild' | 'group' | 'unknown';
-export type ForwardReason = 'dm' | 'mention' | 'allowed_channel';
+export type ForwardReason = 'dm' | 'mention' | 'role_mention' | 'allowed_channel';
 export type MessageEventType =
   | 'message_create'
   | 'message_update'
@@ -104,6 +105,10 @@ export interface NormalizedMessageBody {
   isSelf: boolean;
   mentionsSelf: boolean;
   mentionedUserIds: string[];
+  mentionedRoleIds?: string[];
+  mentionsEveryone?: boolean;
+  /** 一過性フィールド: WS MESSAGE_CREATE の送信者ロール一覧（SQLite・pending.json・スナップショットには保存しない） */
+  authorRoleIds?: string[];
   repliedToUserId: string | null;
   content: string;
   forwards: ForwardSnapshot[];
@@ -188,8 +193,37 @@ export interface OnlineSessionEvent {
   hadDecodeGap?: boolean;
 }
 
+export interface SafeRoleDirectoryItem {
+  id: string;
+  guildId: string;
+  name: string;
+}
+
 /**
- * Guild（スペース）・チャンネル名のディレクトリ同期ペイロード。
+ * オーナー自身のサーバー別所属ロール更新イベント（SQLite self_guild_roles へ永続化可）。
+ */
+export interface SelfRoleUpdateEvent {
+  platform: string;
+  guildId: string;
+  roleIds: string[];
+  source: string;
+  updatedAt: string;
+}
+
+/**
+ * 第三者メンバーのロール更新イベント（bridge-daemon の RAM 限定揮発キャッシュ専用・非永続）。
+ */
+export interface MemberRoleUpdateEvent {
+  platform: string;
+  guildId: string;
+  userId: string;
+  isBot: boolean;
+  roleIds: string[];
+  updatedAt: string;
+}
+
+/**
+ * Guild（スペース）・チャンネル・ロール名のディレクトリ同期ペイロード。
  */
 export interface DirectoryUpdatePayload {
   platform: string;
@@ -202,6 +236,7 @@ export interface DirectoryUpdatePayload {
     name: string | null;
     parentId: string | null;
   }>;
+  roles?: SafeRoleDirectoryItem[];
 }
 
 /**
@@ -242,6 +277,9 @@ export interface IngestBatchPayload {
   coverageObservations?: CoverageObservation[];
   sessionEvents?: OnlineSessionEvent[];
   directory?: DirectoryUpdatePayload;
+  selfRoles?: SelfRoleUpdateEvent[];
+  /** 一過性フィールド: 揮発キャッシュ更新専用（SQLite・pending.json・ログには保存しない） */
+  memberRoles?: MemberRoleUpdateEvent[];
 }
 
 export interface OrcaWebhookMessageItem {
@@ -258,6 +296,14 @@ export interface OrcaWebhookMessageItem {
   timestamp: string | null;
   capturedAt: string;
   jumpUrl: string | null;
+  /** このメッセージ単体の通知理由 */
+  triggerReason?: ForwardReason;
+  /** ロール宛て通知時に一致したオーナー所属ロール ID 一覧 */
+  matchedRoleIds?: string[];
+  /** ロール ID に対応する表示用ロール名（外部 untrusted テキスト扱い） */
+  matchedRoleNames?: string[];
+  /** 同ロール他メンバー対応キャンセルの対象だったか */
+  peerCancelable?: boolean;
 }
 
 export interface OrcaWebhookContextItem {
@@ -325,6 +371,7 @@ export interface SpaceSummary {
   messageCount: number;
   lastMessageAt: string | null;
   mentionOptedIn: boolean;
+  selfRoleCount?: number;
 }
 
 /**
@@ -528,6 +575,35 @@ function asNullableNumber(value: unknown): number | null {
 }
 
 /**
+ * ロール ID 配列を Snowflake ホワイトリストで検証・重複排除し、@everyone 互換（roleId === guildId）を除外する。
+ */
+export function sanitizeSafeRoleIds(rawRoles: unknown, guildId: string | null = null): string[] {
+  if (!Array.isArray(rawRoles)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawRoles) {
+    if (typeof item !== 'string') continue;
+    const id = item.trim();
+    if (!isSnowflakeId(id) || (guildId && id === guildId)) continue;
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+      if (out.length >= 250) break;
+    }
+  }
+  return out;
+}
+
+/**
+ * ロール表示名から制御文字を除去し安全に切り詰める。
+ */
+export function sanitizeSafeRoleName(rawName: unknown, maxLength = 80): string | null {
+  if (typeof rawName !== 'string') return null;
+  const cleaned = rawName.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  return cleaned.length > 0 ? safeTruncate(cleaned, maxLength) : null;
+}
+
+/**
  * 添付メタ情報のホワイトリスト正規化。URL 等の機密フィールドは一切取り込まない。
  */
 export function sanitizeAttachmentMeta(raw: unknown): AttachmentMeta | null {
@@ -723,6 +799,9 @@ export function parseNormalizedMessageEvent(input: unknown): ValidationResult<No
     }
   }
 
+  const mentionedRoleIds = sanitizeSafeRoleIds(m.mentionedRoleIds, guild?.id ?? null);
+  const authorRoleIds = sanitizeSafeRoleIds(m.authorRoleIds, guild?.id ?? null);
+
   const attachments: AttachmentMeta[] = [];
   if (Array.isArray(m.attachments)) {
     for (const att of m.attachments.slice(0, 20)) {
@@ -786,6 +865,9 @@ export function parseNormalizedMessageEvent(input: unknown): ValidationResult<No
     jumpUrl: rawJumpUrl,
   };
 
+  if (mentionedRoleIds.length > 0) message.mentionedRoleIds = mentionedRoleIds;
+  if (typeof m.mentionsEveryone === 'boolean') message.mentionsEveryone = m.mentionsEveryone;
+  if (Array.isArray(m.authorRoleIds)) message.authorRoleIds = authorRoleIds;
   if (embeds.length > 0) message.embeds = embeds;
   if (referenceType !== undefined) message.referenceType = referenceType;
   if (replyTo) message.replyTo = replyTo;
@@ -990,6 +1072,20 @@ export function parseDirectoryUpdate(input: unknown): ValidationResult<Directory
     }
   }
 
+  const roles: SafeRoleDirectoryItem[] = [];
+  if (Array.isArray(obj.roles)) {
+    for (const r of obj.roles.slice(0, 5000)) {
+      if (!r || typeof r !== 'object') continue;
+      const ro = r as Record<string, unknown>;
+      const id = typeof ro.id === 'string' ? ro.id.trim() : '';
+      const guildId = typeof ro.guildId === 'string' ? ro.guildId.trim() : '';
+      const name = sanitizeSafeRoleName(ro.name, 80);
+      if (isSnowflakeId(id) && isSnowflakeId(guildId) && id !== guildId && name && name !== '@everyone') {
+        roles.push({ id, guildId, name });
+      }
+    }
+  }
+
   return {
     ok: true,
     value: {
@@ -997,6 +1093,66 @@ export function parseDirectoryUpdate(input: unknown): ValidationResult<Directory
       source,
       spaces,
       channels,
+      ...(roles.length > 0 ? { roles } : {}),
+    },
+  };
+}
+
+/**
+ * オーナー自身のサーバー別所属ロール更新イベントをホワイトリスト検証する。
+ */
+export function parseSelfRoleUpdateEvent(input: unknown): ValidationResult<SelfRoleUpdateEvent> {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: '自己ロール更新は JSON オブジェクトである必要があります' };
+  }
+  const obj = input as Record<string, unknown>;
+  const platform = asNonEmptyString(obj.platform, 40);
+  const guildId = typeof obj.guildId === 'string' ? obj.guildId.trim() : '';
+  const source = asNonEmptyString(obj.source, 60) ?? 'browser-cdp';
+  if (!platform || !isSnowflakeId(guildId)) {
+    return { ok: false, error: '自己ロール更新の platform / guildId が不正です' };
+  }
+  if (!Array.isArray(obj.roleIds)) {
+    return { ok: false, error: '自己ロール更新の roleIds は配列である必要があります' };
+  }
+  return {
+    ok: true,
+    value: {
+      platform,
+      guildId,
+      roleIds: sanitizeSafeRoleIds(obj.roleIds, guildId),
+      source,
+      updatedAt: asNonEmptyString(obj.updatedAt, 64) ?? new Date().toISOString(),
+    },
+  };
+}
+
+/**
+ * 第三者メンバーのロール更新イベントをホワイトリスト検証する（揮発キャッシュ更新専用・非永続）。
+ */
+export function parseMemberRoleUpdateEvent(input: unknown): ValidationResult<MemberRoleUpdateEvent> {
+  if (!input || typeof input !== 'object') {
+    return { ok: false, error: 'メンバーロール更新は JSON オブジェクトである必要があります' };
+  }
+  const obj = input as Record<string, unknown>;
+  const platform = asNonEmptyString(obj.platform, 40);
+  const guildId = typeof obj.guildId === 'string' ? obj.guildId.trim() : '';
+  const userId = asNonEmptyString(obj.userId, 120);
+  if (!platform || !isSnowflakeId(guildId) || !userId) {
+    return { ok: false, error: 'メンバーロール更新の必須項目が不正です' };
+  }
+  if (!Array.isArray(obj.roleIds)) {
+    return { ok: false, error: 'メンバーロール更新の roleIds は配列である必要があります' };
+  }
+  return {
+    ok: true,
+    value: {
+      platform,
+      guildId,
+      userId,
+      isBot: Boolean(obj.isBot),
+      roleIds: sanitizeSafeRoleIds(obj.roleIds, guildId),
+      updatedAt: asNonEmptyString(obj.updatedAt, 64) ?? new Date().toISOString(),
     },
   };
 }

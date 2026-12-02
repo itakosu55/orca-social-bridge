@@ -114,7 +114,14 @@ export async function postIngestBatchToBridge(
     (batch.activities && batch.activities.length > 0) ||
     (batch.coverageObservations && batch.coverageObservations.length > 0) ||
     (batch.sessionEvents && batch.sessionEvents.length > 0) ||
-    Boolean(batch.directory && ((batch.directory.spaces?.length ?? 0) > 0 || (batch.directory.channels?.length ?? 0) > 0));
+    (batch.selfRoles && batch.selfRoles.length > 0) ||
+    (batch.memberRoles && batch.memberRoles.length > 0) ||
+    Boolean(
+      batch.directory &&
+        ((batch.directory.spaces?.length ?? 0) > 0 ||
+          (batch.directory.channels?.length ?? 0) > 0 ||
+          (batch.directory.roles?.length ?? 0) > 0),
+    );
 
   if (!hasPayload) {
     return { ok: true, accepted: 0 };

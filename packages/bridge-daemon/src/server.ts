@@ -20,26 +20,33 @@ import {
   migrateLegacyHistoryJsonToSqlite,
   parseCoverageObservation,
   parseDirectoryUpdate,
+  parseMemberRoleUpdateEvent,
   parseNormalizedActivityEvent,
   parseNormalizedMessageDeleteEvent,
   parseNormalizedMessageEvent,
   parseOnlineSessionEvent,
+  parseSelfRoleUpdateEvent,
   PendingTracker,
   resolveDelayMs,
   resolveIsSelf,
   SqliteHistoryStore,
+  VolatileMemberRoleCache,
   type Clock,
   type ConversationScope,
   type CoverageObservation,
   type DirectoryUpdatePayload,
+  type ForwardReason,
+  type MemberRoleUpdateEvent,
   type NormalizedActivityEvent,
   type NormalizedMessageDeleteEvent,
   type NormalizedMessageEvent,
   type OnlineSessionEvent,
   type OrcaWebhookPayload,
   type PendingGroup,
+  type PendingMessageMeta,
   type SafeLogger,
   type SearchSortOrder,
+  type SelfRoleUpdateEvent,
 } from '@orca-social-bridge/core';
 import {
   buildOrcaWebhookPayload,
@@ -134,6 +141,7 @@ export interface IngestSummary {
   forwarded: number;
   canceled: number;
   canceledByActivity: number;
+  canceledByPeer: number;
   activitiesAccepted: number;
   storedOnly: number;
   duplicates: number;
@@ -141,6 +149,8 @@ export interface IngestSummary {
   coverageUpdated: number;
   sessionsUpdated: number;
   directoryUpdated: number;
+  selfRolesUpdated: number;
+  memberRolesUpdated: number;
   rejected: number;
   errors: string[];
 }
@@ -195,6 +205,11 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     ? new JsonFilePendingStore(config.pendingFile, logger)
     : new MemoryPendingStore();
 
+  // 第三者の所属ロール用 RAM 限定 LRU + TTL 揮発キャッシュ（SQLite・pending.json・ログへは絶対保存しない）
+  const memberRoleCache = new VolatileMemberRoleCache({
+    now: deps.clock ? () => deps.clock!.now() : undefined,
+  });
+
   const deliver =
     deps.deliver ??
     createWebhookDeliverer({
@@ -208,8 +223,15 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   let webhookDelivered = 0;
   let webhookFailed = 0;
 
+  const REASON_PRIORITY: Record<ForwardReason, number> = {
+    allowed_channel: 1,
+    role_mention: 2,
+    mention: 3,
+    dm: 4,
+  };
+
   /**
-   * 30 分待機後の送信直前に SQLite の最新状態（削除・編集・自分返信・リアクション/スレッド反応）を再検証する。
+   * 30 分待機後の送信直前に SQLite の最新状態（削除・編集・自分返信・リアクション/スレッド反応・ロール宛て他者対応）を再検証する。
    */
   function verifyPendingGroupBeforeDispatch(group: PendingGroup): PendingGroup | null {
     const msgIds = group.messages.map((m) => m.message.id);
@@ -274,8 +296,123 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     }
 
     if (remaining.length === 0) return null;
+
+    // 4. ロール宛て保留の送信直前再検証（自己ロール剥奪 + SQLite 発言履歴 × 揮発キャッシュ照合）
+    const guildId = group.guild?.id;
+    const hasRoleMentionItem = remaining.some((ev) => {
+      const m = group.itemMeta?.[ev.message.id];
+      return m?.reason === 'role_mention' && (m.matchedRoleIds?.length ?? 0) > 0;
+    });
+    if (guildId && hasRoleMentionItem) {
+      // 4a. 観測済み自己ロールの剥奪チェック
+      const observedSelfRoles = store.getSelfGuildRoles(group.platform, guildId);
+      if (observedSelfRoles !== null) {
+        const excludeSet = new Set(config.filter.excludeRoleIds);
+        const activeSelfSet = new Set(
+          observedSelfRoles.filter((rid) => rid !== guildId && !excludeSet.has(rid)),
+        );
+        remaining = remaining.filter((ev) => {
+          const m = group.itemMeta?.[ev.message.id];
+          if (!m || m.reason !== 'role_mention' || !m.matchedRoleIds?.length) return true;
+          return m.matchedRoleIds.some((rid) => activeSelfSet.has(rid));
+        });
+        if (remaining.length === 0) return null;
+      }
+
+      // 4b. SQLite の非自己・非 Bot 発言 × VolatileMemberRoleCache 照合（キャッシュミス時はフェイルクローズで残す）
+      const pendingMsgMap = new Map(remaining.map((m) => [m.message.id, m]));
+      remaining = remaining.filter((ev) => {
+        const m = group.itemMeta?.[ev.message.id];
+        if (!m || m.reason !== 'role_mention' || !m.peerCancelable || !m.matchedRoleIds?.length) {
+          return true;
+        }
+        const itemSk = messageSortKey(ev);
+        const matchedSet = new Set(m.matchedRoleIds);
+
+        // 同一チャンネルの後続発言を確認
+        const laterMsgs = store.listNonSelfHumanMessagesAfter(
+          group.conversationKey,
+          itemSk,
+          config.filter.selfUserIds,
+        );
+        for (const later of laterMsgs) {
+          if (later.authorId === ev.message.authorId) continue;
+          if (later.replyToMessageId && later.replyToMessageId !== ev.message.id) {
+            const replyTarget = pendingMsgMap.get(later.replyToMessageId);
+            const targetAuthorId = replyTarget?.message.authorId ?? later.replyToAuthorId;
+            const targetSortKey = replyTarget ? messageSortKey(replyTarget) : later.replyToSortKey;
+            const sameAuthorEarlier =
+              Boolean(ev.message.authorId) &&
+              targetAuthorId === ev.message.authorId &&
+              (!targetSortKey || itemSk <= targetSortKey);
+            if (!sameAuthorEarlier) {
+              continue;
+            }
+          }
+          const cached = memberRoleCache.get(group.platform, guildId, later.authorId);
+          if (cached && !cached.isBot && cached.roleIds.some((rid) => matchedSet.has(rid))) {
+            return false;
+          }
+        }
+
+        // 起点スレッド内の発言者を確認
+        const threadAuthors = store.listNonSelfHumanAuthorsInThread(
+          ev.message.id,
+          group.platform,
+          config.filter.selfUserIds,
+        );
+        for (const authorId of threadAuthors) {
+          if (authorId === ev.message.authorId) continue;
+          const cached = memberRoleCache.get(group.platform, guildId, authorId);
+          if (cached && !cached.isBot && cached.roleIds.some((rid) => matchedSet.has(rid))) {
+            return false;
+          }
+        }
+
+        return true;
+      });
+    }
+
+    if (remaining.length === 0) return null;
+
+    if (remaining.length === group.messages.length) {
+      return {
+        ...group,
+        messages: remaining,
+      };
+    }
+
+    // 一部メッセージ除外時は残存メッセージから reason / firstSeenAt / lastSeenAt / delayMs / itemMeta を再計算
+    const oldMeta = group.itemMeta ?? {};
+    const nextMeta: Record<string, PendingMessageMeta> = {};
+    let bestReason: ForwardReason = oldMeta[remaining[0]!.message.id]?.reason ?? group.reason;
+    let firstSeenAt = Infinity;
+    let lastSeenAt = -Infinity;
+    let minDelayMs = Infinity;
+
+    for (const ev of remaining) {
+      const m = oldMeta[ev.message.id] ?? {
+        reason: group.reason,
+        enqueuedAt: group.lastSeenAt,
+        delayMs: group.delayMs,
+        peerCancelable: false,
+      };
+      nextMeta[ev.message.id] = m;
+      if (REASON_PRIORITY[m.reason] > REASON_PRIORITY[bestReason]) {
+        bestReason = m.reason;
+      }
+      if (m.enqueuedAt < firstSeenAt) firstSeenAt = m.enqueuedAt;
+      if (m.enqueuedAt > lastSeenAt) lastSeenAt = m.enqueuedAt;
+      if (m.delayMs < minDelayMs) minDelayMs = m.delayMs;
+    }
+
     return {
       ...group,
+      reason: bestReason,
+      firstSeenAt: Number.isFinite(firstSeenAt) ? firstSeenAt : group.firstSeenAt,
+      lastSeenAt: Number.isFinite(lastSeenAt) ? lastSeenAt : group.lastSeenAt,
+      delayMs: Number.isFinite(minDelayMs) ? minDelayMs : group.delayMs,
+      itemMeta: nextMeta,
       messages: remaining,
     };
   }
@@ -302,7 +439,20 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         maxChars: config.webhookContextMaxChars,
       });
       const nowMs = deps.clock ? deps.clock.now() : Date.now();
-      const payload = buildOrcaWebhookPayload(group, recentContext, nowMs);
+      let roleNameMap: Map<string, string> | undefined;
+      if (group.guild?.id) {
+        const roleIds = new Set<string>();
+        for (const m of group.messages) {
+          const matched = group.itemMeta?.[m.message.id]?.matchedRoleIds;
+          if (matched) {
+            for (const rid of matched) roleIds.add(rid);
+          }
+        }
+        if (roleIds.size > 0) {
+          roleNameMap = store.resolveRoleNames(group.platform, group.guild.id, [...roleIds]);
+        }
+      }
+      const payload = buildOrcaWebhookPayload(group, recentContext, nowMs, { roleNameMap });
       deps.onWebhookPayload?.(payload);
       const result = await deliver(payload);
       if (result === 'sent' || result === 'dry-run') {
@@ -319,6 +469,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     eventsForwarded: 0,
     eventsCanceledByOwner: 0,
     canceledByActivity: 0,
+    canceledByPeer: 0,
     activitiesAccepted: 0,
     eventsStoredOnly: 0,
     deletionsApplied: 0,
@@ -362,12 +513,15 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     rawCoverage: readonly unknown[];
     rawSessions: readonly unknown[];
     rawDirectory: unknown;
+    rawSelfRoles: readonly unknown[];
+    rawMemberRoles: readonly unknown[];
   }): IngestSummary {
     const summary: IngestSummary = {
       accepted: 0,
       forwarded: 0,
       canceled: 0,
       canceledByActivity: 0,
+      canceledByPeer: 0,
       activitiesAccepted: 0,
       storedOnly: 0,
       duplicates: 0,
@@ -375,6 +529,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       coverageUpdated: 0,
       sessionsUpdated: 0,
       directoryUpdated: 0,
+      selfRolesUpdated: 0,
+      memberRolesUpdated: 0,
       rejected: 0,
       errors: [],
     };
@@ -404,6 +560,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     }
 
     const validSelfActivities: NormalizedActivityEvent[] = [];
+    const peerThreadActivities: NormalizedActivityEvent[] = [];
     for (const rawAct of input.rawActivities) {
       const parsed = parseNormalizedActivityEvent(rawAct);
       if (!parsed.ok) {
@@ -412,9 +569,15 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         summary.errors.push(parsed.error);
         continue;
       }
-      // 第三者の反応イベントは SQLite へもログへも一切残さず即座に破棄する
       if (resolveActivityIsSelf(parsed.value)) {
         validSelfActivities.push(parsed.value);
+      } else if (
+        parsed.value.activityType === 'thread_create' &&
+        parsed.value.guildId &&
+        parsed.value.actorId
+      ) {
+        // 他メンバーの新規スレッド作成はメモリ内ロール照合のみに使い、SQLite・ログには一切保存せず即破棄する
+        peerThreadActivities.push(parsed.value);
       }
     }
 
@@ -453,13 +616,52 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       }
     }
 
+    const validSelfRoles: SelfRoleUpdateEvent[] = [];
+    for (const rawSr of input.rawSelfRoles) {
+      const parsed = parseSelfRoleUpdateEvent(rawSr);
+      if (!parsed.ok) {
+        summary.rejected += 1;
+        summary.errors.push(parsed.error);
+        continue;
+      }
+      validSelfRoles.push(parsed.value);
+    }
+
+    const validMemberRoles: MemberRoleUpdateEvent[] = [];
+    for (const rawMr of input.rawMemberRoles) {
+      const parsed = parseMemberRoleUpdateEvent(rawMr);
+      if (!parsed.ok) {
+        summary.rejected += 1;
+        summary.errors.push(parsed.error);
+        continue;
+      }
+      if (config.filter.selfUserIds.includes(parsed.value.userId)) {
+        validSelfRoles.push({
+          platform: parsed.value.platform,
+          guildId: parsed.value.guildId,
+          roleIds: parsed.value.roleIds,
+          source: 'guild-member-update',
+          updatedAt: parsed.value.updatedAt,
+        });
+      } else {
+        validMemberRoles.push(parsed.value);
+      }
+    }
+
+    // 第三者の GUILD_MEMBER_UPDATE は揮発キャッシュのみ更新し、SQLite には絶対に保存しない
+    for (const mr of validMemberRoles) {
+      memberRoleCache.updateIfPresentOrRoom(mr.platform, mr.guildId, mr.userId, mr.roleIds, mr.isBot);
+      summary.memberRolesUpdated += 1;
+    }
+
     // 1. 単一トランザクションで SQLite へ原子格納（フィルタ非依存で全サーバー保存）
     if (
       validEvents.length > 0 ||
       validDeletions.length > 0 ||
       validCoverage.length > 0 ||
       validSessions.length > 0 ||
-      validDirectory
+      validDirectory ||
+      validSelfRoles.length > 0
     ) {
       const batchRes = store.ingestBatch({
         ...(validEvents.length > 0 ? { events: validEvents } : {}),
@@ -467,22 +669,99 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         ...(validCoverage.length > 0 ? { coverageObservations: validCoverage } : {}),
         ...(validSessions.length > 0 ? { sessionEvents: validSessions } : {}),
         ...(validDirectory ? { directory: validDirectory } : {}),
+        ...(validSelfRoles.length > 0 ? { selfRoles: validSelfRoles } : {}),
       });
       summary.deletionsApplied = batchRes.deletionsApplied;
       summary.coverageUpdated = batchRes.coverageUpdated;
       summary.sessionsUpdated = batchRes.sessionsUpdated;
       summary.directoryUpdated = batchRes.directoryUpdated;
+      summary.selfRolesUpdated = batchRes.selfRolesUpdated;
       ingestStats.deletionsApplied += batchRes.deletionsApplied;
       ingestStats.coverageObservations += batchRes.coverageUpdated;
       ingestStats.sessionEvents += batchRes.sessionsUpdated;
     }
 
-    // 2. フィルタ判定（DM / 許可サーバーメンション / allowedChannels / 自分発言キャンセル・スレッド連動）
+    // 自己所属ロールの最新マップ（SQLite 永続済み）をロードしてフィルタ評価に利用
+    const selfRolesByGuild = store.getAllSelfGuildRoles('discord');
+
+    // 2. フィルタ判定（揮発キャッシュ更新 → 同ロール他者キャンセル → DM / 個人宛て / ロール宛て / allowedChannels）
     for (const event of validEvents) {
       summary.accepted += 1;
       ingestStats.eventsReceived += 1;
 
-      const decision = evaluateMessageEvent(event, config.filter);
+      const isSelf = resolveIsSelf(event, config.filter.selfUserIds);
+      const isRealtimeCreate = event.deliveryMode === 'realtime' && event.eventType === 'message_create';
+
+      if (isRealtimeCreate && !isSelf && event.scope === 'guild' && event.guild?.id && event.message.authorId) {
+        const guildId = event.guild.id;
+        const authorId = event.message.authorId;
+
+        if (event.message.authorIsBot) {
+          if (Array.isArray(event.message.authorRoleIds)) {
+            memberRoleCache.set(event.platform, guildId, authorId, event.message.authorRoleIds, true);
+          }
+        } else {
+          if (Array.isArray(event.message.authorRoleIds)) {
+            memberRoleCache.set(event.platform, guildId, authorId, event.message.authorRoleIds, false);
+          }
+          const cached = memberRoleCache.get(event.platform, guildId, authorId);
+          const responderRoles = Array.isArray(event.message.authorRoleIds)
+            ? event.message.authorRoleIds
+            : cached && !cached.isBot
+              ? cached.roleIds
+              : [];
+
+          if (responderRoles.length > 0) {
+            let peerCanceled = 0;
+            const replyTargetId =
+              event.message.referenceType === 'reply' ? event.message.replyTo?.messageId ?? null : null;
+            if (replyTargetId && tracker.hasPendingMessage(event.conversationKey, replyTargetId)) {
+              peerCanceled += tracker.cancelRoleMentionsByPeer({
+                conversationKey: event.conversationKey,
+                responderAuthorId: authorId,
+                responderRoleIds: responderRoles,
+                targetMessageId: replyTargetId,
+                includeEarlierFromSameAuthor: true,
+              });
+            } else {
+              peerCanceled += tracker.cancelRoleMentionsByPeer({
+                conversationKey: event.conversationKey,
+                responderAuthorId: authorId,
+                responderRoleIds: responderRoles,
+                beforeSortKey: messageSortKey(event),
+              });
+            }
+
+            const parentId = event.channel.parentId ?? store.getParentChannelId(event.conversationKey);
+            if (parentId) {
+              peerCanceled += tracker.cancelRoleMentionsByPeer({
+                conversationKey: `${event.platform}:channel:${parentId}`,
+                responderAuthorId: authorId,
+                responderRoleIds: responderRoles,
+                targetMessageId: event.channel.id,
+                includeEarlierFromSameAuthor: false,
+              });
+            } else {
+              peerCanceled += tracker.cancelRoleMentionsByTargetMessageId({
+                responderAuthorId: authorId,
+                responderRoleIds: responderRoles,
+                targetMessageId: event.channel.id,
+              });
+            }
+
+            if (peerCanceled > 0) {
+              summary.canceled += peerCanceled;
+              summary.canceledByPeer += peerCanceled;
+              ingestStats.canceledByPeer += peerCanceled;
+              logger.info(
+                `同ロール他メンバーの対応を検知しロール宛て保留 ${peerCanceled} 件をキャンセルしました (${event.conversationKey})`,
+              );
+            }
+          }
+        }
+      }
+
+      const decision = evaluateMessageEvent(event, config.filter, { selfRolesByGuild });
       if (decision.action === 'cancel_pending') {
         const selfCanceled = tracker.cancel(event.conversationKey);
         const parentCanceled = cancelParentThreadStarterIfAny(event);
@@ -497,7 +776,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           logger.info(`オーナー返信を検知し保留 ${totalCanceled} 件をキャンセルしました (${event.conversationKey})`);
         }
       } else if (decision.action === 'forward' && decision.reason) {
-        const enq = tracker.enqueue(event, decision.reason);
+        const enq = tracker.enqueue(event, decision.reason, {
+          matchedRoleIds: decision.matchedRoleIds,
+          peerCancelable: decision.peerCancelable,
+        });
         if (enq === 'added') {
           summary.forwarded += 1;
           ingestStats.eventsForwarded += 1;
@@ -509,7 +791,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         ingestStats.eventsStoredOnly += 1;
 
         // REST backfill で取り込んだ自分返信（スマホ等でのオフライン返信同期）でも、それ以前の保留をキャンセルする
-        if (event.deliveryMode === 'backfill' && resolveIsSelf(event, config.filter.selfUserIds)) {
+        if (event.deliveryMode === 'backfill' && isSelf) {
           const selfSk = messageSortKey(event);
           const bfCanceled = tracker.cancelIfOlderOrEqual(event.conversationKey, selfSk);
           const parentCanceled = cancelParentThreadStarterIfAny(event);
@@ -522,6 +804,42 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           }
           if (totalCanceled > 0) {
             logger.info(`REST 同期のオーナー返信により保留 ${totalCanceled} 件をキャンセルしました (${event.conversationKey})`);
+          }
+        } else if (
+          event.deliveryMode === 'backfill' &&
+          event.eventType === 'history_message' &&
+          !isSelf &&
+          event.scope === 'guild' &&
+          event.guild?.id &&
+          event.message.authorId &&
+          !event.message.authorIsBot
+        ) {
+          const cached = memberRoleCache.get(event.platform, event.guild.id, event.message.authorId);
+          if (cached && !cached.isBot && cached.roleIds.length > 0) {
+            let bfPeerCanceled = tracker.cancelRoleMentionsByPeer({
+              conversationKey: event.conversationKey,
+              responderAuthorId: event.message.authorId,
+              responderRoleIds: cached.roleIds,
+              beforeSortKey: messageSortKey(event),
+            });
+            const parentId = event.channel.parentId ?? store.getParentChannelId(event.conversationKey);
+            if (parentId) {
+              bfPeerCanceled += tracker.cancelRoleMentionsByPeer({
+                conversationKey: `${event.platform}:channel:${parentId}`,
+                responderAuthorId: event.message.authorId,
+                responderRoleIds: cached.roleIds,
+                targetMessageId: event.channel.id,
+                includeEarlierFromSameAuthor: false,
+              });
+            }
+            if (bfPeerCanceled > 0) {
+              summary.canceled += bfPeerCanceled;
+              summary.canceledByPeer += bfPeerCanceled;
+              ingestStats.canceledByPeer += bfPeerCanceled;
+              logger.info(
+                `REST 同期の同ロール他メンバー対応によりロール宛て保留 ${bfPeerCanceled} 件をキャンセルしました (${event.conversationKey})`,
+              );
+            }
           }
         }
       }
@@ -555,6 +873,28 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       }
     }
 
+    // 3b. 他メンバーの新規スレッド作成（揮発キャッシュヒット時のみロール宛て保留キャンセル・非永続）
+    for (const act of peerThreadActivities) {
+      if (!act.guildId || !act.actorId) continue;
+      const cached = memberRoleCache.get(act.platform, act.guildId, act.actorId);
+      if (!cached || cached.isBot || cached.roleIds.length === 0) continue;
+      const canceled = tracker.cancelRoleMentionsByPeer({
+        conversationKey: act.conversationKey,
+        responderAuthorId: act.actorId,
+        responderRoleIds: cached.roleIds,
+        targetMessageId: act.targetMessageId,
+        includeEarlierFromSameAuthor: false,
+      });
+      if (canceled > 0) {
+        summary.canceled += canceled;
+        summary.canceledByPeer += canceled;
+        ingestStats.canceledByPeer += canceled;
+        logger.info(
+          `同ロール他メンバーのスレッド作成を検知しロール宛て保留 ${canceled} 件をキャンセルしました (${act.conversationKey})`,
+        );
+      }
+    }
+
     // 4. 待機中のメッセージが送信者により削除された場合は保留バッチから除外
     for (const del of validDeletions) {
       const removed = tracker.removeMessages(del.conversationKey, del.messageIds);
@@ -574,6 +914,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       rawCoverage: [],
       rawSessions: [],
       rawDirectory: undefined,
+      rawSelfRoles: [],
+      rawMemberRoles: [],
     });
   }
 
@@ -589,6 +931,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         Array.isArray(obj.activities) ||
         Array.isArray(obj.coverageObservations) ||
         Array.isArray(obj.sessionEvents) ||
+        Array.isArray(obj.selfRoles) ||
+        Array.isArray(obj.memberRoles) ||
         obj.directory !== undefined;
 
       if (isEnvelope) {
@@ -599,6 +943,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           rawCoverage: Array.isArray(obj.coverageObservations) ? obj.coverageObservations : [],
           rawSessions: Array.isArray(obj.sessionEvents) ? obj.sessionEvents : [],
           rawDirectory: obj.directory,
+          rawSelfRoles: Array.isArray(obj.selfRoles) ? obj.selfRoles : [],
+          rawMemberRoles: Array.isArray(obj.memberRoles) ? obj.memberRoles : [],
         });
       }
     }
@@ -615,6 +961,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       filterSummary: {
         mentionGuildMode: config.filter.mentionGuildMode,
         allowedGuildCount: config.filter.allowedGuildIds.length,
+        includeRoleMentions: config.filter.includeRoleMentions,
+        roleMentionPeerCancel: config.filter.roleMentionPeerCancel,
+        includeEveryoneMentions: config.filter.includeEveryoneMentions,
         ignoreBots: config.filter.ignoreBots,
         includeGroupDms: config.filter.includeGroupDms,
         unrepliedDelayMs: config.unrepliedDelayMs,
@@ -680,7 +1029,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             summary.deletionsApplied +
             summary.coverageUpdated +
             summary.sessionsUpdated +
-            summary.directoryUpdated;
+            summary.directoryUpdated +
+            summary.selfRolesUpdated +
+            summary.memberRolesUpdated;
 
           if (totalAcceptedAnything === 0 && summary.rejected > 0) {
             sendJson(res, 400, { ok: false, error: summary.errors[0] ?? '不正なイベントです', ...summary });
@@ -720,22 +1071,72 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           return;
         }
 
+        if (method === 'GET' && url.pathname === '/v1/roles') {
+          const guildId = (url.searchParams.get('guildId') ?? '').trim();
+          const platform = (url.searchParams.get('platform') ?? 'discord').trim() || 'discord';
+          if (!guildId) {
+            sendJson(res, 400, { ok: false, error: 'guildId クエリパラメータが必須です' });
+            return;
+          }
+          const observedSelf = store.getSelfGuildRoles(platform, guildId);
+          const selfRoleIds = observedSelf ?? [];
+          const selfSet = new Set(selfRoleIds);
+          const excludeSet = new Set(config.filter.excludeRoleIds);
+          const noPeerCancelSet = new Set(config.filter.noPeerCancelRoleIds);
+          const catalog = store.listSpaceRoles(platform, guildId);
+          const roles = catalog.map((r) => ({
+            id: r.roleId,
+            name: r.name,
+            isSelfMember: selfSet.has(r.roleId),
+            excluded: excludeSet.has(r.roleId),
+            noPeerCancel: noPeerCancelSet.has(r.roleId),
+            updatedAt: r.updatedAt,
+          }));
+          sendJson(res, 200, {
+            ok: true,
+            platform,
+            guildId,
+            observedSelfRoles: observedSelf !== null,
+            selfRoleCount: selfRoleIds.length,
+            selfRoleIds,
+            roles,
+          });
+          return;
+        }
+
         if (method === 'GET' && url.pathname === '/v1/pending') {
           const nowMs = deps.clock ? deps.clock.now() : Date.now();
-          const pending = tracker.snapshot().map((g) => ({
-            conversationKey: g.conversationKey,
-            platform: g.platform,
-            scope: g.scope,
-            reason: g.reason,
-            guild: g.guild,
-            channel: g.channel,
-            messageCount: g.messages.length,
-            firstQueuedAt: new Date(g.firstSeenAt).toISOString(),
-            lastMessageAt: new Date(g.lastSeenAt).toISOString(),
-            dueAt: new Date(g.deadline).toISOString(),
-            remainingMs: Math.max(0, g.deadline - nowMs),
-            restoredAfterRestart: Boolean(g.restoredAfterRestart),
-          }));
+          const pending = tracker.snapshot().map((g) => {
+            const matchedRoleIds: string[] = [];
+            let roleMentionCount = 0;
+            for (const m of g.messages) {
+              const meta = g.itemMeta?.[m.message.id];
+              if (meta?.reason === 'role_mention') {
+                roleMentionCount += 1;
+              }
+              if (meta?.matchedRoleIds) {
+                for (const rid of meta.matchedRoleIds) {
+                  if (!matchedRoleIds.includes(rid)) matchedRoleIds.push(rid);
+                }
+              }
+            }
+            return {
+              conversationKey: g.conversationKey,
+              platform: g.platform,
+              scope: g.scope,
+              reason: g.reason,
+              guild: g.guild,
+              channel: g.channel,
+              messageCount: g.messages.length,
+              roleMentionCount,
+              matchedRoleIds,
+              firstQueuedAt: new Date(g.firstSeenAt).toISOString(),
+              lastMessageAt: new Date(g.lastSeenAt).toISOString(),
+              dueAt: new Date(g.deadline).toISOString(),
+              remainingMs: Math.max(0, g.deadline - nowMs),
+              restoredAfterRestart: Boolean(g.restoredAfterRestart),
+            };
+          });
           sendJson(res, 200, { ok: true, count: pending.length, pending });
           return;
         }

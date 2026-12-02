@@ -8,11 +8,13 @@
   - Node.js 組み込み `node:sqlite`（WAL + FTS5 `trigram` + 1〜2文字 `LIKE` フォールバック）により、サーバー横断・DM 横断検索をローカルで高速実行します（ネイティブビルド不要・ゼロ依存）。
   - Gateway（`MESSAGE_UPDATE` 部分更新保護 / `MESSAGE_DELETE` / `MESSAGE_DELETE_BULK` / `READY`・`RESUMED` オンラインセッション追跡）と REST（`/channels/{id}/messages` の `before`/`after`/`around`/`limit` 連続区間マージ、`/guilds/{id}/messages/search`・`/channels/{id}/messages/search` の受動取込）を統合管理します。
   - リプライ（`replyTo`）・転送（`forwards[]`）の周辺文脈がローカル未取得の場合は Discord ジャンプ URL を案内し、オーナーが開いた際の `messages?around=<id>&limit=50` をそのまま受動取り込みします。
-- **30 分未反応通知・反応検知・サーバーメンション オプトイン（Phase 3）**:
+- **30 分未反応通知・反応検知・サーバーメンション オプトイン ＆ ロール宛て通知（Phase 3 / Phase 4）**:
   - ローカル SQLite への受動保存・横断検索は**全サーバー・全チャンネル・Bot 発言を含め常に維持**します。
-  - 一方 Orca Bot への Webhook 通知は、**DM（グループ DM 含む）・オプトイン許可済みサーバーの自分宛てメンション・明示許可チャンネル（`allowedChannels`）** のリアルタイム新着（Bot 発言は既定除外）に限定します。
+  - 一方 Orca Bot への Webhook 通知は、**DM（グループ DM 含む）・オプトイン許可済みサーバーの自分宛て／自分所属ロール宛てメンション・明示許可チャンネル（`allowedChannels`）** のリアルタイム新着（Bot 発言は既定除外、`@everyone` / `@here` は既定除外）に限定します。
   - 通知対象メッセージを受信すると最後の通知対象メッセージから **既定 30 分（`UNREPLIED_DELAY_MS=1800000`）の Sliding Window** で待機し、待機中にオーナー自身の **同一チャンネル返信**・**対象メッセージへのリアクション付与**・**メッセージ起点スレッド作成**・**スレッド内返信** を検知した場合は通知を自動キャンセルします（既読のみ・リアクション解除ではキャンセルしません）。
-  - 再起動や PC スリープ復帰時は 15 秒の猶予（`STARTUP_GRACE_MS`）後に SQLite の最新状態（削除・編集・`owner_activities`・REST backfill 自分返信）を再検証してから配送します。
+  - **ロール宛てメンション（Phase 4）**: 待機中に**同ロールの他メンバー**が同一チャンネルで発言・対象メッセージへリプライ・起点スレッド作成／スレッド内返信を行った場合は、自分の保留を自動キャンセルします（明示リプライ時は対象メッセージと同一依頼者の以前連投分のみキャンセルし、別依頼者の別件保留は残します。個人宛てメンションや `noPeerCancelRoleIds` 指定ロールはキャンセル対象外）。他メンバー対応後に改めて自分個人宛てメンション／直接リプライが来た場合は、通常通り個人宛て（`mention`）として通知対象になります。
+  - **大規模サーバーでの自己ロール取得**: 自己所属ロールは受動観測のみで自動取得・SQLite 保存されます。大規模サーバー等で `READY` に自分エントリが含まれず `pnpm run spaces` 上で `selfRoles: 0` のままになっている場合は、該当サーバーで **1 回リアクションまたは発言** するだけで即座に取得されます。
+  - 再起動や PC スリープ復帰時は 15 秒の猶予（`STARTUP_GRACE_MS`）後に SQLite の最新状態（削除・編集・`owner_activities`・REST backfill 自分返信・自己ロール状態）を再検証してから配送します。
 
 ---
 
@@ -73,7 +75,7 @@ cp .env.example .env
 - `BRIDGE_TOKEN`: Chrome 拡張とローカルブリッジ間の認証トークン（任意の長いランダム文字列）
 - `ORCA_WEBHOOK_URL`: Orca の Bot Automation 作成後に「Copy URL」で取得した Webhook URL（手順は [docs/setup-orca-bot.md](docs/setup-orca-bot.md) を参照）
 - `ORCA_WEBHOOK_SECRET`: 任意。Orca の Automation 側で Standard Webhooks 署名検証（`standard signature`）を有効化している場合に、Orca UI で生成・コピーしたシークレット（`whsec_...`）を設定します。設定時のみ `webhook-id` / `webhook-timestamp` / `webhook-signature` ヘッダを自動付与します（**機密情報のためチャット・ログ・Git 等へ絶対に貼り付けないでください**）。
-- `MENTION_GUILD_MODE` / `ALLOWED_GUILD_IDS`: Phase 3 よりサーバーメンション通知は既定オプトイン制（`allowlist`、未指定時はサーバーメンション通知なし）です。`pnpm run spaces` または拡張 Side Panel の「観測済みサーバー一覧」で確認した Guild ID を `.env` の `ALLOWED_GUILD_IDS` または `./filters.local.json`（`orca/templates/filters.example.json` 参照）へ設定してください。
+- `MENTION_GUILD_MODE` / `ALLOWED_GUILD_IDS`: Phase 3 よりサーバーメンション通知は既定オプトイン制（`allowlist`、未指定時はサーバーメンション通知なし）です。`pnpm run spaces` または拡張 Side Panel の「観測済みサーバー一覧」で確認した Guild ID を `.env` の `ALLOWED_GUILD_IDS` または `./filters.local.json`（`orca/templates/filters.example.json` 参照）へ設定してください。オプトイン済みサーバー内の自分所属ロール宛てメンションは既定で通知対象となり、`pnpm run spaces --roles <guildId>` でロール ID と状態を確認できます（除外したいロールは `EXCLUDE_ROLE_IDS` / `mentions.roles.excludeRoleIds`、全員必須ロールは `NO_PEER_CANCEL_ROLE_IDS` / `mentions.roles.noPeerCancelRoleIds` へ設定）。
 - `ALLOWED_CHANNEL_IDS`: DM・許可サーバーメンション以外に追加監視したいチャンネル ID（カンマ区切り・任意）
 - `UNREPLIED_DELAY_MS`: 最後の通知対象メッセージから Webhook 通知までの待機時間（既定: `1800000` = 30 分）
 - `DB_FILE`: Phase 2/3 SQLite データベースパス（既定: `./data/bridge.sqlite`。既存の `./data/history.json` があれば初回起動時に自動移行します）

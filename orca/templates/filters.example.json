@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "orca-social-bridge Phase 3 通知フィルタ設定（リポジトリ直下 ./filters.local.json へコピーして使用）",
+  "description": "orca-social-bridge Phase 4 通知フィルタ設定（リポジトリ直下 ./filters.local.json へコピーして使用）",
   "dm": {
     "enabled": true,
     "includeGroupDms": true,
@@ -10,9 +10,16 @@
     "enabled": true,
     "guildMode": "allowlist",
     "includeReplies": true,
+    "includeEveryone": false,
     "allowedGuilds": [
       { "id": "123456789012345678", "label": "社内開発サーバー（例：pnpm run spaces で取得した ID を記載）" }
-    ]
+    ],
+    "roles": {
+      "enabled": true,
+      "peerCancelEnabled": true,
+      "excludeRoleIds": [],
+      "noPeerCancelRoleIds": []
+    }
   },
   "allowedChannels": [
     { "id": "987654321098765432", "label": "#urgent-alerts（メンションなしでも通知）" }
@@ -35,7 +42,9 @@
     "reactionCancelScope": "up_to_message",
     "overrides": {
       "byReason": {
-        "dm": 1800000
+        "dm": 1800000,
+        "mention": 1800000,
+        "role_mention": 1800000
       },
       "byGuildId": {},
       "byChannelId": {}

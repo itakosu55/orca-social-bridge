@@ -29,6 +29,19 @@ export const systemClock: Clock = {
   clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
 };
 
+export interface PendingMessageMeta {
+  /** このメッセージ単体の転送理由 */
+  reason: ForwardReason;
+  /** このメッセージがキュー投入された時刻（epoch ms） */
+  enqueuedAt: number;
+  /** このメッセージに対して解決された待機時間（ms） */
+  delayMs: number;
+  /** ロール宛て通知時に一致した自分のロール ID 一覧 */
+  matchedRoleIds?: string[];
+  /** 同ロール他メンバー対応によるキャンセル対象か（DM / 個人宛て / 全員必須ロールは false） */
+  peerCancelable: boolean;
+}
+
 export interface PendingGroup {
   conversationKey: string;
   platform: string;
@@ -45,6 +58,8 @@ export interface PendingGroup {
   delayMs: number;
   /** 再起動・PC スリープ復帰後の遅延猶予を経由したか */
   restoredAfterRestart?: boolean;
+  /** メッセージ ID ごとの個別メタ（Phase 4 追加・任意フィールドで v2 後方互換） */
+  itemMeta?: Record<string, PendingMessageMeta>;
   messages: NormalizedMessageEvent[];
 }
 
@@ -90,12 +105,52 @@ function normalizeLoadedGroup(
       ? raw.maxDeadline
       : null;
 
+  const sanitizedMessages = raw.messages.map((m) => {
+    const cloned = structuredClone(m);
+    if (cloned?.message && typeof cloned.message === 'object') {
+      delete cloned.message.authorRoleIds;
+    }
+    return cloned;
+  });
+
+  const groupReason: ForwardReason = raw.reason ?? 'dm';
+  const rawItemMeta = raw.itemMeta && typeof raw.itemMeta === 'object' ? raw.itemMeta : {};
+  const itemMeta: Record<string, PendingMessageMeta> = {};
+  for (const m of sanitizedMessages) {
+    const existingMeta = rawItemMeta[m.message.id];
+    if (existingMeta && typeof existingMeta === 'object') {
+      itemMeta[m.message.id] = {
+        reason: existingMeta.reason ?? groupReason,
+        enqueuedAt:
+          typeof existingMeta.enqueuedAt === 'number' && Number.isFinite(existingMeta.enqueuedAt)
+            ? existingMeta.enqueuedAt
+            : lastSeenAt,
+        delayMs:
+          typeof existingMeta.delayMs === 'number' && Number.isFinite(existingMeta.delayMs) && existingMeta.delayMs >= 0
+            ? existingMeta.delayMs
+            : delayMs,
+        ...(Array.isArray(existingMeta.matchedRoleIds) && existingMeta.matchedRoleIds.length > 0
+          ? { matchedRoleIds: [...existingMeta.matchedRoleIds] }
+          : {}),
+        peerCancelable: Boolean(existingMeta.peerCancelable),
+      };
+    } else {
+      // 旧 v1 / itemMeta なし v2 ファイルの安全側フォールバック（誤キャンセル防止）
+      itemMeta[m.message.id] = {
+        reason: groupReason,
+        enqueuedAt: lastSeenAt,
+        delayMs,
+        peerCancelable: false,
+      };
+    }
+  }
+
   return {
     conversationKey: raw.conversationKey,
     platform: typeof raw.platform === 'string' ? raw.platform : 'discord',
     source: typeof raw.source === 'string' ? raw.source : 'browser-cdp',
     scope: raw.scope ?? 'unknown',
-    reason: raw.reason ?? 'dm',
+    reason: groupReason,
     guild: raw.guild ?? null,
     channel: raw.channel ?? { id: raw.conversationKey, name: null, parentId: null },
     firstSeenAt,
@@ -104,7 +159,8 @@ function normalizeLoadedGroup(
     maxDeadline,
     delayMs,
     ...(raw.restoredAfterRestart ? { restoredAfterRestart: true } : {}),
-    messages: raw.messages,
+    itemMeta,
+    messages: sanitizedMessages,
   };
 }
 
@@ -211,9 +267,30 @@ export interface PendingTrackerOptions {
 
 const REASON_PRIORITY: Record<ForwardReason, number> = {
   allowed_channel: 1,
-  mention: 2,
-  dm: 3,
+  role_mention: 2,
+  mention: 3,
+  dm: 4,
 };
+
+export interface PeerCancelOptions {
+  /** 発言・スレッド作成が発生した会話キー（スレッド連動時は親チャンネルの conversationKey） */
+  conversationKey: string;
+  /** 対応した他メンバーのユーザー ID（依頼者本人除外に必須） */
+  responderAuthorId: string;
+  /** 対応した他メンバーが保有するロール ID 配列 */
+  responderRoleIds: readonly string[];
+  /** 対象メッセージ ID を限定する場合（保留内への明示リプライ、またはスレッド起点キャンセル時） */
+  targetMessageId?: string | null;
+  /** このソートキーより前の保留メッセージのみ対象とする（通常発言・backfill 時） */
+  beforeSortKey?: string | null;
+  /** 明示リプライ時に同一依頼者の対象以前もまとめて消すか（既定: true） */
+  includeEarlierFromSameAuthor?: boolean;
+}
+
+export interface EnqueueMeta {
+  matchedRoleIds?: readonly string[];
+  peerCancelable?: boolean;
+}
 
 const MAX_TIMER_MS = 60 * 1000;
 
@@ -250,6 +327,7 @@ export class PendingTracker {
     deduplicated: 0,
     canceledByOwner: 0,
     canceledByActivity: 0,
+    canceledByPeer: 0,
     canceledByBeforeDispatch: 0,
     expiredStale: 0,
     sleepJumpsDetected: 0,
@@ -312,14 +390,19 @@ export class PendingTracker {
       const existing = this.pending.get(group.conversationKey);
       if (existing) {
         const existingIds = new Set(existing.messages.map((m) => m.message.id));
+        existing.itemMeta = existing.itemMeta ?? {};
         for (const m of group.messages) {
           if (!existingIds.has(m.message.id)) {
             existing.messages.push(m);
             existingIds.add(m.message.id);
           }
+          if (group.itemMeta?.[m.message.id] && !existing.itemMeta[m.message.id]) {
+            existing.itemMeta[m.message.id] = group.itemMeta[m.message.id]!;
+          }
         }
         existing.deadline = Math.min(existing.deadline, group.deadline);
         existing.restoredAfterRestart = existing.restoredAfterRestart || group.restoredAfterRestart;
+        this.recomputeGroupAfterRemoval(existing);
         dirty = true;
       } else {
         this.pending.set(group.conversationKey, group);
@@ -367,6 +450,13 @@ export class PendingTracker {
     return structuredClone([...this.pending.values()]);
   }
 
+  /** 指定会話の保留グループに指定メッセージ ID が含まれるか判定する */
+  hasPendingMessage(conversationKey: string, messageId: string): boolean {
+    const group = this.pending.get(conversationKey);
+    if (!group) return false;
+    return group.messages.some((m) => m.message.id === messageId);
+  }
+
   getStats() {
     return {
       ...this.stats,
@@ -379,7 +469,11 @@ export class PendingTracker {
    * 転送対象メッセージを会話ごとの未反応 Sliding Window キューへ追加する。
    * 同一会話への後続通知対象メッセージ到着時は deadline を最後のメッセージから再延長する。
    */
-  enqueue(event: NormalizedMessageEvent, reason: ForwardReason): 'added' | 'duplicate' {
+  enqueue(
+    event: NormalizedMessageEvent,
+    reason: ForwardReason,
+    meta?: EnqueueMeta,
+  ): 'added' | 'duplicate' {
     const dedupeKey = `${event.conversationKey}:${event.message.id}`;
     if (this.seenMessageKeys.has(dedupeKey)) {
       this.stats.deduplicated += 1;
@@ -391,6 +485,16 @@ export class PendingTracker {
       0,
       this.resolveDelayMsFn ? this.resolveDelayMsFn(event, reason) : this.defaultDelayMs,
     );
+
+    const matchedRoleIds =
+      meta?.matchedRoleIds && meta.matchedRoleIds.length > 0 ? [...meta.matchedRoleIds] : undefined;
+    const itemMetaEntry: PendingMessageMeta = {
+      reason,
+      enqueuedAt: now,
+      delayMs: eventDelayMs,
+      ...(matchedRoleIds ? { matchedRoleIds } : {}),
+      peerCancelable: Boolean(meta?.peerCancelable),
+    };
 
     let group = this.pending.get(event.conversationKey);
     if (!group) {
@@ -413,6 +517,9 @@ export class PendingTracker {
         deadline: now + eventDelayMs,
         maxDeadline,
         delayMs: eventDelayMs,
+        itemMeta: {
+          [event.message.id]: itemMetaEntry,
+        },
         messages: [],
       };
       this.pending.set(event.conversationKey, group);
@@ -423,6 +530,9 @@ export class PendingTracker {
       group.deadline =
         group.maxDeadline !== null ? Math.min(nextDue, group.maxDeadline) : nextDue;
       delete group.restoredAfterRestart;
+
+      group.itemMeta = group.itemMeta ?? {};
+      group.itemMeta[event.message.id] = itemMetaEntry;
 
       if (REASON_PRIORITY[reason] > REASON_PRIORITY[group.reason]) {
         group.reason = reason;
@@ -441,7 +551,12 @@ export class PendingTracker {
       }
     }
 
-    group.messages.push(structuredClone(event));
+    const cloned = structuredClone(event);
+    if (cloned.message && typeof cloned.message === 'object') {
+      // 第三者の所属ロール一覧は pending.json に絶対に保存しない
+      delete cloned.message.authorRoleIds;
+    }
+    group.messages.push(cloned);
     this.rememberMessageKey(dedupeKey);
     this.stats.enqueued += 1;
 
@@ -475,9 +590,7 @@ export class PendingTracker {
     if (removed === 0) return 0;
 
     this.stats.canceledByOwner += removed;
-    if (group.messages.length === 0) {
-      this.pending.delete(conversationKey);
-    }
+    this.recomputeGroupAfterRemoval(group);
     this.persist();
     this.schedule();
     return removed;
@@ -518,9 +631,7 @@ export class PendingTracker {
 
     this.stats.canceledByOwner += removed;
     this.stats.canceledByActivity += removed;
-    if (group.messages.length === 0) {
-      this.pending.delete(opts.conversationKey);
-    }
+    this.recomputeGroupAfterRemoval(group);
     this.persist();
     this.schedule();
     return removed;
@@ -557,12 +668,144 @@ export class PendingTracker {
     const removed = beforeLen - group.messages.length;
     if (removed === 0) return 0;
 
-    if (group.messages.length === 0) {
-      this.pending.delete(conversationKey);
-    }
+    this.recomputeGroupAfterRemoval(group);
     this.persist();
     this.schedule();
     return removed;
+  }
+
+  /**
+   * 同ロールの他メンバーによる対応（通常発言・明示リプライ・スレッド起点対応）を検知した際、
+   * 個人宛て・DM・全員必須ロールを残したまま該当ロール宛て保留のみ独立してキャンセルする。
+   */
+  cancelRoleMentionsByPeer(opts: PeerCancelOptions): number {
+    if (!opts.responderAuthorId || opts.responderRoleIds.length === 0) {
+      return 0;
+    }
+    const group = this.pending.get(opts.conversationKey);
+    if (!group) return 0;
+
+    const responderRoleSet = new Set(opts.responderRoleIds);
+    const isEligiblePeerCancel = (m: NormalizedMessageEvent): boolean => {
+      const meta = group.itemMeta?.[m.message.id];
+      if (!meta || meta.reason !== 'role_mention' || !meta.peerCancelable) {
+        return false;
+      }
+      if (!m.message.authorId || m.message.authorId === opts.responderAuthorId) {
+        return false;
+      }
+      const matched = meta.matchedRoleIds ?? [];
+      return matched.some((rid) => responderRoleSet.has(rid));
+    };
+
+    const removeIds = new Set<string>();
+
+    if (opts.targetMessageId) {
+      const targetMsg = group.messages.find((m) => m.message.id === opts.targetMessageId);
+      if (!targetMsg || !isEligiblePeerCancel(targetMsg)) {
+        return 0;
+      }
+      removeIds.add(targetMsg.message.id);
+
+      if (opts.includeEarlierFromSameAuthor !== false && targetMsg.message.authorId) {
+        const targetSortKey = eventSortKey(targetMsg);
+        for (const m of group.messages) {
+          if (
+            m.message.id !== targetMsg.message.id &&
+            m.message.authorId === targetMsg.message.authorId &&
+            eventSortKey(m) <= targetSortKey &&
+            isEligiblePeerCancel(m)
+          ) {
+            removeIds.add(m.message.id);
+          }
+        }
+      }
+    } else {
+      for (const m of group.messages) {
+        if (!isEligiblePeerCancel(m)) continue;
+        if (opts.beforeSortKey && eventSortKey(m) >= opts.beforeSortKey) continue;
+        removeIds.add(m.message.id);
+      }
+    }
+
+    if (removeIds.size === 0) return 0;
+
+    const beforeLen = group.messages.length;
+    group.messages = group.messages.filter((m) => !removeIds.has(m.message.id));
+    const removed = beforeLen - group.messages.length;
+    if (removed === 0) return 0;
+
+    this.stats.canceledByPeer += removed;
+    this.recomputeGroupAfterRemoval(group);
+    this.persist();
+    if (this.started) {
+      this.processDue();
+    }
+    this.schedule();
+    return removed;
+  }
+
+  /**
+   * parentId が未知のスレッド内発言・スレッド作成時に、全保留グループから起点メッセージを探索して
+   * 同ロール他メンバー対応キャンセルを実行する。
+   */
+  cancelRoleMentionsByTargetMessageId(
+    opts: Omit<PeerCancelOptions, 'conversationKey' | 'targetMessageId'> & { targetMessageId: string },
+  ): number {
+    let totalRemoved = 0;
+    for (const convKey of [...this.pending.keys()]) {
+      totalRemoved += this.cancelRoleMentionsByPeer({
+        ...opts,
+        conversationKey: convKey,
+        includeEarlierFromSameAuthor: false,
+      });
+    }
+    return totalRemoved;
+  }
+
+  private recomputeGroupAfterRemoval(group: PendingGroup): void {
+    if (group.messages.length === 0) {
+      this.pending.delete(group.conversationKey);
+      return;
+    }
+
+    const oldMeta = group.itemMeta ?? {};
+    const nextMeta: Record<string, PendingMessageMeta> = {};
+    let bestReason: ForwardReason = oldMeta[group.messages[0]!.message.id]?.reason ?? group.reason;
+    let firstSeenAt = Infinity;
+    let lastSeenAt = -Infinity;
+    let minDelayMs = Infinity;
+
+    for (const m of group.messages) {
+      const meta = oldMeta[m.message.id] ?? {
+        reason: group.reason,
+        enqueuedAt: group.lastSeenAt,
+        delayMs: group.delayMs,
+        peerCancelable: false,
+      };
+      nextMeta[m.message.id] = meta;
+      if (REASON_PRIORITY[meta.reason] > REASON_PRIORITY[bestReason]) {
+        bestReason = meta.reason;
+      }
+      if (meta.enqueuedAt < firstSeenAt) firstSeenAt = meta.enqueuedAt;
+      if (meta.enqueuedAt > lastSeenAt) lastSeenAt = meta.enqueuedAt;
+      if (meta.delayMs < minDelayMs) minDelayMs = meta.delayMs;
+    }
+
+    group.itemMeta = nextMeta;
+    group.reason = bestReason;
+    if (Number.isFinite(firstSeenAt)) group.firstSeenAt = firstSeenAt;
+    if (Number.isFinite(lastSeenAt)) group.lastSeenAt = lastSeenAt;
+    if (Number.isFinite(minDelayMs)) group.delayMs = minDelayMs;
+
+    const recalculatedDue = group.lastSeenAt + group.delayMs;
+    const cappedDue =
+      group.maxDeadline !== null ? Math.min(recalculatedDue, group.maxDeadline) : recalculatedDue;
+    if (group.restoredAfterRestart) {
+      group.deadline = Math.max(group.deadline, cappedDue);
+    } else {
+      group.deadline = cappedDue;
+    }
   }
 
   private rememberMessageKey(key: string): void {

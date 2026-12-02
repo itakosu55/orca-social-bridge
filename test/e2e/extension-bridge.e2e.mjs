@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { constants as zlibConstants, createDeflate } from 'node:zlib';
 import { chromium } from 'playwright-core';
-import { SqliteHistoryStore } from '../../packages/core/dist/index.js';
+import { createSafeLogger, SqliteHistoryStore } from '../../packages/core/dist/index.js';
 import { createSqliteDataProvider, McpHistoryServer } from '../../packages/orca-sink/dist/index.js';
 import { createBridgeServer, loadBridgeConfig } from '../../packages/bridge-daemon/dist/index.js';
 
@@ -31,11 +31,18 @@ const DUMMY_SECRETS = [
   'E2E_SECRET_FWD_SIGNED_TOK',
   'E2E_SECRET_EMBED_TOK',
   'E2E_SECRET_REACTION_MEMBER_PII',
+  'E2E_SECRET_MERGED_MEMBER_NICK',
+  'E2E_SECRET_PEER_MEMBER_NICK',
+  'E2E_SECRET_GMU_MEMBER_NICK',
 ];
 
 const E2E_BRIDGE_TOKEN = 'e2e-local-bridge-token-do-not-leak-777';
 
 // 2026-11-24 ベースの決定的な Discord Snowflake ID 群
+const SF_GUILD_ROLE_E2E = '1310000000000009001';
+const SF_ROLE_DEV = '1310000000000009101';
+const SF_ROLE_OPS = '1310000000000009102';
+const SF_ROLE_OTHER = '1310000000000009103';
 const SF_DM_HIST_OLD = '1310000000000000100';
 const SF_DM_HIST_NEW = '1310000000000000150';
 const SF_SEARCH_GUILD_B2 = '1310000000000000498';
@@ -464,6 +471,32 @@ async function startMockDiscordServer() {
                 channels: [{ id: 'ch-optout-1', type: 0, name: 'community' }],
                 threads: [],
               },
+              {
+                id: SF_GUILD_ROLE_E2E,
+                properties: { name: 'E2Eロール検証サーバー' },
+                channels: [
+                  { id: 'ch-role-a', type: 0, name: 'role-handoff' },
+                  { id: 'ch-role-b', type: 0, name: 'role-ops' },
+                  { id: 'ch-role-everyone', type: 0, name: 'announcements' },
+                ],
+                roles: [
+                  { id: SF_ROLE_DEV, name: 'dev' },
+                  { id: SF_ROLE_OPS, name: 'ops' },
+                  { id: SF_ROLE_OTHER, name: 'design' },
+                ],
+                threads: [],
+              },
+            ],
+            merged_members: [
+              [],
+              [],
+              [
+                {
+                  user_id: 'self-owner-999',
+                  nick: DUMMY_SECRETS[11],
+                  roles: [SF_ROLE_DEV, SF_ROLE_OPS],
+                },
+              ],
             ],
             private_channels: [
               { id: 'dm-e2e-1', type: 1 },
@@ -768,6 +801,120 @@ async function startMockDiscordServer() {
             newly_created: false,
           },
         },
+        // 12) Phase 4 シナリオ A: @dev ロール宛て -> 同ロール他メンバー応答(キャンセル) -> 引き継ぎ @自分 メンション -> Webhook 発火 (reason='mention')
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 20,
+          d: {
+            id: '1310000000000000801',
+            channel_id: 'ch-role-a',
+            guild_id: SF_GUILD_ROLE_E2E,
+            author: { id: 'u-alice', username: 'alice' },
+            content: '<@&1310000000000009101> 調査お願いします',
+            mention_roles: [SF_ROLE_DEV],
+            timestamp: '2026-11-24T12:00:12.000Z',
+          },
+        },
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 21,
+          d: {
+            id: '1310000000000000802',
+            channel_id: 'ch-role-a',
+            guild_id: SF_GUILD_ROLE_E2E,
+            author: { id: 'u-peer-dev', username: 'peerdev' },
+            member: { nick: DUMMY_SECRETS[12], roles: [SF_ROLE_DEV] },
+            content: 'こちらで一次確認しました！',
+            timestamp: '2026-11-24T12:00:12.200Z',
+          },
+        },
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 22,
+          d: {
+            id: '1310000000000000803',
+            channel_id: 'ch-role-a',
+            guild_id: SF_GUILD_ROLE_E2E,
+            author: { id: 'u-peer-dev', username: 'peerdev' },
+            member: { nick: DUMMY_SECRETS[12], roles: [SF_ROLE_DEV] },
+            content: '<@self-owner-999> 権限が必要になったので引き継ぎお願いします',
+            mentions: [{ id: 'self-owner-999', username: 'owner' }],
+            timestamp: '2026-11-24T12:00:12.400Z',
+          },
+        },
+        // 13) Phase 4 シナリオ B: @ops ロール宛て -> 他メンバーリアクションのみ＆別ロール発言のみ -> キャンセルされず role_mention 発火
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 23,
+          d: {
+            id: '1310000000000000811',
+            channel_id: 'ch-role-b',
+            guild_id: SF_GUILD_ROLE_E2E,
+            author: { id: 'u-bob', username: 'bob' },
+            content: '<@&1310000000000009102> 本番アラート確認してください',
+            mention_roles: [SF_ROLE_OPS],
+            timestamp: '2026-11-24T12:00:13.000Z',
+          },
+        },
+        {
+          op: 0,
+          t: 'MESSAGE_REACTION_ADD',
+          s: 24,
+          d: {
+            user_id: 'u-peer-ops',
+            channel_id: 'ch-role-b',
+            message_id: '1310000000000000811',
+            guild_id: SF_GUILD_ROLE_E2E,
+            emoji: { id: null, name: '👀' },
+            member: { nick: DUMMY_SECRETS[10], roles: [SF_ROLE_OPS] },
+          },
+        },
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 25,
+          d: {
+            id: '1310000000000000812',
+            channel_id: 'ch-role-b',
+            guild_id: SF_GUILD_ROLE_E2E,
+            author: { id: 'u-designer', username: 'designer' },
+            member: { nick: DUMMY_SECRETS[12], roles: [SF_ROLE_OTHER] },
+            content: 'デザイン側では影響なさそうです',
+            timestamp: '2026-11-24T12:00:13.300Z',
+          },
+        },
+        // 14) Phase 4 シナリオ C: @everyone (mention_everyone: true) -> SQLite 保存のみ・Webhook 不発
+        {
+          op: 0,
+          t: 'MESSAGE_CREATE',
+          s: 26,
+          d: {
+            id: '1310000000000000821',
+            channel_id: 'ch-role-everyone',
+            guild_id: SF_GUILD_ROLE_E2E,
+            author: { id: 'u-bob', username: 'bob' },
+            content: '@everyone E2E 全員宛てアナウンス保存テスト',
+            mention_roles: [],
+            mention_everyone: true,
+            timestamp: '2026-11-24T12:00:14.000Z',
+          },
+        },
+        // 15) 第三者 GUILD_MEMBER_UPDATE の PII 非漏洩検証
+        {
+          op: 0,
+          t: 'GUILD_MEMBER_UPDATE',
+          s: 27,
+          d: {
+            guild_id: SF_GUILD_ROLE_E2E,
+            user: { id: 'u-peer-gmu', username: 'gmu', email: 'gmu@secret.test' },
+            nick: DUMMY_SECRETS[13],
+            roles: [SF_ROLE_OTHER],
+          },
+        },
       ];
 
       for (const frame of frames) {
@@ -842,6 +989,7 @@ async function runE2E() {
   const mockWebhook = await startMockOrcaWebhookServer();
   const mockDiscord = await startMockDiscordServer();
 
+  const daemonLogs = [];
   const daemonConfig = loadBridgeConfig(
     {
       HOST: '127.0.0.1',
@@ -849,7 +997,7 @@ async function runE2E() {
       BRIDGE_TOKEN: E2E_BRIDGE_TOKEN,
       ORCA_WEBHOOK_URL: mockWebhook.url,
       DRY_RUN: '0',
-      ALLOWED_GUILD_IDS: 'guild-e2e-1',
+      ALLOWED_GUILD_IDS: `guild-e2e-1,${SF_GUILD_ROLE_E2E}`,
       UNREPLIED_DELAY_MS: '700',
       UNREPLIED_MAX_WAIT_MS: '1500',
       DB_FILE: dbFile,
@@ -858,7 +1006,10 @@ async function runE2E() {
     },
     { envFile: '__nonexistent__.env' },
   );
-  const bridgeDaemon = createBridgeServer({ config: daemonConfig });
+  const bridgeDaemon = createBridgeServer({
+    config: daemonConfig,
+    logger: createSafeLogger([E2E_BRIDGE_TOKEN], (line) => daemonLogs.push(line)),
+  });
   const daemonInfo = await bridgeDaemon.start();
 
   console.log(`[e2e] Browser: ${executablePath}`);
@@ -948,6 +1099,7 @@ async function runE2E() {
     const searchGuild = await callMcpTool(mcpServer, 'search_messages', { query: '仕様合意' });
     const searchOptout = await callMcpTool(mcpServer, 'search_messages', { query: 'オプトアウト外サーバー' });
     const searchBotDm = await callMcpTool(mcpServer, 'search_messages', { query: 'deploy-bot' });
+    const searchEveryone = await callMcpTool(mcpServer, 'search_messages', { query: '全員宛てアナウンス' });
     const listSpacesRes = await callMcpTool(mcpServer, 'list_spaces', { platform: 'discord' });
     const searchDm = await callMcpTool(mcpServer, 'search_messages', { query: '領収書' });
     const searchEditedOld = await callMcpTool(mcpServer, 'search_messages', { query: '火曜日予定' });
@@ -1005,12 +1157,15 @@ async function runE2E() {
     const botHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-bot');
     const reactCancelHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-react');
     const threadCancelHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-guild-thread-cancel');
+    const roleHandoffHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-role-a');
+    const roleOpsHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-role-b');
+    const everyoneHook = webhooks.find((w) => w.conversationKey === 'discord:channel:ch-role-everyone');
 
     const assertions = [
       [extCapture.envelope.state.selfUserId === 'self-owner-999', 'READY から selfUserId を受動取得できていること'],
       [extCapture.envelope.bridgeStats.sentOk >= 7, '拡張機能からローカルブリッジへ全イベントが送信成功していること'],
       [extCapture.envelope.bridgeStats.sentErrors === 0, 'ブリッジ送信エラーが 0 件であること'],
-      [webhooks.length === 3, `モック Orca Webhook 配送件数が期待通り 3 件であること（実際=${webhooks.length}）`],
+      [webhooks.length === 5, `モック Orca Webhook 配送件数が期待通り 5 件であること（実際=${webhooks.length}）`],
       [Boolean(dmHook), 'DM バッチがモック Orca Webhook に届いていること'],
       [dmHook?.schemaVersion === '1' && dmHook?.platform === 'discord' && dmHook?.source === 'browser-cdp', 'DM Webhook のトップレベル固定項目が正しいこと'],
       [dmHook?.scope === 'dm' && dmHook?.reason === 'dm', 'DM Webhook の scope/reason が dm であること'],
@@ -1123,6 +1278,30 @@ async function runE2E() {
           listSpacesRes.spaces?.some((s) => s.spaceId === 'guild-e2e-optout'),
         'MCP list_spaces が観測済みサーバー一覧を返すこと',
       ],
+      // Phase 4 アサーション
+      [
+        Boolean(roleHandoffHook) &&
+          roleHandoffHook?.reason === 'mention' &&
+          JSON.stringify(roleHandoffHook?.messages.map((m) => m.id)) === JSON.stringify(['1310000000000000803']),
+        'Phase 4 シナリオA: 同ロール他メンバー応答で @dev 保留がキャンセルされ、その後の引き継ぎ @自分 メンションのみが mention 発火すること',
+      ],
+      [
+        Boolean(roleOpsHook) &&
+          roleOpsHook?.reason === 'role_mention' &&
+          roleOpsHook?.messages[0]?.triggerReason === 'role_mention' &&
+          JSON.stringify(roleOpsHook?.messages[0]?.matchedRoleIds) === JSON.stringify([SF_ROLE_OPS]) &&
+          JSON.stringify(roleOpsHook?.messages[0]?.matchedRoleNames) === JSON.stringify(['ops']) &&
+          roleOpsHook?.messages[0]?.peerCancelable === true,
+        'Phase 4 シナリオB: リアクションのみ・別ロール発言のみではキャンセルされず role_mention + matchedRoleNames が発火すること',
+      ],
+      [
+        !everyoneHook && searchEveryone.results.map((r) => r.message.id).includes('1310000000000000821'),
+        'Phase 4 シナリオC: @everyone は SQLite 検索ヒットしつつ Webhook 非発火であること',
+      ],
+      [
+        extCapture.uiText.includes('自ロール: 2件') && extCapture.uiText.includes('@ops'),
+        'Side Panel UI に自ロール観測件数および @ops ロールメンションバッジが表示されていること',
+      ],
     ];
 
     for (const [ok, label] of assertions) {
@@ -1131,16 +1310,30 @@ async function runE2E() {
       }
     }
 
-    // 機密非漏洩チェック（拡張状態・session storage・UI・Webhook・SQLite 本体＆WAL 生バイト列）
+    // 機密・PII 非漏洩チェック（拡張状態・session storage・UI・Webhook・pending.json・SQLite 本体＆WAL 生バイト列・ログ）
     const dbRawBytes = existsSync(dbFile) ? readFileSync(dbFile).toString('latin1') : '';
     const walPath = `${dbFile}-wal`;
     const walRawBytes = existsSync(walPath) ? readFileSync(walPath).toString('latin1') : '';
-    const leakTargets = JSON.stringify({ extCapture, webhooks }) + '\n' + dbRawBytes + '\n' + walRawBytes;
+    const pendingRawText = existsSync(pendingFile) ? readFileSync(pendingFile, 'utf8') : '';
+    const daemonLogText = daemonLogs.join('\n');
+    const leakTargets =
+      JSON.stringify({ extCapture, webhooks }) +
+      '\n' +
+      pendingRawText +
+      '\n' +
+      daemonLogText +
+      '\n' +
+      dbRawBytes +
+      '\n' +
+      walRawBytes;
 
-    for (const secret of [...DUMMY_SECRETS, E2E_BRIDGE_TOKEN]) {
+    for (const secret of [...DUMMY_SECRETS, E2E_BRIDGE_TOKEN, 'gmu@secret.test']) {
       if (leakTargets.includes(secret)) {
         throw new Error(`機密情報漏洩を検出しました: ${secret}`);
       }
+    }
+    if ((dbRawBytes + walRawBytes + pendingRawText).includes('authorRoleIds') || (dbRawBytes + walRawBytes).includes('u-peer-gmu')) {
+      throw new Error('第三者ロール情報または第三者ユーザー履歴が永続ストアへ漏洩しました');
     }
 
     const detachRes = await uiPage.evaluate(async () => chrome.runtime.sendMessage({ type: 'DETACH_TAB' }));

@@ -7,6 +7,8 @@ import {
   buildDiscordJumpUrl,
   isSnowflakeId,
   safeTruncate,
+  sanitizeSafeRoleIds,
+  sanitizeSafeRoleName,
   sanitizeUrl,
   SCHEMA_VERSION,
   snowflakeToSortKey,
@@ -14,9 +16,12 @@ import {
   type CoverageQueryKind,
   type DirectoryUpdatePayload,
   type IngestBatchPayload,
+  type MemberRoleUpdateEvent,
   type NormalizedActivityEvent,
   type NormalizedMessageEvent,
   type OnlineSessionEvent,
+  type SafeRoleDirectoryItem,
+  type SelfRoleUpdateEvent,
 } from '@orca-social-bridge/core';
 import { WsConnectionDecoder, base64ToBytes } from './decoder.js';
 import {
@@ -107,6 +112,10 @@ export interface PassiveCdpSnapshot {
   diagnostics: DiagnosticEntry[];
   guilds: Record<string, SafeGuildInfo>;
   channels: Record<string, SafeChannelInfo>;
+  /** サーバー別・オーナー自身の観測済みロール ID 一覧 */
+  selfRolesByGuild: Record<string, string[]>;
+  /** 非 PII サーバーロールカタログ（key: `${guildId}:${roleId}`） */
+  roles: Record<string, SafeRoleDirectoryItem>;
   updatedAt: string;
 }
 
@@ -150,6 +159,8 @@ export function createInitialSnapshot(): PassiveCdpSnapshot {
     diagnostics: [],
     guilds: {},
     channels: {},
+    selfRolesByGuild: {},
+    roles: {},
     updatedAt: new Date().toISOString(),
   };
 }
@@ -207,6 +218,10 @@ export class PassiveCdpSession {
   } | null = null;
   /** selfUserId 未確定時の反応イベント送信レート制限（1秒あたり最大20件） */
   private unverifiedActivityWindow = { windowStartMs: 0, count: 0 };
+  /** 非自己 THREAD_CREATE 通知のレート制限（1秒あたり最大20件） */
+  private peerThreadActivityWindow = { windowStartMs: 0, count: 0 };
+  /** 直近 READY.d.guilds の順序配列（READY_SUPPLEMENTAL.merged_members 解決用） */
+  private readyGuildOrder: string[] = [];
 
   constructor(deps: PassiveCdpSessionDeps) {
     this.getResponseBody = deps.getResponseBody;
@@ -263,6 +278,41 @@ export class PassiveCdpSession {
     const selfUserId =
       typeof saved.selfUserId === 'string' && saved.selfUserId.length > 0 ? saved.selfUserId : null;
 
+    const selfRolesByGuild: Record<string, string[]> = {};
+    if (saved.selfRolesByGuild && typeof saved.selfRolesByGuild === 'object') {
+      for (const [gid, rids] of Object.entries(saved.selfRolesByGuild)) {
+        if (!isSnowflakeId(gid) || !Array.isArray(rids)) continue;
+        selfRolesByGuild[gid] = sanitizeSafeRoleIds(rids, gid);
+        if (Object.keys(selfRolesByGuild).length >= MAX_GUILDS) break;
+      }
+    }
+
+    const roles: Record<string, SafeRoleDirectoryItem> = {};
+    if (saved.roles && typeof saved.roles === 'object') {
+      for (const [k, entry] of Object.entries(saved.roles)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+        const guildId = typeof entry.guildId === 'string' ? entry.guildId.trim() : '';
+        const name = sanitizeSafeRoleName(entry.name, 80);
+        if (!isSnowflakeId(id) || !isSnowflakeId(guildId) || id === guildId || !name || name === '@everyone') {
+          continue;
+        }
+        roles[k || `${guildId}:${id}`] = { id, guildId, name };
+        if (Object.keys(roles).length >= MAX_CHANNELS) break;
+      }
+    }
+
+    const sanitizedMessages = Array.isArray(saved.messages)
+      ? saved.messages.slice(0, MAX_MESSAGES).map((m) => {
+          const { authorRoleIds: _dropped, ...rest } = m;
+          return {
+            ...rest,
+            mentionedRoleIds: Array.isArray(m.mentionedRoleIds) ? [...m.mentionedRoleIds] : [],
+            mentionsEveryone: Boolean(m.mentionsEveryone),
+          };
+        })
+      : [];
+
     this.state = {
       ...createInitialSnapshot(),
       ...saved,
@@ -272,10 +322,12 @@ export class PassiveCdpSession {
         ...(saved.stats ?? {}),
       },
       sockets: Array.isArray(saved.sockets) ? saved.sockets.slice(0, MAX_SOCKETS) : [],
-      messages: Array.isArray(saved.messages) ? saved.messages.slice(0, MAX_MESSAGES) : [],
+      messages: sanitizedMessages,
       diagnostics: Array.isArray(saved.diagnostics) ? saved.diagnostics.slice(0, MAX_DIAGNOSTICS) : [],
       guilds,
       channels,
+      selfRolesByGuild,
+      roles,
     };
 
     if (this.state.attachedTab?.url) {
@@ -284,6 +336,15 @@ export class PassiveCdpSession {
   }
 
   getSnapshot(): PassiveCdpSnapshot {
+    const clonedSelfRoles: Record<string, string[]> = {};
+    for (const [gid, rids] of Object.entries(this.state.selfRolesByGuild)) {
+      clonedSelfRoles[gid] = [...rids];
+    }
+    const clonedRoles: Record<string, SafeRoleDirectoryItem> = {};
+    for (const [k, r] of Object.entries(this.state.roles)) {
+      clonedRoles[k] = { ...r };
+    }
+
     return {
       status: this.state.status,
       attachedTab: this.state.attachedTab ? { ...this.state.attachedTab } : null,
@@ -292,22 +353,29 @@ export class PassiveCdpSession {
       lastError: this.state.lastError,
       stats: { ...this.state.stats },
       sockets: this.state.sockets.map((s) => ({ ...s })),
-      messages: this.state.messages.map((m) => ({
-        ...m,
-        mentionedUserIds: [...m.mentionedUserIds],
-        forwards: m.forwards.map((f) => ({
-          ...f,
-          attachments: f.attachments.map((a) => ({ ...a })),
-          embeds: f.embeds.map((e) => ({ ...e })),
-        })),
-        attachments: m.attachments.map((a) => ({ ...a })),
-        embeds: Array.isArray(m.embeds) ? m.embeds.map((e) => ({ ...e })) : [],
-        replyTo: m.replyTo ? { ...m.replyTo } : null,
-        presentFields: m.presentFields ? { ...m.presentFields } : {},
-      })),
+      messages: this.state.messages.map((m) => {
+        const { authorRoleIds: _dropped, ...rest } = m;
+        return {
+          ...rest,
+          mentionedUserIds: [...m.mentionedUserIds],
+          mentionedRoleIds: Array.isArray(m.mentionedRoleIds) ? [...m.mentionedRoleIds] : [],
+          mentionsEveryone: Boolean(m.mentionsEveryone),
+          forwards: m.forwards.map((f) => ({
+            ...f,
+            attachments: f.attachments.map((a) => ({ ...a })),
+            embeds: f.embeds.map((e) => ({ ...e })),
+          })),
+          attachments: m.attachments.map((a) => ({ ...a })),
+          embeds: Array.isArray(m.embeds) ? m.embeds.map((e) => ({ ...e })) : [],
+          replyTo: m.replyTo ? { ...m.replyTo } : null,
+          presentFields: m.presentFields ? { ...m.presentFields } : {},
+        };
+      }),
       diagnostics: this.state.diagnostics.map((d) => ({ ...d })),
       guilds: { ...this.state.guilds },
       channels: { ...this.state.channels },
+      selfRolesByGuild: clonedSelfRoles,
+      roles: clonedRoles,
       updatedAt: this.state.updatedAt,
     };
   }
@@ -636,6 +704,10 @@ export class PassiveCdpSession {
       selfChanged = true;
     }
 
+    if (Array.isArray(extracted.readyGuildOrder)) {
+      this.readyGuildOrder = [...extracted.readyGuildOrder];
+    }
+
     const dirChanged = this.applyExtractedDirectory(
       extracted.guilds,
       extracted.channels,
@@ -644,6 +716,91 @@ export class PassiveCdpSession {
 
     if (selfChanged && !dirChanged) {
       this.backfillMessages();
+    }
+
+    // 自己ロール・第三者ロール・ロールカタログの解決
+    const resolvedSelfRoleUpdates = [...extracted.selfRoleUpdates];
+    for (const sup of extracted.supplementalSelfRoleUpdates) {
+      const guildId = this.readyGuildOrder[sup.guildIndex];
+      if (guildId && isSnowflakeId(guildId)) {
+        resolvedSelfRoleUpdates.push({
+          guildId,
+          roleIds: sanitizeSafeRoleIds(sup.roleIds, guildId),
+          updatedAt: sup.updatedAt,
+        });
+      }
+    }
+
+    const batchMemberRoles: MemberRoleUpdateEvent[] = [];
+    for (const mr of extracted.memberRoleUpdates) {
+      if (this.state.selfUserId && mr.userId === this.state.selfUserId) {
+        resolvedSelfRoleUpdates.push({
+          guildId: mr.guildId,
+          roleIds: mr.roleIds,
+          updatedAt: mr.updatedAt,
+        });
+      } else {
+        batchMemberRoles.push({
+          platform: DISCORD_PLATFORM,
+          guildId: mr.guildId,
+          userId: mr.userId,
+          isBot: mr.isBot,
+          roleIds: [...mr.roleIds],
+          updatedAt: mr.updatedAt,
+        });
+      }
+    }
+
+    const batchSelfRoles: SelfRoleUpdateEvent[] = [];
+    let selfRolesChanged = false;
+    for (const sr of resolvedSelfRoleUpdates) {
+      if (!isSnowflakeId(sr.guildId)) continue;
+      const cleanRoles = sanitizeSafeRoleIds(sr.roleIds, sr.guildId);
+      const prev = this.state.selfRolesByGuild[sr.guildId];
+      if (!prev || prev.length !== cleanRoles.length || prev.some((id, idx) => id !== cleanRoles[idx])) {
+        selfRolesChanged = true;
+      }
+      this.state.selfRolesByGuild[sr.guildId] = cleanRoles;
+      batchSelfRoles.push({
+        platform: DISCORD_PLATFORM,
+        guildId: sr.guildId,
+        roleIds: [...cleanRoles],
+        source: DISCORD_CDP_SOURCE,
+        updatedAt: sr.updatedAt,
+      });
+    }
+    const selfRoleGuildKeys = Object.keys(this.state.selfRolesByGuild);
+    if (selfRoleGuildKeys.length > MAX_GUILDS) {
+      const overflow = selfRoleGuildKeys.length - MAX_GUILDS;
+      for (let i = 0; i < overflow; i += 1) {
+        const key = selfRoleGuildKeys[i];
+        if (key) delete this.state.selfRolesByGuild[key];
+      }
+    }
+
+    let rolesChanged = false;
+    for (const r of extracted.roles) {
+      const key = `${r.guildId}:${r.id}`;
+      const prev = this.state.roles[key];
+      if (!prev || prev.name !== r.name) {
+        this.state.roles[key] = { ...r };
+        rolesChanged = true;
+      }
+    }
+    for (const delRole of extracted.deletedRoles) {
+      const key = `${delRole.guildId}:${delRole.roleId}`;
+      if (this.state.roles[key]) {
+        delete this.state.roles[key];
+        rolesChanged = true;
+      }
+    }
+    const roleKeys = Object.keys(this.state.roles);
+    if (roleKeys.length > MAX_CHANNELS) {
+      const overflow = roleKeys.length - MAX_CHANNELS;
+      for (let i = 0; i < overflow; i += 1) {
+        const key = roleKeys[i];
+        if (key) delete this.state.roles[key];
+      }
     }
 
     if (extracted.summaryNote && extracted.messages.length === 0) {
@@ -694,14 +851,20 @@ export class PassiveCdpSession {
     // 反応イベント（selfUserId 確定時は本人のみ通過させ、未確定時はレート制限付きで daemon 照合へ送出）
     const batchActivities = this.filterAndNormalizeActivities(extracted.activities, capturedAt);
 
-    // ディレクトリ更新（Guild/Channel 名の同期）
-    const directoryPayload = this.buildDirectoryUpdatePayload(extracted.guilds, extracted.channels);
+    // ディレクトリ更新（Guild/Channel/Role 名の同期）
+    const directoryPayload = this.buildDirectoryUpdatePayload(
+      extracted.guilds,
+      extracted.channels,
+      extracted.roles,
+    );
 
     if (
       batchEvents.length > 0 ||
       batchDeletions.length > 0 ||
       batchActivities.length > 0 ||
       batchSessionEvents.length > 0 ||
+      batchSelfRoles.length > 0 ||
+      batchMemberRoles.length > 0 ||
       directoryPayload !== undefined
     ) {
       this.emitIngestBatch({
@@ -709,6 +872,8 @@ export class PassiveCdpSession {
         ...(batchDeletions.length > 0 ? { deletions: batchDeletions } : {}),
         ...(batchActivities.length > 0 ? { activities: batchActivities } : {}),
         ...(batchSessionEvents.length > 0 ? { sessionEvents: batchSessionEvents } : {}),
+        ...(batchSelfRoles.length > 0 ? { selfRoles: batchSelfRoles } : {}),
+        ...(batchMemberRoles.length > 0 ? { memberRoles: batchMemberRoles } : {}),
         ...(directoryPayload ? { directory: directoryPayload } : {}),
       });
     }
@@ -716,6 +881,8 @@ export class PassiveCdpSession {
     if (
       dirChanged ||
       selfChanged ||
+      selfRolesChanged ||
+      rolesChanged ||
       extracted.messages.length > 0 ||
       extracted.deletions.length > 0 ||
       batchActivities.length > 0 ||
@@ -1052,6 +1219,7 @@ export class PassiveCdpSession {
   private buildDirectoryUpdatePayload(
     guilds: SafeGuildInfo[],
     channels: SafeChannelInfo[],
+    roles: SafeRoleDirectoryItem[] = [],
   ): DirectoryUpdatePayload | undefined {
     const spaces = guilds.filter((g) => Boolean(g?.id)).map((g) => ({ id: g.id, name: g.name }));
     const resolvedChannels = channels
@@ -1066,8 +1234,11 @@ export class PassiveCdpSession {
           parentId: stored?.parentId ?? ch.parentId,
         };
       });
+    const safeRoles = roles
+      .filter((r) => isSnowflakeId(r.id) && isSnowflakeId(r.guildId) && r.id !== r.guildId)
+      .map((r) => ({ id: r.id, guildId: r.guildId, name: r.name }));
 
-    if (spaces.length === 0 && resolvedChannels.length === 0) {
+    if (spaces.length === 0 && resolvedChannels.length === 0 && safeRoles.length === 0) {
       return undefined;
     }
 
@@ -1076,6 +1247,7 @@ export class PassiveCdpSession {
       source: DISCORD_CDP_SOURCE,
       ...(spaces.length > 0 ? { spaces } : {}),
       ...(resolvedChannels.length > 0 ? { channels: resolvedChannels } : {}),
+      ...(safeRoles.length > 0 ? { roles: safeRoles } : {}),
     };
   }
 
@@ -1266,28 +1438,35 @@ export class PassiveCdpSession {
   }
 
   private recordMessage(msg: DiscordCapturedMessage): void {
+    // PassiveCdpSnapshot.messages には第三者の authorRoleIds を絶対に保持しない
+    const { authorRoleIds: _dropped, ...sanitizedMsg } = msg;
     const existingIndex = this.state.messages.findIndex(
-      (m) => m.id === msg.id && m.channelId === msg.channelId,
+      (m) => m.id === sanitizedMsg.id && m.channelId === sanitizedMsg.channelId,
     );
-    let toStore = msg;
+    let toStore: DiscordCapturedMessage = sanitizedMsg;
     if (existingIndex >= 0) {
       const existing = this.state.messages[existingIndex]!;
       // 部分 MESSAGE_UPDATE で Side Panel の本文・送信者が空にならないよう安全マージ
-      if (msg.partialUpdate) {
+      if (sanitizedMsg.partialUpdate) {
         toStore = {
           ...existing,
-          ...msg,
-          content: msg.presentFields.content ? msg.content : existing.content,
-          authorId: msg.presentFields.author ? msg.authorId : existing.authorId,
-          authorName: msg.presentFields.author ? msg.authorName : existing.authorName,
-          authorIsBot: msg.presentFields.author ? msg.authorIsBot : existing.authorIsBot,
-          attachments: msg.presentFields.attachments ? msg.attachments : existing.attachments,
-          attachmentCount: msg.presentFields.attachments ? msg.attachmentCount : existing.attachmentCount,
-          forwards: msg.presentFields.forwards && msg.forwards.length > 0 ? msg.forwards : existing.forwards,
-          embeds: msg.presentFields.embeds ? msg.embeds : existing.embeds,
-          embedCount: msg.presentFields.embeds ? msg.embedCount : existing.embedCount,
-          timestamp: existing.timestamp ?? msg.timestamp,
-          editedTimestamp: msg.editedTimestamp ?? existing.editedTimestamp,
+          ...sanitizedMsg,
+          content: sanitizedMsg.presentFields.content ? sanitizedMsg.content : existing.content,
+          authorId: sanitizedMsg.presentFields.author ? sanitizedMsg.authorId : existing.authorId,
+          authorName: sanitizedMsg.presentFields.author ? sanitizedMsg.authorName : existing.authorName,
+          authorIsBot: sanitizedMsg.presentFields.author ? sanitizedMsg.authorIsBot : existing.authorIsBot,
+          attachments: sanitizedMsg.presentFields.attachments ? sanitizedMsg.attachments : existing.attachments,
+          attachmentCount: sanitizedMsg.presentFields.attachments
+            ? sanitizedMsg.attachmentCount
+            : existing.attachmentCount,
+          forwards:
+            sanitizedMsg.presentFields.forwards && sanitizedMsg.forwards.length > 0
+              ? sanitizedMsg.forwards
+              : existing.forwards,
+          embeds: sanitizedMsg.presentFields.embeds ? sanitizedMsg.embeds : existing.embeds,
+          embedCount: sanitizedMsg.presentFields.embeds ? sanitizedMsg.embedCount : existing.embedCount,
+          timestamp: existing.timestamp ?? sanitizedMsg.timestamp,
+          editedTimestamp: sanitizedMsg.editedTimestamp ?? existing.editedTimestamp,
         };
       }
       this.state.messages.splice(existingIndex, 1);
@@ -1305,19 +1484,28 @@ export class PassiveCdpSession {
     if (activities.length === 0) return [];
     const selfId = this.state.selfUserId;
     const out: NormalizedActivityEvent[] = [];
+    const nowMs = Date.parse(capturedAt);
+    const effectiveMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
 
     if (selfId) {
+      if (effectiveMs - this.peerThreadActivityWindow.windowStartMs >= 1000) {
+        this.peerThreadActivityWindow = { windowStartMs: effectiveMs, count: 0 };
+      }
       for (const act of activities) {
         if (act.actorId === selfId) {
           out.push(toNormalizedActivityEvent({ ...act, isSelf: true }));
+        } else if (act.activityType === 'thread_create' && act.guildId) {
+          // 他メンバーの新規スレッド作成は同ロール対応キャンセル照合のためレート制限付きで送出（daemon 側でメモリ照合後即破棄）
+          if (this.peerThreadActivityWindow.count < 20) {
+            this.peerThreadActivityWindow.count += 1;
+            out.push(toNormalizedActivityEvent({ ...act, isSelf: false }));
+          }
         }
       }
       return out;
     }
 
     // selfUserId 未確定時は大規模サーバーのトラフィック抑制のため 1 秒あたり最大 20 件に制限して daemon へ送出
-    const nowMs = Date.parse(capturedAt);
-    const effectiveMs = Number.isNaN(nowMs) ? Date.now() : nowMs;
     if (effectiveMs - this.unverifiedActivityWindow.windowStartMs >= 1000) {
       this.unverifiedActivityWindow = { windowStartMs: effectiveMs, count: 0 };
     }

@@ -31,6 +31,7 @@ export function runSpacesCli(argv: string[] = process.argv.slice(2)): void {
 
 オプション:
   --channels <guildId>  指定サーバー ID 配下の観測済みチャンネル一覧を表示
+  --roles <guildId>     指定サーバー ID の観測済みロールと自分所属／除外設定を表示
   --platform <name>     プラットフォーム指定（既定: discord）
   --query <keyword>     サーバー名・ID の部分一致絞り込み
   --db-file <path>      参照する SQLite DB パスを上書き
@@ -40,6 +41,7 @@ export function runSpacesCli(argv: string[] = process.argv.slice(2)): void {
 
   const jsonMode = argv.includes('--json');
   const guildIdForChannels = readArg(argv, '--channels');
+  const guildIdForRoles = readArg(argv, '--roles');
   const platform = readArg(argv, '--platform') ?? 'discord';
   const query = readArg(argv, '--query');
   const explicitDb = readArg(argv, '--db-file');
@@ -49,6 +51,67 @@ export function runSpacesCli(argv: string[] = process.argv.slice(2)): void {
 
   const store = new SqliteHistoryStore({ dbPath, readOnly: true });
   try {
+    if (guildIdForRoles) {
+      const observedSelfRoles = store.getSelfGuildRoles(platform, guildIdForRoles);
+      const selfRoleIds = observedSelfRoles ?? [];
+      const selfSet = new Set(selfRoleIds);
+      const excludeSet = new Set(config.filter.excludeRoleIds);
+      const noPeerCancelSet = new Set(config.filter.noPeerCancelRoleIds);
+      const catalog = store.listSpaceRoles(platform, guildIdForRoles);
+      const catalogMap = new Map(catalog.map((r) => [r.roleId, r.name]));
+
+      if (jsonMode) {
+        const out = selfRoleIds.map((id) => {
+          const name = catalogMap.get(id);
+          return { id, label: name ? `@${name}` : id };
+        });
+        console.log(JSON.stringify(out, null, 2));
+        return;
+      }
+
+      console.log(`観測済みロール一覧 (guildId=${guildIdForRoles}, db=${dbPath}):`);
+      if (observedSelfRoles === null) {
+        console.log(
+          '  ※ このサーバーの自己所属ロールはまだ未観測です（大規模サーバー等で READY に自分情報が含まれない場合は、該当サーバーで 1 回リアクションまたは発言すると即取得されます）。',
+        );
+      }
+
+      const seen = new Set<string>();
+      const rows: Array<{ id: string; name: string | null }> = [];
+      for (const r of catalog) {
+        seen.add(r.roleId);
+        rows.push({ id: r.roleId, name: r.name });
+      }
+      for (const id of selfRoleIds) {
+        if (!seen.has(id)) {
+          rows.push({ id, name: null });
+        }
+      }
+
+      if (rows.length === 0) {
+        console.log('  (該当サーバーのロールはまだ記録されていません)');
+        return;
+      }
+
+      for (const r of rows) {
+        const isSelf = selfSet.has(r.id);
+        const selfTag = isSelf ? '[SELF  ]' : '[OTHER ]';
+        let statusTag = '            ';
+        if (isSelf) {
+          if (excludeSet.has(r.id)) {
+            statusTag = '[EXCLUDED  ]';
+          } else if (noPeerCancelSet.has(r.id)) {
+            statusTag = '[NO-CANCEL ]';
+          } else {
+            statusTag = '[ACTIVE    ]';
+          }
+        }
+        const label = r.name ? `@${r.name}` : '(ロール名未取得)';
+        console.log(`  ${selfTag}${statusTag} ${r.id}  ${label}`);
+      }
+      return;
+    }
+
     if (guildIdForChannels) {
       const convs = store
         .listConversations({ platform, limit: 200 })
@@ -100,11 +163,21 @@ export function runSpacesCli(argv: string[] = process.argv.slice(2)): void {
       console.log('  (まだサーバー情報は記録されていません。Chrome 拡張をアタッチして Discord タブを監視してください)');
       return;
     }
+    let hasUnobservedOptInGuild = false;
     for (const s of spaces) {
       const tag = s.mentionOptedIn ? '[OPT-IN]' : '[  OFF ]';
       const name = (s.name ?? '(名称未取得)').padEnd(18, ' ');
+      const selfRoles = s.selfRoleCount ?? 0;
+      if (s.mentionOptedIn && selfRoles === 0) {
+        hasUnobservedOptInGuild = true;
+      }
       console.log(
-        `${tag} ${s.spaceId}  ${name}  (ch: ${s.channelCount}, msgs: ${s.messageCount}, 最終: ${formatDateTime(s.lastMessageAt)})`,
+        `${tag} ${s.spaceId}  ${name}  (ch: ${s.channelCount}, selfRoles: ${selfRoles}, msgs: ${s.messageCount}, 最終: ${formatDateTime(s.lastMessageAt)})`,
+      );
+    }
+    if (hasUnobservedOptInGuild) {
+      console.log(
+        '\n※ selfRoles: 0 のオプトイン済みサーバーについて: 大規模サーバー等で READY に自分情報が含まれない場合は、該当サーバーで 1 回リアクションまたは発言すると即座に自己ロールが取得されます（詳細は --roles <guildId> で確認可能）。',
       );
     }
   } finally {

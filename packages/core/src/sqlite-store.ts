@@ -19,6 +19,8 @@ import type { MentionGuildMode } from './filter.js';
 import { safeTruncate, type SafeLogger } from './sanitize.js';
 import {
   SCHEMA_VERSION,
+  sanitizeSafeRoleIds,
+  sanitizeSafeRoleName,
   type AttachmentMeta,
   type ChannelCoverageReport,
   type ConversationScope,
@@ -40,9 +42,11 @@ import {
   type OrcaWebhookContextItem,
   type ResolvedForwardSource,
   type ResolvedReplyReference,
+  type SafeRoleDirectoryItem,
   type SearchMessageHit,
   type SearchMessagesOptions,
   type SearchMessagesResult,
+  type SelfRoleUpdateEvent,
   type SpaceSummary,
 } from './schema.js';
 import {
@@ -68,6 +72,7 @@ export interface BatchIngestResult {
   coverageUpdated: number;
   sessionsUpdated: number;
   directoryUpdated: number;
+  selfRolesUpdated: number;
 }
 
 const SCHEMA_SQL = `
@@ -236,6 +241,27 @@ CREATE TABLE IF NOT EXISTS owner_activities (
 
 CREATE INDEX IF NOT EXISTS idx_owner_activities_lookup
   ON owner_activities(platform, conversation_key, target_message_id);
+
+CREATE TABLE IF NOT EXISTS self_guild_roles (
+  platform TEXT NOT NULL,
+  space_id TEXT NOT NULL,
+  role_ids_json TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (platform, space_id)
+);
+
+CREATE TABLE IF NOT EXISTS space_roles (
+  platform TEXT NOT NULL,
+  space_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (platform, space_id, role_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_space_roles_space
+  ON space_roles(platform, space_id);
 `;
 
 const SEARCH_DISCLAIMER =
@@ -643,11 +669,18 @@ export class SqliteHistoryStore {
       coverageUpdated: 0,
       sessionsUpdated: 0,
       directoryUpdated: 0,
+      selfRolesUpdated: 0,
     };
 
     this.withTransaction(db, () => {
       if (batch.directory) {
         result.directoryUpdated += this.upsertDirectoryInTx(db, batch.directory);
+      }
+      if (Array.isArray(batch.selfRoles)) {
+        for (const sr of batch.selfRoles) {
+          this.upsertSelfGuildRolesInTx(db, sr);
+          result.selfRolesUpdated += 1;
+        }
       }
       if (Array.isArray(batch.events)) {
         for (const ev of batch.events) {
@@ -781,7 +814,49 @@ export class SqliteHistoryStore {
       }
     }
 
+    if (Array.isArray(dir.roles)) {
+      count += this.upsertSpaceRolesInTx(db, dir.platform, dir.roles, nowIso);
+    }
+
     return count;
+  }
+
+  private upsertSpaceRolesInTx(
+    db: DatabaseSync,
+    platform: string,
+    roles: readonly SafeRoleDirectoryItem[],
+    nowIso: string,
+  ): number {
+    let count = 0;
+    const stmt = db.prepare(
+      `INSERT INTO space_roles(platform, space_id, role_id, name, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(platform, space_id, role_id) DO UPDATE SET
+         name = excluded.name,
+         updated_at = excluded.updated_at`,
+    );
+    for (const r of roles) {
+      if (!isSnowflakeId(r.id) || !isSnowflakeId(r.guildId) || r.id === r.guildId) continue;
+      const cleanName = sanitizeSafeRoleName(r.name, 80);
+      if (!cleanName || cleanName === '@everyone') continue;
+      stmt.run(platform, r.guildId, r.id, cleanName, nowIso);
+      count += 1;
+    }
+    return count;
+  }
+
+  private upsertSelfGuildRolesInTx(db: DatabaseSync, ev: SelfRoleUpdateEvent): void {
+    if (!isSnowflakeId(ev.guildId)) return;
+    const cleanRoleIds = sanitizeSafeRoleIds(ev.roleIds, ev.guildId);
+    const updatedAt = ev.updatedAt || new Date().toISOString();
+    db.prepare(
+      `INSERT INTO self_guild_roles(platform, space_id, role_ids_json, source, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(platform, space_id) DO UPDATE SET
+         role_ids_json = excluded.role_ids_json,
+         source = excluded.source,
+         updated_at = excluded.updated_at`,
+    ).run(ev.platform, ev.guildId, JSON.stringify(cleanRoleIds), ev.source || 'browser-cdp', updatedAt);
   }
 
   private upsertEventInTx(db: DatabaseSync, event: NormalizedMessageEvent): void {
@@ -2437,6 +2512,223 @@ export class SqliteHistoryStore {
   }
 
   /**
+   * オーナー自身のサーバー別所属ロールを更新する（第三者ロールは一切保存しない）。
+   */
+  upsertSelfGuildRoles(ev: SelfRoleUpdateEvent): void {
+    const db = this.requireWritableDb();
+    this.withTransaction(db, () => {
+      this.upsertSelfGuildRolesInTx(db, ev);
+    });
+  }
+
+  /**
+   * 指定サーバーで観測済みのオーナー所属ロール一覧を返す。未観測の場合は null を返す。
+   */
+  getSelfGuildRoles(platform: string, spaceId: string): string[] | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+    try {
+      const row = db
+        .prepare('SELECT role_ids_json FROM self_guild_roles WHERE platform = ? AND space_id = ?')
+        .get(platform, spaceId) as { role_ids_json?: string } | undefined;
+      if (!row || typeof row.role_ids_json !== 'string') return null;
+      return safeJsonParseArray<string>(row.role_ids_json);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 指定プラットフォームで観測済みの全サーバーのオーナー所属ロールマップを返す。
+   */
+  getAllSelfGuildRoles(platform = 'discord'): Record<string, string[]> {
+    const db = this.getReadableDb();
+    const out: Record<string, string[]> = {};
+    if (!db) return out;
+    try {
+      const rows = db
+        .prepare('SELECT space_id, role_ids_json FROM self_guild_roles WHERE platform = ?')
+        .all(platform) as Array<{ space_id: string; role_ids_json: string }>;
+      for (const r of rows) {
+        out[r.space_id] = safeJsonParseArray<string>(r.role_ids_json);
+      }
+    } catch {
+      // 古い読み取り専用 DB でテーブル未作成時は空マップを返す
+    }
+    return out;
+  }
+
+  /**
+   * 非 PII サーバーロールカタログを更新する。
+   */
+  upsertSpaceRoles(platform: string, roles: readonly SafeRoleDirectoryItem[]): number {
+    if (roles.length === 0) return 0;
+    const db = this.requireWritableDb();
+    const nowIso = new Date().toISOString();
+    return this.withTransaction(db, () => this.upsertSpaceRolesInTx(db, platform, roles, nowIso));
+  }
+
+  /**
+   * ロール削除イベント（GUILD_ROLE_DELETE）を受けてカタログから削除する。
+   */
+  deleteSpaceRole(platform: string, spaceId: string, roleId: string): boolean {
+    const db = this.requireWritableDb();
+    const res = db
+      .prepare('DELETE FROM space_roles WHERE platform = ? AND space_id = ? AND role_id = ?')
+      .run(platform, spaceId, roleId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  /**
+   * 指定サーバーの観測済みロールカタログ一覧を返す（名前順・ID 順）。
+   */
+  listSpaceRoles(
+    platform: string,
+    spaceId: string,
+  ): Array<{ roleId: string; name: string; updatedAt: string }> {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const rows = db
+        .prepare(
+          `SELECT role_id, name, updated_at
+           FROM space_roles
+           WHERE platform = ? AND space_id = ?
+           ORDER BY name ASC, role_id ASC`,
+        )
+        .all(platform, spaceId) as Array<{ role_id: string; name: string; updated_at: string }>;
+      return rows.map((r) => ({
+        roleId: r.role_id,
+        name: r.name,
+        updatedAt: r.updated_at,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 指定ロール ID 群に対する観測済み表示名マップ（roleId -> name）を返す。
+   */
+  resolveRoleNames(platform: string, spaceId: string, roleIds: readonly string[]): Map<string, string> {
+    const map = new Map<string, string>();
+    if (roleIds.length === 0) return map;
+    const db = this.getReadableDb();
+    if (!db) return map;
+    try {
+      const ph = roleIds.map(() => '?').join(', ');
+      const rows = db
+        .prepare(
+          `SELECT role_id, name
+           FROM space_roles
+           WHERE platform = ? AND space_id = ? AND role_id IN (${ph})`,
+        )
+        .all(platform, spaceId, ...roleIds) as Array<{ role_id: string; name: string }>;
+      for (const r of rows) {
+        map.set(r.role_id, r.name);
+      }
+    } catch {
+      // 古い読み取り専用 DB 互換
+    }
+    return map;
+  }
+
+  /**
+   * beforeDispatch 再検証用: 指定会話内で sort_key より新しい非削除・非自己・非 Bot 発言の送信者とリプライ先を取得する。
+   */
+  listNonSelfHumanMessagesAfter(
+    conversationKey: string,
+    afterSortKey: string,
+    selfUserIds: readonly string[] = [],
+  ): Array<{
+    messageId: string;
+    sortKey: string;
+    authorId: string;
+    replyToMessageId: string | null;
+    replyToAuthorId: string | null;
+    replyToSortKey: string | null;
+  }> {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    const params: SQLInputValue[] = [conversationKey, afterSortKey];
+    let selfExcludeSql = 'm.is_self = 0';
+    if (selfUserIds.length > 0) {
+      const ph = selfUserIds.map(() => '?').join(', ');
+      selfExcludeSql = `m.is_self = 0 AND m.author_id NOT IN (${ph})`;
+      params.push(...selfUserIds);
+    }
+    const rows = db
+      .prepare(
+        `SELECT m.message_id, m.sort_key, m.author_id, m.reply_to_message_id,
+                COALESCE(m.reply_to_author_id, t.author_id) AS resolved_reply_to_author_id,
+                t.sort_key AS resolved_reply_to_sort_key
+         FROM messages m
+         LEFT JOIN messages t
+           ON t.platform = m.platform
+          AND t.conversation_key = COALESCE(
+                CASE WHEN m.reply_to_channel_id IS NOT NULL THEN m.platform || ':channel:' || m.reply_to_channel_id ELSE NULL END,
+                m.conversation_key
+              )
+          AND t.message_id = m.reply_to_message_id
+         WHERE m.conversation_key = ?
+           AND m.sort_key > ?
+           AND m.is_deleted = 0
+           AND m.author_is_bot = 0
+           AND m.author_id IS NOT NULL
+           AND ${selfExcludeSql}
+         ORDER BY m.sort_key ASC`,
+      )
+      .all(...params) as Array<{
+      message_id: string;
+      sort_key: string;
+      author_id: string;
+      reply_to_message_id: string | null;
+      resolved_reply_to_author_id: string | null;
+      resolved_reply_to_sort_key: string | null;
+    }>;
+    return rows.map((r) => ({
+      messageId: r.message_id,
+      sortKey: r.sort_key,
+      authorId: r.author_id,
+      replyToMessageId: r.reply_to_message_id,
+      replyToAuthorId: r.resolved_reply_to_author_id,
+      replyToSortKey: r.resolved_reply_to_sort_key,
+    }));
+  }
+
+  /**
+   * beforeDispatch 再検証用: 起点スレッド内の非削除・非自己・非 Bot 発言者 ID 一覧を取得する。
+   */
+  listNonSelfHumanAuthorsInThread(
+    threadMessageId: string,
+    platform = 'discord',
+    selfUserIds: readonly string[] = [],
+  ): string[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    const threadConvKey = `${platform}:channel:${threadMessageId}`;
+    const params: SQLInputValue[] = [threadConvKey];
+    let selfExcludeSql = 'is_self = 0';
+    if (selfUserIds.length > 0) {
+      const ph = selfUserIds.map(() => '?').join(', ');
+      selfExcludeSql = `is_self = 0 AND author_id NOT IN (${ph})`;
+      params.push(...selfUserIds);
+    }
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT author_id
+         FROM messages
+         WHERE conversation_key = ?
+           AND is_deleted = 0
+           AND author_is_bot = 0
+           AND author_id IS NOT NULL
+           AND ${selfExcludeSql}`,
+      )
+      .all(...params) as Array<{ author_id: string }>;
+    return rows.map((r) => r.author_id);
+  }
+
+  /**
    * 観測済みサーバー（スペース）の一覧・チャンネル数・メッセージ数・オプトイン状態を返す。
    */
   listSpaces(
@@ -2505,6 +2797,21 @@ export class SqliteHistoryStore {
       last_message_at: string | null;
     }>;
 
+    const selfRoleCountMap = new Map<string, number>();
+    try {
+      const srRows = db
+        .prepare('SELECT platform, space_id, role_ids_json FROM self_guild_roles')
+        .all() as Array<{ platform: string; space_id: string; role_ids_json: string }>;
+      for (const sr of srRows) {
+        selfRoleCountMap.set(
+          `${sr.platform}:${sr.space_id}`,
+          safeJsonParseArray<string>(sr.role_ids_json).length,
+        );
+      }
+    } catch {
+      // 古い読み取り専用 DB 互換
+    }
+
     const allowedSet = new Set(opts.allowedGuildIds ?? []);
     const mode = opts.mentionGuildMode ?? 'allowlist';
 
@@ -2516,6 +2823,7 @@ export class SqliteHistoryStore {
       messageCount: Number(r.message_count ?? 0),
       lastMessageAt: r.last_message_at ?? null,
       mentionOptedIn: mode === 'all' || allowedSet.has(r.space_id),
+      selfRoleCount: selfRoleCountMap.get(`${r.platform}:${r.space_id}`) ?? 0,
     }));
   }
 
