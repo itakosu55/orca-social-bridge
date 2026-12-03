@@ -50,6 +50,7 @@ declare const chrome: {
     };
     connect(connectInfo?: { name?: string }): chrome.runtime.Port;
     sendMessage<T = unknown>(message: unknown): Promise<T>;
+    getURL(path: string): string;
     openOptionsPage(): Promise<void>;
   };
   storage: {
@@ -65,9 +66,19 @@ declare const chrome: {
   };
   tabs: {
     get(tabId: number): Promise<chrome.tabs.Tab>;
-    query(queryInfo: { active?: boolean; lastFocusedWindow?: boolean }): Promise<chrome.tabs.Tab[]>;
+    query(queryInfo: {
+      active?: boolean;
+      lastFocusedWindow?: boolean;
+      currentWindow?: boolean;
+      url?: string | string[];
+    }): Promise<chrome.tabs.Tab[]>;
+    create(createProperties: { url?: string; active?: boolean; windowId?: number }): Promise<chrome.tabs.Tab>;
+    update(tabId: number, updateProperties: { active?: boolean }): Promise<chrome.tabs.Tab>;
     onRemoved: { addListener(cb: (tabId: number) => void): void };
     onUpdated: { addListener(cb: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void): void };
+  };
+  windows?: {
+    update(windowId: number, updateInfo: { focused?: boolean }): Promise<unknown>;
   };
   debugger: {
     attach(target: { tabId?: number }, requiredVersion: string): Promise<void>;

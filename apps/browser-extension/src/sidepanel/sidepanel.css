@@ -421,6 +421,10 @@ body {
   border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
 }
 
+.banner-error {
+  margin-top: 0;
+}
+
 .hint-compact {
   margin: 6px 0 0;
   font-size: 10.5px;

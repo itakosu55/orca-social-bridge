@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   addIdToList,
   buildFullDraftFromRaw,
@@ -10,6 +10,11 @@ import {
   removeIdFromList,
   toggleIdInList,
 } from '../apps/browser-extension/src/options/filters-state.js';
+import {
+  isMatchingOptionsUrl,
+  openOptionsPageWithFallback,
+  type OpenOptionsChromeLike,
+} from '../apps/browser-extension/src/sidepanel/open-options.js';
 
 const extRoot = resolve(process.cwd(), 'apps/browser-extension');
 
@@ -68,6 +73,7 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     const files = [
       'src/service-worker.ts',
       'src/sidepanel/sidepanel.ts',
+      'src/sidepanel/open-options.ts',
       'src/options/options.ts',
       'src/options/filters-state.ts',
     ];
@@ -82,6 +88,8 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
   it('sidepanel.html と options.html に必要な UI 要素が存在し、Pending キュー UI が含まれないこと', () => {
     const sidepanelHtml = readFileSync(resolve(extRoot, 'src/sidepanel/sidepanel.html'), 'utf8');
     expect(sidepanelHtml).toContain('id="open-options-btn"');
+    expect(sidepanelHtml).toContain('id="pipeline-open-options-btn"');
+    expect(sidepanelHtml).toContain('id="sidepanel-error-banner"');
     expect(sidepanelHtml).toContain('id="tab-btn-dashboard"');
     expect(sidepanelHtml).toContain('id="tab-btn-logs"');
     expect(sidepanelHtml).toContain('id="stage-ext-badge"');
@@ -89,6 +97,10 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(sidepanelHtml).toContain('id="stage-webhook-badge"');
     expect(sidepanelHtml).not.toContain('/v1/pending');
     expect(sidepanelHtml).not.toContain('pending-list');
+
+    const sidepanelTs = readFileSync(resolve(extRoot, 'src/sidepanel/sidepanel.ts'), 'utf8');
+    expect(sidepanelTs).toContain('openOptionsPageWithFallback');
+    expect(sidepanelTs).not.toContain('void chrome.runtime.openOptionsPage()');
 
     const optionsHtml = readFileSync(resolve(extRoot, 'src/options/options.html'), 'utf8');
     expect(optionsHtml).toContain('id="bridge-url"');
@@ -101,10 +113,162 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(optionsHtml).toContain('id="save-filters-btn"');
     expect(optionsHtml).toContain('id="json-tools-details"');
 
-    // ビルド済み dist も存在すれば options 出力を確認
+    // ビルド済み dist も存在すれば options 出力および dist/manifest.json 整合性を確認
+    const distManifestPath = resolve(extRoot, 'dist/manifest.json');
+    if (existsSync(distManifestPath)) {
+      const distManifest = JSON.parse(readFileSync(distManifestPath, 'utf8')) as {
+        options_ui?: { page: string; open_in_tab?: boolean };
+        options_page?: string;
+      };
+      const optionsPagePath = distManifest.options_ui?.page ?? distManifest.options_page;
+      expect(optionsPagePath).toBe('options/options.html');
+      expect(existsSync(resolve(extRoot, 'dist', optionsPagePath!))).toBe(true);
+    }
     const distOptionsJs = resolve(extRoot, 'dist/options/options.js');
     if (existsSync(distOptionsJs)) {
       expect(readFileSync(distOptionsJs, 'utf8').length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('browser-extension: 設定画面オープン（openOptionsPageWithFallback）', () => {
+  const OPTIONS_URL = 'chrome-extension://test-ext-id/options/options.html';
+
+  it('chrome.runtime.openOptionsPage() が成功した場合はそのまま完了すること', async () => {
+    const openOptionsPage = vi.fn(async () => {});
+    const tabsCreate = vi.fn(async () => ({ id: 99, url: OPTIONS_URL }));
+    const api: OpenOptionsChromeLike = {
+      runtime: {
+        openOptionsPage,
+        getURL: (path) => `chrome-extension://test-ext-id/${path}`,
+      },
+      tabs: {
+        create: tabsCreate,
+      },
+    };
+
+    const res = await openOptionsPageWithFallback(api);
+    expect(res).toEqual({ ok: true, method: 'runtime.openOptionsPage' });
+    expect(openOptionsPage).toHaveBeenCalledTimes(1);
+    expect(tabsCreate).not.toHaveBeenCalled();
+  });
+
+  it('openOptionsPage() が "Could not create an options page." で reject された場合、既存タブが無ければ chrome.tabs.create() へフォールバックすること', async () => {
+    const openOptionsPage = vi.fn(async () => {
+      throw new Error('Could not create an options page.');
+    });
+    const tabsQuery = vi.fn(async () => []);
+    const tabsUpdate = vi.fn(async () => undefined);
+    const tabsCreate = vi.fn(async () => ({ id: 42, url: OPTIONS_URL }));
+
+    const api: OpenOptionsChromeLike = {
+      runtime: {
+        openOptionsPage,
+        getURL: (path) => `chrome-extension://test-ext-id/${path}`,
+      },
+      tabs: {
+        query: tabsQuery,
+        update: tabsUpdate,
+        create: tabsCreate,
+      },
+    };
+
+    const res = await openOptionsPageWithFallback(api);
+    expect(res).toEqual({ ok: true, method: 'tabs.create', tabId: 42 });
+    expect(tabsQuery).toHaveBeenCalledWith({ url: `${OPTIONS_URL}*` });
+    expect(tabsUpdate).not.toHaveBeenCalled();
+    expect(tabsCreate).toHaveBeenCalledWith({ url: OPTIONS_URL, active: true });
+  });
+
+  it('openOptionsPage() 失敗時に既に開いている options.html タブ（ハッシュ付き含む）があれば再利用（アクティブ化）すること', async () => {
+    const openOptionsPage = vi.fn(async () => {
+      throw new Error('Could not create an options page.');
+    });
+    const tabsQuery = vi.fn(async () => [
+      { id: 15, windowId: 7, url: `${OPTIONS_URL}#section-filters` },
+    ]);
+    const tabsUpdate = vi.fn(async () => ({ id: 15, windowId: 7, url: `${OPTIONS_URL}#section-filters` }));
+    const tabsCreate = vi.fn(async () => ({ id: 99, url: OPTIONS_URL }));
+    const windowsUpdate = vi.fn(async () => ({}));
+
+    const api: OpenOptionsChromeLike = {
+      runtime: {
+        openOptionsPage,
+        getURL: (path) => `chrome-extension://test-ext-id/${path}`,
+      },
+      tabs: {
+        query: tabsQuery,
+        update: tabsUpdate,
+        create: tabsCreate,
+      },
+      windows: {
+        update: windowsUpdate,
+      },
+    };
+
+    const res = await openOptionsPageWithFallback(api);
+    expect(res).toEqual({ ok: true, method: 'tabs.update', tabId: 15 });
+    expect(tabsUpdate).toHaveBeenCalledWith(15, { active: true });
+    expect(windowsUpdate).toHaveBeenCalledWith(7, { focused: true });
+    expect(tabsCreate).not.toHaveBeenCalled();
+  });
+
+  it('tabs.query / tabs.update が失敗しても tabs.create() で新規タブ作成を試みること', async () => {
+    const openOptionsPage = vi.fn(async () => {
+      throw new Error('Could not create an options page.');
+    });
+    const tabsQuery = vi.fn(async () => {
+      throw new Error('tabs.query failed');
+    });
+    const tabsUpdate = vi.fn(async () => undefined);
+    const tabsCreate = vi.fn(async () => ({ id: 55, url: OPTIONS_URL }));
+
+    const api: OpenOptionsChromeLike = {
+      runtime: {
+        openOptionsPage,
+        getURL: (path) => `chrome-extension://test-ext-id/${path}`,
+      },
+      tabs: {
+        query: tabsQuery,
+        update: tabsUpdate,
+        create: tabsCreate,
+      },
+    };
+
+    const res = await openOptionsPageWithFallback(api);
+    expect(res).toEqual({ ok: true, method: 'tabs.create', tabId: 55 });
+    expect(tabsCreate).toHaveBeenCalledWith({ url: OPTIONS_URL, active: true });
+  });
+
+  it('openOptionsPage() とフォールバックの両方が失敗しても reject せずエラーメッセージを返すこと', async () => {
+    const api: OpenOptionsChromeLike = {
+      runtime: {
+        openOptionsPage: async () => {
+          throw new Error('Could not create an options page.');
+        },
+        getURL: (path) => `chrome-extension://test-ext-id/${path}`,
+      },
+      tabs: {
+        query: async () => [],
+        update: async () => undefined,
+        create: async () => {
+          throw new Error('No current window');
+        },
+      },
+    };
+
+    const res = await openOptionsPageWithFallback(api);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toContain('Could not create an options page.');
+      expect(res.error).toContain('No current window');
+    }
+  });
+
+  it('isMatchingOptionsUrl が完全一致・ハッシュ・クエリ付きのみ一致判定すること', () => {
+    expect(isMatchingOptionsUrl(OPTIONS_URL, OPTIONS_URL)).toBe(true);
+    expect(isMatchingOptionsUrl(`${OPTIONS_URL}#section-filters`, OPTIONS_URL)).toBe(true);
+    expect(isMatchingOptionsUrl(`${OPTIONS_URL}?tab=1`, OPTIONS_URL)).toBe(true);
+    expect(isMatchingOptionsUrl(`${OPTIONS_URL}.bak`, OPTIONS_URL)).toBe(false);
   });
 });

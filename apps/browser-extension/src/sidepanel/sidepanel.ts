@@ -8,6 +8,7 @@ import type {
   SocketMeta,
 } from '@orca-social-bridge/adapter-discord-cdp';
 import type { BridgeDeliveryStats, BridgeHealthStats } from '@orca-social-bridge/extension-core';
+import { openOptionsPageWithFallback } from './open-options.js';
 
 interface SafeBridgeSettingsView {
   enabled: boolean;
@@ -65,6 +66,7 @@ export interface SocialAppCardModel {
 
 const statusBadgeEl = document.getElementById('status-badge') as HTMLElement;
 const openOptionsBtn = document.getElementById('open-options-btn') as HTMLButtonElement;
+const sidepanelErrorBannerEl = document.getElementById('sidepanel-error-banner') as HTMLElement;
 const tabBtnDashboard = document.getElementById('tab-btn-dashboard') as HTMLButtonElement;
 const tabBtnLogs = document.getElementById('tab-btn-logs') as HTMLButtonElement;
 const panelDashboard = document.getElementById('panel-dashboard') as HTMLElement;
@@ -115,8 +117,30 @@ interface DiscordCardDom {
 
 let discordCardDom: DiscordCardDom | null = null;
 
-function openOptionsPage(): void {
-  void chrome.runtime.openOptionsPage();
+function showSidepanelError(message: string): void {
+  sidepanelErrorBannerEl.hidden = false;
+  sidepanelErrorBannerEl.textContent = message;
+}
+
+function clearSidepanelError(): void {
+  sidepanelErrorBannerEl.hidden = true;
+  sidepanelErrorBannerEl.textContent = '';
+}
+
+async function openOptionsPage(): Promise<void> {
+  try {
+    const result = await openOptionsPageWithFallback(chrome);
+    if (result.ok) {
+      clearSidepanelError();
+      return;
+    }
+    console.warn('[OrcaSocialBridge] 設定画面のオープンに失敗:', result.error);
+    showSidepanelError(result.error);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn('[OrcaSocialBridge] 設定画面のオープンで予期しないエラー:', err);
+    showSidepanelError(`設定画面を開けませんでした (${message})`);
+  }
 }
 
 function setActiveTab(tab: 'dashboard' | 'logs'): void {
@@ -881,8 +905,12 @@ function connectLivePort(): void {
 
 // --- イベントハンドラ ---
 
-openOptionsBtn.addEventListener('click', openOptionsPage);
-pipelineOpenOptionsBtn.addEventListener('click', openOptionsPage);
+openOptionsBtn.addEventListener('click', () => {
+  void openOptionsPage();
+});
+pipelineOpenOptionsBtn.addEventListener('click', () => {
+  void openOptionsPage();
+});
 tabBtnDashboard.addEventListener('click', () => setActiveTab('dashboard'));
 tabBtnLogs.addEventListener('click', () => setActiveTab('logs'));
 refreshHealthBtn.addEventListener('click', () => {
