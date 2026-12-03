@@ -1,6 +1,6 @@
 // マルチ SNS 共通イベントスキーマおよび Orca Webhook・検索・カバレッジ型定義・バリデーション
 
-import { safeTruncate, sanitizeUrl } from './sanitize.js';
+import { safeTruncate, sanitizeUrl, validateDiscordAttachmentUrl } from './sanitize.js';
 import { isSnowflakeId } from './snowflake.js';
 
 export const SCHEMA_VERSION = '1' as const;
@@ -24,9 +24,17 @@ export type MessageCaptureOrigin =
   | 'migration_v1'
   | 'ws_delete';
 
+export type AttachmentDownloadStatus =
+  | 'pending'
+  | 'downloaded'
+  | 'skipped_scope'
+  | 'skipped_too_large'
+  | 'failed'
+  | 'pruned';
+
 /**
  * 添付ファイルの非機密メタ情報のみを保持する型。
- * 署名付き CDN URL 等のトークンを含みうるフィールドは保持しない。
+ * 署名付き CDN URL 等のトークンを含みうるフィールドは永続化・Webhook・MCP 出力へ保持しない。
  */
 export interface AttachmentMeta {
   id: string;
@@ -36,6 +44,33 @@ export interface AttachmentMeta {
   width: number | null;
   height: number | null;
   description: string | null;
+  /** 一過性フィールド: 拡張 → bridge-daemon 間のダウンロード用（SQLite・pending.json・Webhook・MCP・ログには絶対保存/出力しない） */
+  transientDownloadUrl?: string;
+  /** ローカル保存済みファイルの絶対パス（出力エンリッチ用・未保存/削除済み時は null） */
+  localPath?: string | null;
+  /** ローカルダウンロード状態 */
+  downloadStatus?: AttachmentDownloadStatus;
+}
+
+export interface MentionedUserRef {
+  id: string;
+  displayName: string;
+}
+
+export interface ResolvedUserMention {
+  id: string;
+  displayName: string | null;
+  isSelf: boolean;
+}
+
+export interface ResolvedRoleMention {
+  id: string;
+  name: string | null;
+}
+
+export interface ResolvedMentions {
+  users: ResolvedUserMention[];
+  roles: ResolvedRoleMention[];
 }
 
 /**
@@ -105,12 +140,18 @@ export interface NormalizedMessageBody {
   isSelf: boolean;
   mentionsSelf: boolean;
   mentionedUserIds: string[];
+  /** 安全な表示名付きメンションユーザー一覧（global_name / username のみ、PII 非参照） */
+  mentionedUsers?: MentionedUserRef[];
   mentionedRoleIds?: string[];
   mentionsEveryone?: boolean;
   /** 一過性フィールド: WS MESSAGE_CREATE の送信者ロール一覧（SQLite・pending.json・スナップショットには保存しない） */
   authorRoleIds?: string[];
   repliedToUserId: string | null;
   content: string;
+  /** メンション ID を表示名・ロール名へ解決した読みやすいテキスト（出力エンリッチ用） */
+  resolvedContent?: string;
+  /** 参照されたユーザー・ロールメンションの解決対応表（出力エンリッチ用） */
+  resolvedMentions?: ResolvedMentions;
   forwards: ForwardSnapshot[];
   attachments: AttachmentMeta[];
   embedCount: number;
@@ -228,6 +269,7 @@ export interface MemberRoleUpdateEvent {
 export interface DirectoryUpdatePayload {
   platform: string;
   source: string;
+  selfUserId?: string | null;
   spaces?: Array<{ id: string; name: string | null }>;
   channels?: Array<{
     id: string;
@@ -289,6 +331,8 @@ export interface OrcaWebhookMessageItem {
   authorIsBot: boolean;
   mentionsSelf: boolean;
   content: string;
+  resolvedContent?: string;
+  resolvedMentions?: ResolvedMentions;
   referenceType?: MessageReferenceType | null;
   replyTo?: MessageReplyRef | null;
   forwards: ForwardSnapshot[];
@@ -312,6 +356,8 @@ export interface OrcaWebhookContextItem {
   authorName: string;
   isSelf: boolean;
   content: string;
+  resolvedContent?: string;
+  resolvedMentions?: ResolvedMentions;
   forwardsCount: number;
   attachmentsCount: number;
   timestamp: string | null;
@@ -541,6 +587,58 @@ export interface MessageContextResult {
   coverage?: MessageContextCoverage;
 }
 
+export interface ListActiveConversationsOptions {
+  after?: string;
+  before?: string;
+  platform?: string;
+  scope?: ConversationScope;
+  guildId?: string;
+  guildName?: string;
+  limit?: number;
+}
+
+export interface ActiveConversationSummary {
+  conversationKey: string;
+  platform: string;
+  scope: ConversationScope;
+  guild: GuildRef | null;
+  channel: { id: string; name: string | null; parentId: string | null };
+  messageCountInRange: number;
+  selfMessageCountInRange: number;
+  otherMessageCountInRange: number;
+  firstMessageAt: string;
+  lastMessageAt: string;
+  hasAttachmentsInRange: boolean;
+  participants: string[];
+  channelJumpUrl: string | null;
+}
+
+export interface ListActiveConversationsResult {
+  after: string;
+  before: string | null;
+  count: number;
+  conversations: ActiveConversationSummary[];
+}
+
+export interface GetMessagesInRangeOptions {
+  conversationKey: string;
+  after: string;
+  before?: string;
+  afterMessageId?: string;
+  limit?: number;
+  includeDeleted?: boolean;
+}
+
+export interface GetMessagesInRangeResult {
+  conversationKey: string;
+  after: string;
+  before: string | null;
+  messages: NormalizedMessageEvent[];
+  hasMore: boolean;
+  nextAfterMessageId: string | null;
+  coverage: ChannelCoverageReport;
+}
+
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 const VALID_SCOPES = new Set<ConversationScope>(['dm', 'guild', 'group', 'unknown']);
@@ -604,16 +702,21 @@ export function sanitizeSafeRoleName(rawName: unknown, maxLength = 80): string |
 }
 
 /**
- * 添付メタ情報のホワイトリスト正規化。URL 等の機密フィールドは一切取り込まない。
+ * 添付メタ情報のホワイトリスト正規化。
+ * `allowTransientUrl: true` の場合のみ検証済みの `transientDownloadUrl` を一時保持する（SQLite / ログ / Webhook / MCP には非永続）。
+ * 生の `url` / `proxy_url` 等は常に破棄する。
  */
-export function sanitizeAttachmentMeta(raw: unknown): AttachmentMeta | null {
+export function sanitizeAttachmentMeta(
+  raw: unknown,
+  opts: { allowTransientUrl?: boolean } = {},
+): AttachmentMeta | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   const id = asNonEmptyString(obj.id, 120);
   const filename = asNonEmptyString(obj.filename, 240);
   if (!id || !filename) return null;
 
-  return {
+  const meta: AttachmentMeta = {
     id,
     filename,
     contentType: asNonEmptyString(obj.contentType ?? obj.content_type, 120),
@@ -622,6 +725,24 @@ export function sanitizeAttachmentMeta(raw: unknown): AttachmentMeta | null {
     height: asNullableNumber(obj.height),
     description: asNonEmptyString(obj.description, 300),
   };
+
+  if (opts.allowTransientUrl) {
+    const validTransientUrl = validateDiscordAttachmentUrl(obj.transientDownloadUrl);
+    if (validTransientUrl) {
+      meta.transientDownloadUrl = validTransientUrl;
+    }
+  }
+
+  return meta;
+}
+
+/**
+ * 永続化・Webhook・MCP 出力向けに一過性フィールド（transientDownloadUrl）を確実に除去する。
+ */
+export function stripTransientAttachmentUrl(att: AttachmentMeta): AttachmentMeta {
+  if (!('transientDownloadUrl' in att)) return { ...att };
+  const { transientDownloadUrl: _dropped, ...rest } = att;
+  return rest;
 }
 
 /**
@@ -799,13 +920,31 @@ export function parseNormalizedMessageEvent(input: unknown): ValidationResult<No
     }
   }
 
+  const mentionedUsers: MentionedUserRef[] = [];
+  const seenMentionedUserIds = new Set<string>();
+  if (Array.isArray(m.mentionedUsers)) {
+    for (const u of m.mentionedUsers.slice(0, 50)) {
+      if (!u || typeof u !== 'object') continue;
+      const uo = u as Record<string, unknown>;
+      const uid = asNonEmptyString(uo.id, 120);
+      const displayName = sanitizeSafeRoleName(uo.displayName, 120);
+      if (uid && displayName && !seenMentionedUserIds.has(uid)) {
+        seenMentionedUserIds.add(uid);
+        mentionedUsers.push({ id: uid, displayName });
+        if (!mentionedUserIds.includes(uid)) {
+          mentionedUserIds.push(uid);
+        }
+      }
+    }
+  }
+
   const mentionedRoleIds = sanitizeSafeRoleIds(m.mentionedRoleIds, guild?.id ?? null);
   const authorRoleIds = sanitizeSafeRoleIds(m.authorRoleIds, guild?.id ?? null);
 
   const attachments: AttachmentMeta[] = [];
   if (Array.isArray(m.attachments)) {
     for (const att of m.attachments.slice(0, 20)) {
-      const normalized = sanitizeAttachmentMeta(att);
+      const normalized = sanitizeAttachmentMeta(att, { allowTransientUrl: true });
       if (normalized) attachments.push(normalized);
     }
   }
@@ -865,6 +1004,7 @@ export function parseNormalizedMessageEvent(input: unknown): ValidationResult<No
     jumpUrl: rawJumpUrl,
   };
 
+  if (mentionedUsers.length > 0) message.mentionedUsers = mentionedUsers;
   if (mentionedRoleIds.length > 0) message.mentionedRoleIds = mentionedRoleIds;
   if (typeof m.mentionsEveryone === 'boolean') message.mentionsEveryone = m.mentionsEveryone;
   if (Array.isArray(m.authorRoleIds)) message.authorRoleIds = authorRoleIds;
@@ -1086,11 +1226,14 @@ export function parseDirectoryUpdate(input: unknown): ValidationResult<Directory
     }
   }
 
+  const selfUserId = asNonEmptyString(obj.selfUserId, 120);
+
   return {
     ok: true,
     value: {
       platform,
       source,
+      ...(selfUserId ? { selfUserId } : {}),
       spaces,
       channels,
       ...(roles.length > 0 ? { roles } : {}),

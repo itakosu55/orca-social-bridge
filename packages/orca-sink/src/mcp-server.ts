@@ -8,10 +8,16 @@ import {
   isLoopbackUrl,
   LocalHistoryStore,
   parseSearchQuery,
+  resolveMentionsInText,
   SqliteHistoryStore,
+  type ActiveConversationSummary,
   type ChannelCoverageReport,
   type ConversationScope,
   type ConversationSummary,
+  type GetMessagesInRangeOptions,
+  type GetMessagesInRangeResult,
+  type ListActiveConversationsOptions,
+  type ListActiveConversationsResult,
   type MessageContextResult,
   type NormalizedMessageEvent,
   type SearchMessageHit,
@@ -61,6 +67,8 @@ export interface McpDataProvider {
     opts?: { after?: string; before?: string },
   ): Promise<ChannelCoverageReport>;
   listSpaces(opts?: { platform?: string; query?: string }): Promise<SpaceSummary[]>;
+  listActiveConversations(opts?: ListActiveConversationsOptions): Promise<ListActiveConversationsResult>;
+  getMessagesInRange(opts: GetMessagesInRangeOptions): Promise<GetMessagesInRangeResult>;
 }
 
 /**
@@ -86,6 +94,12 @@ export function createSqliteDataProvider(store: SqliteHistoryStore): McpDataProv
     },
     async listSpaces(opts) {
       return store.listSpaces(opts);
+    },
+    async listActiveConversations(opts) {
+      return store.listActiveConversations(opts);
+    },
+    async getMessagesInRange(opts) {
+      return store.getMessagesInRange(opts);
     },
   };
 }
@@ -290,6 +304,136 @@ export function createStoreDataProvider(store: LocalHistoryStore): McpDataProvid
       }
       return [...spaceMap.values()];
     },
+    async listActiveConversations(opts = {}) {
+      store.reloadFromDisk();
+      const afterIso =
+        opts.after && opts.after.trim().length > 0
+          ? new Date(Date.parse(opts.after.trim())).toISOString()
+          : new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      if (Number.isNaN(Date.parse(afterIso))) {
+        throw new Error(`after は有効な ISO-8601 日時で指定してください: ${opts.after}`);
+      }
+      const beforeMs = opts.before?.trim() ? Date.parse(opts.before.trim()) : null;
+      if (beforeMs !== null && Number.isNaN(beforeMs)) {
+        throw new Error(`before は有効な ISO-8601 日時で指定してください: ${opts.before}`);
+      }
+      const afterMs = Date.parse(afterIso);
+      const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+
+      const convs = store.listConversations({
+        platform: opts.platform,
+        scope: opts.scope,
+        limit: 200,
+      });
+      const active: ActiveConversationSummary[] = [];
+      for (const conv of convs) {
+        if (opts.guildId && conv.guild?.id !== opts.guildId) continue;
+        if (opts.guildName && !(conv.guild?.name ?? '').toLowerCase().includes(opts.guildName.toLowerCase())) continue;
+
+        const msgs = store.getRecentMessages(conv.conversationKey, 200).filter((ev) => {
+          if (ev.message.isDeleted) return false;
+          const ms = Date.parse(ev.message.timestamp ?? ev.message.capturedAt);
+          if (Number.isNaN(ms) || ms < afterMs) return false;
+          if (beforeMs !== null && ms > beforeMs) return false;
+          return true;
+        });
+        if (msgs.length === 0) continue;
+
+        const participants: string[] = [];
+        for (const m of msgs) {
+          if (m.message.authorName && !participants.includes(m.message.authorName) && participants.length < 20) {
+            participants.push(m.message.authorName);
+          }
+        }
+        const selfCount = msgs.filter((m) => m.message.isSelf).length;
+        active.push({
+          conversationKey: conv.conversationKey,
+          platform: conv.platform,
+          scope: conv.scope,
+          guild: conv.guild,
+          channel: conv.channel,
+          messageCountInRange: msgs.length,
+          selfMessageCountInRange: selfCount,
+          otherMessageCountInRange: msgs.length - selfCount,
+          firstMessageAt: msgs[0]!.message.timestamp ?? msgs[0]!.message.capturedAt,
+          lastMessageAt: msgs[msgs.length - 1]!.message.timestamp ?? msgs[msgs.length - 1]!.message.capturedAt,
+          hasAttachmentsInRange: msgs.some((m) => m.message.attachments.length > 0),
+          participants,
+          channelJumpUrl:
+            conv.platform === 'discord'
+              ? buildDiscordJumpUrl({
+                  guildId: conv.guild?.id ?? null,
+                  scope: conv.scope,
+                  channelId: conv.channel.id,
+                  messageId: null,
+                })
+              : null,
+        });
+      }
+      active.sort((a, b) => Date.parse(b.lastMessageAt) - Date.parse(a.lastMessageAt));
+      const sliced = active.slice(0, limit);
+      return {
+        after: afterIso,
+        before: beforeMs !== null ? new Date(beforeMs).toISOString() : null,
+        count: sliced.length,
+        conversations: sliced,
+      };
+    },
+    async getMessagesInRange(opts) {
+      store.reloadFromDisk();
+      const afterMs = Date.parse(opts.after);
+      if (Number.isNaN(afterMs)) {
+        throw new Error(`after は有効な ISO-8601 日時で指定してください: ${opts.after}`);
+      }
+      const beforeMs = opts.before?.trim() ? Date.parse(opts.before.trim()) : null;
+      if (beforeMs !== null && Number.isNaN(beforeMs)) {
+        throw new Error(`before は有効な ISO-8601 日時で指定してください: ${opts.before}`);
+      }
+      const limit = Math.max(1, Math.min(opts.limit ?? 100, 300));
+      const includeDeleted = opts.includeDeleted ?? false;
+
+      let msgs = store.getRecentMessages(opts.conversationKey, 500).filter((ev) => {
+        if (!includeDeleted && ev.message.isDeleted) return false;
+        const ms = Date.parse(ev.message.timestamp ?? ev.message.capturedAt);
+        if (Number.isNaN(ms) || ms < afterMs) return false;
+        if (beforeMs !== null && ms > beforeMs) return false;
+        return true;
+      });
+      if (opts.afterMessageId) {
+        const idx = msgs.findIndex((m) => m.message.id === opts.afterMessageId);
+        if (idx >= 0) msgs = msgs.slice(idx + 1);
+      }
+      const hasMore = msgs.length > limit;
+      const sliced = msgs.slice(0, limit).map((ev) => {
+        const resolved = resolveMentionsInText({
+          content: ev.message.content,
+          mentionedUserIds: ev.message.mentionedUserIds,
+          mentionedRoleIds: ev.message.mentionedRoleIds,
+          inlineUsers: ev.message.mentionedUsers,
+        });
+        return {
+          ...ev,
+          message: {
+            ...ev.message,
+            resolvedContent: resolved.resolvedContent,
+            ...(resolved.resolvedMentions ? { resolvedMentions: resolved.resolvedMentions } : {}),
+          },
+        };
+      });
+      const coverage = await this.getChannelCoverage(opts.conversationKey, {
+        after: new Date(afterMs).toISOString(),
+        before: beforeMs !== null ? new Date(beforeMs).toISOString() : undefined,
+      });
+      return {
+        conversationKey: opts.conversationKey,
+        after: new Date(afterMs).toISOString(),
+        before: beforeMs !== null ? new Date(beforeMs).toISOString() : null,
+        messages: sliced,
+        hasMore,
+        nextAfterMessageId: hasMore && sliced.length > 0 ? sliced[sliced.length - 1]!.message.id : null,
+        coverage,
+      };
+    },
   };
 }
 
@@ -402,6 +546,29 @@ export function createHttpBridgeDataProvider(opts: {
       const qStr = qs.toString();
       const data = await getJson<{ spaces: SpaceSummary[] }>(`/v1/spaces${qStr ? `?${qStr}` : ''}`);
       return data.spaces ?? [];
+    },
+    async listActiveConversations(params = {}) {
+      const qs = new URLSearchParams();
+      if (params.after) qs.set('after', params.after);
+      if (params.before) qs.set('before', params.before);
+      if (params.platform) qs.set('platform', params.platform);
+      if (params.scope) qs.set('scope', params.scope);
+      if (params.guildId) qs.set('guildId', params.guildId);
+      if (params.guildName) qs.set('guildName', params.guildName);
+      if (params.limit !== undefined) qs.set('limit', String(params.limit));
+      const qStr = qs.toString();
+      return getJson<ListActiveConversationsResult>(`/v1/conversations/active${qStr ? `?${qStr}` : ''}`);
+    },
+    async getMessagesInRange(params) {
+      const qs = new URLSearchParams({
+        conversationKey: params.conversationKey,
+        after: params.after,
+      });
+      if (params.before) qs.set('before', params.before);
+      if (params.afterMessageId) qs.set('afterMessageId', params.afterMessageId);
+      if (params.limit !== undefined) qs.set('limit', String(params.limit));
+      if (params.includeDeleted !== undefined) qs.set('includeDeleted', params.includeDeleted ? '1' : '0');
+      return getJson<GetMessagesInRangeResult>(`/v1/messages/range?${qs.toString()}`);
     },
   };
 }
@@ -667,6 +834,86 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'list_active_conversations',
+    description:
+      '日次バッチ振り返り向け: 指定期間内に 1 件以上の未削除メッセージ（自己発言含む）が存在するアクティブ会話一覧を集計付きで取得します（読み取り専用）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        after: {
+          type: 'string',
+          description: '対象期間の開始日時 (ISO-8601、省略時は現在から 24 時間前)',
+        },
+        before: {
+          type: 'string',
+          description: '対象期間の終了日時 (ISO-8601、任意)',
+        },
+        platform: {
+          type: 'string',
+          description: 'SNS プラットフォームで絞り込み（例: discord）',
+        },
+        scope: {
+          type: 'string',
+          enum: ['dm', 'guild', 'group', 'unknown'],
+          description: '会話スコープで絞り込み',
+        },
+        guildId: {
+          type: 'string',
+          description: 'サーバー / スペース ID',
+        },
+        guildName: {
+          type: 'string',
+          description: 'サーバー / スペース名の部分一致フィルタ',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: '最大取得件数（既定 50）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_messages_in_range',
+    description:
+      '日次バッチ振り返り向け: 指定会話の指定期間内メッセージを時系列順（古→新）かつページネーション・メンション解決・添付ローカルパス・カバレッジ付きで取得します（読み取り専用）。',
+    inputSchema: {
+      type: 'object',
+      required: ['conversationKey', 'after'],
+      properties: {
+        conversationKey: {
+          type: 'string',
+          description: '会話キー（例: discord:channel:1234567890）',
+        },
+        after: {
+          type: 'string',
+          description: '対象期間の開始日時 (ISO-8601、必須)',
+        },
+        before: {
+          type: 'string',
+          description: '対象期間の終了日時 (ISO-8601、任意)',
+        },
+        afterMessageId: {
+          type: 'string',
+          description: 'ページネーション用カーソル（このメッセージ ID より後のメッセージを取得）',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 300,
+          description: '最大取得件数（既定 100）',
+        },
+        includeDeleted: {
+          type: 'boolean',
+          description: '論理削除済みメッセージを含めるか（既定 false）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
@@ -918,6 +1165,43 @@ export class McpHistoryServer {
         query: optString(args.query),
       });
       return { count: spaces.length, spaces };
+    }
+
+    if (name === 'list_active_conversations') {
+      const scope =
+        typeof args.scope === 'string' && ['dm', 'guild', 'group', 'unknown'].includes(args.scope)
+          ? (args.scope as ConversationScope)
+          : undefined;
+      const result = await this.provider.listActiveConversations({
+        after: optString(args.after),
+        before: optString(args.before),
+        platform: optString(args.platform),
+        scope,
+        guildId: optString(args.guildId),
+        guildName: optString(args.guildName),
+        limit: optInt(args.limit, 50),
+      });
+      return { ...result };
+    }
+
+    if (name === 'get_messages_in_range') {
+      const conversationKey = optString(args.conversationKey);
+      if (!conversationKey) {
+        throw new Error('conversationKey は必須です');
+      }
+      const after = optString(args.after);
+      if (!after) {
+        throw new Error('after は必須です');
+      }
+      const result = await this.provider.getMessagesInRange({
+        conversationKey,
+        after,
+        before: optString(args.before),
+        afterMessageId: optString(args.afterMessageId),
+        limit: optInt(args.limit, 100),
+        includeDeleted: optBool(args.includeDeleted) ?? false,
+      });
+      return { ...result };
     }
 
     throw new Error(`未定義のツールです: ${name}`);

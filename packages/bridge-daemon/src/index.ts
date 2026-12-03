@@ -10,6 +10,7 @@ import { createBridgeServer } from './server.js';
 export * from './config.js';
 export * from './server.js';
 export * from './cli-spaces.js';
+export * from './attachment-manager.js';
 
 async function main(): Promise<void> {
   const config = loadBridgeConfig();

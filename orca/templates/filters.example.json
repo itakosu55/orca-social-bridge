@@ -34,6 +34,12 @@
     "allowAuthorIds": []
   },
   "selfUserIds": [],
+  "attachments": {
+    "autoDownload": true,
+    "maxBytes": 26214400,
+    "retentionDays": 90,
+    "maxTotalBytes": 5368709120
+  },
   "timing": {
     "unrepliedDelayMs": 1800000,
     "maxWaitMs": 0,

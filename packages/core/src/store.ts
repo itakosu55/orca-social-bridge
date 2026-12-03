@@ -4,13 +4,15 @@
 
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { resolveMentionsInText } from './mention-resolver.js';
 import { safeTruncate, type SafeLogger } from './sanitize.js';
-import type {
-  ConversationScope,
-  ConversationSummary,
-  GuildRef,
-  NormalizedMessageEvent,
-  OrcaWebhookContextItem,
+import {
+  stripTransientAttachmentUrl,
+  type ConversationScope,
+  type ConversationSummary,
+  type GuildRef,
+  type NormalizedMessageEvent,
+  type OrcaWebhookContextItem,
 } from './schema.js';
 
 interface ConversationBucket {
@@ -160,33 +162,42 @@ export class LocalHistoryStore {
       }
     }
 
-    const idx = bucket.messages.findIndex((m) => m.message.id === event.message.id);
+    const sanitizedEvent = structuredClone(event);
+    if (Array.isArray(sanitizedEvent.message.attachments)) {
+      sanitizedEvent.message.attachments = sanitizedEvent.message.attachments.map(stripTransientAttachmentUrl);
+    }
+
+    const idx = bucket.messages.findIndex((m) => m.message.id === sanitizedEvent.message.id);
     if (idx >= 0) {
       const existing = bucket.messages[idx]!;
       // 既存のメタ情報・転送・添付を欠落させずにマージ更新
       bucket.messages[idx] = {
         ...existing,
-        ...event,
-        scope: event.scope !== 'unknown' ? event.scope : existing.scope,
-        guild: event.guild
-          ? { id: event.guild.id, name: event.guild.name ?? existing.guild?.name ?? null }
+        ...sanitizedEvent,
+        scope: sanitizedEvent.scope !== 'unknown' ? sanitizedEvent.scope : existing.scope,
+        guild: sanitizedEvent.guild
+          ? { id: sanitizedEvent.guild.id, name: sanitizedEvent.guild.name ?? existing.guild?.name ?? null }
           : existing.guild,
         channel: {
-          id: event.channel.id,
-          name: event.channel.name ?? existing.channel.name,
-          parentId: event.channel.parentId ?? existing.channel.parentId ?? null,
+          id: sanitizedEvent.channel.id,
+          name: sanitizedEvent.channel.name ?? existing.channel.name,
+          parentId: sanitizedEvent.channel.parentId ?? existing.channel.parentId ?? null,
         },
         message: {
           ...existing.message,
-          ...event.message,
-          isSelf: existing.message.isSelf || event.message.isSelf,
-          mentionsSelf: existing.message.mentionsSelf || event.message.mentionsSelf,
-          forwards: event.message.forwards.length > 0 ? event.message.forwards : existing.message.forwards,
-          attachments: event.message.attachments.length > 0 ? event.message.attachments : existing.message.attachments,
+          ...sanitizedEvent.message,
+          isSelf: existing.message.isSelf || sanitizedEvent.message.isSelf,
+          mentionsSelf: existing.message.mentionsSelf || sanitizedEvent.message.mentionsSelf,
+          forwards:
+            sanitizedEvent.message.forwards.length > 0 ? sanitizedEvent.message.forwards : existing.message.forwards,
+          attachments:
+            sanitizedEvent.message.attachments.length > 0
+              ? sanitizedEvent.message.attachments
+              : existing.message.attachments,
         },
       };
     } else {
-      bucket.messages.push(structuredClone(event));
+      bucket.messages.push(sanitizedEvent);
       bucket.messages.sort((a, b) => messageSortKey(a).localeCompare(messageSortKey(b)));
       if (bucket.messages.length > this.maxMessagesPerConversation) {
         bucket.messages.splice(0, bucket.messages.length - this.maxMessagesPerConversation);
@@ -299,7 +310,15 @@ export class LocalHistoryStore {
     // 新しい方から予算内に収まるだけ選び、最後に時系列（古→新）へ戻す
     for (let i = candidates.length - 1; i >= 0 && selected.length < maxMessages; i -= 1) {
       const ev = candidates[i]!;
-      const text = safeTruncate(ev.message.content || buildPreview(ev), maxPerMessageChars);
+      const rawText = ev.message.content || buildPreview(ev);
+      const text = safeTruncate(rawText, maxPerMessageChars);
+      const resolved = resolveMentionsInText({
+        content: rawText,
+        mentionedUserIds: ev.message.mentionedUserIds,
+        mentionedRoleIds: ev.message.mentionedRoleIds,
+        inlineUsers: ev.message.mentionedUsers,
+        maxResolvedLength: maxPerMessageChars,
+      });
       const cost = text.length + ev.message.authorName.length;
       if (selected.length > 0 && usedChars + cost > maxChars) {
         break;
@@ -311,6 +330,8 @@ export class LocalHistoryStore {
         authorName: ev.message.authorName,
         isSelf: ev.message.isSelf,
         content: text,
+        resolvedContent: resolved.resolvedContent,
+        ...(resolved.resolvedMentions ? { resolvedMentions: resolved.resolvedMentions } : {}),
         forwardsCount: ev.message.forwards.length,
         attachmentsCount: ev.message.attachments.length,
         timestamp: ev.message.timestamp ?? ev.message.capturedAt,

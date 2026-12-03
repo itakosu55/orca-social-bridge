@@ -3,6 +3,7 @@
 
 import {
   buildDiscordJumpUrl,
+  isResolvableDisplayName,
   isSnowflakeId,
   safeTruncate,
   sanitizeAttachmentMeta,
@@ -10,9 +11,11 @@ import {
   sanitizeSafeRoleIds,
   sanitizeSafeRoleName,
   sanitizeUrl,
+  validateDiscordAttachmentUrl,
   type AttachmentMeta,
   type ForwardEmbedSummary,
   type ForwardSnapshot,
+  type MentionedUserRef,
   type MessageCaptureOrigin,
   type MessagePresentFields,
   type MessageReferenceType,
@@ -91,6 +94,7 @@ export interface DiscordCapturedMessage {
   isSelf: boolean;
   mentionsSelf: boolean;
   mentionedUserIds: string[];
+  mentionedUsers?: MentionedUserRef[];
   mentionedRoleIds: string[];
   mentionsEveryone: boolean;
   /** 一過性: WS MESSAGE_CREATE/UPDATE の d.member.roles のみ（スナップショット・SQLite には保存しない） */
@@ -537,12 +541,23 @@ function collectGuildAndNestedChannels(
   }
 }
 
-function extractSafeAttachments(rawAttachments: unknown): AttachmentMeta[] {
+function extractSafeAttachments(
+  rawAttachments: unknown,
+  opts: { includeTransientUrl?: boolean } = {},
+): AttachmentMeta[] {
   if (!Array.isArray(rawAttachments)) return [];
   const result: AttachmentMeta[] = [];
   for (const item of rawAttachments.slice(0, 20)) {
-    const normalized = sanitizeAttachmentMeta(item);
+    const normalized = sanitizeAttachmentMeta(item, { allowTransientUrl: false });
     if (normalized) {
+      if (opts.includeTransientUrl && item && typeof item === 'object') {
+        const rawObj = item as Record<string, unknown>;
+        const transientUrl =
+          validateDiscordAttachmentUrl(rawObj.url) ?? validateDiscordAttachmentUrl(rawObj.proxy_url);
+        if (transientUrl) {
+          normalized.transientDownloadUrl = transientUrl;
+        }
+      }
       result.push(normalized);
     }
   }
@@ -705,6 +720,29 @@ function extractReplyReference(
   };
 }
 
+function extractMentionedUsers(obj: Record<string, unknown>): MentionedUserRef[] {
+  if (!Array.isArray(obj.mentions)) return [];
+  const out: MentionedUserRef[] = [];
+  const seen = new Set<string>();
+  for (const m of obj.mentions.slice(0, 50)) {
+    if (!m || typeof m !== 'object') continue;
+    const rawUser = m as Record<string, unknown>;
+    const formatted = formatAuthorDisplayName(rawUser);
+    if (
+      formatted.authorId &&
+      !seen.has(formatted.authorId) &&
+      isResolvableDisplayName(formatted.authorName, formatted.authorId)
+    ) {
+      seen.add(formatted.authorId);
+      out.push({
+        id: formatted.authorId,
+        displayName: formatted.authorName,
+      });
+    }
+  }
+  return out;
+}
+
 function extractMentionedUserIds(obj: Record<string, unknown>, rawContent: string): string[] {
   const ids = new Set<string>();
   if (Array.isArray(obj.mentions)) {
@@ -790,7 +828,7 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
   const hasForwards = Array.isArray(obj.message_snapshots);
   const partialUpdate = meta.eventType === 'MESSAGE_UPDATE' && !hasContent;
 
-  const attachments = extractSafeAttachments(obj.attachments);
+  const attachments = extractSafeAttachments(obj.attachments, { includeTransientUrl: true });
   const attachmentCount = hasAttachments ? (obj.attachments as unknown[]).length : attachments.length;
   const embeds = extractSafeEmbedSummaries(obj.embeds);
   const embedCount = hasEmbeds ? (obj.embeds as unknown[]).length : embeds.length;
@@ -798,6 +836,7 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
 
   const rawContent = hasContent ? (obj.content as string) : '';
   const mentionedUserIds = extractMentionedUserIds(obj, rawContent);
+  const mentionedUsers = extractMentionedUsers(obj);
   // 誤検知（コードブロック内 <@&id> 等）を防ぐため、Discord が確定させた mention_roles のみ参照する
   const mentionedRoleIds = sanitizeSafeRoleIds(obj.mention_roles, guildId);
   const mentionsEveryone = Boolean(obj.mention_everyone);
@@ -843,6 +882,7 @@ export function normalizeDiscordMessage(raw: unknown, meta: NormalizeMessageMeta
     isSelf,
     mentionsSelf,
     mentionedUserIds,
+    ...(mentionedUsers.length > 0 ? { mentionedUsers } : {}),
     mentionedRoleIds,
     mentionsEveryone,
     ...(authorRoleIds !== undefined ? { authorRoleIds } : {}),

@@ -61,6 +61,9 @@ export function toNormalizedMessageEvent(msg: DiscordCapturedMessage): Normalize
       isSelf: msg.isSelf,
       mentionsSelf: msg.mentionsSelf,
       mentionedUserIds: [...msg.mentionedUserIds],
+      ...(msg.mentionedUsers && msg.mentionedUsers.length > 0
+        ? { mentionedUsers: msg.mentionedUsers.map((u) => ({ ...u })) }
+        : {}),
       ...(msg.mentionedRoleIds.length > 0 ? { mentionedRoleIds: [...msg.mentionedRoleIds] } : {}),
       ...(msg.mentionsEveryone ? { mentionsEveryone: true } : {}),
       ...(Array.isArray(msg.authorRoleIds) ? { authorRoleIds: [...msg.authorRoleIds] } : {}),

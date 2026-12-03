@@ -471,7 +471,8 @@ export async function postIngestBatchToBridge(
     (batch.memberRoles && batch.memberRoles.length > 0) ||
     Boolean(
       batch.directory &&
-        ((batch.directory.spaces?.length ?? 0) > 0 ||
+        (Boolean(batch.directory.selfUserId) ||
+          (batch.directory.spaces?.length ?? 0) > 0 ||
           (batch.directory.channels?.length ?? 0) > 0 ||
           (batch.directory.roles?.length ?? 0) > 0),
     );

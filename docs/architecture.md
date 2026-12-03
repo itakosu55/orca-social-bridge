@@ -14,7 +14,7 @@
    │    ・MESSAGE_UPDATE (部分更新保護) / MESSAGE_DELETE / MESSAGE_DELETE_BULK / GUILD_MEMBER_UPDATE / GUILD_ROLE_*
    │    ・反応シグナル受動抽出: MESSAGE_REACTION_ADD (member.rolesのみ自己限定補完・PII非参照) / THREAD_CREATE (newly_created=true)
    │    ・REST GET クエリ(before/after/around/limit) カバレッジ観測 + /messages/search 受動取込
-   │    ・replyTo / message_snapshots -> forwards[] (sourceJumpUrl) / attachments メタ抽出
+   │    ・replyTo / message_snapshots -> forwards[] (sourceJumpUrl) / attachments メタ・一過性ダウンロード URL & mentionedUsers 抽出
    └─ @orca-social-bridge/extension-core
         ・127.0.0.1 / localhost 限定 HTTP クライアント (Bearer 認証・原子バッチ送信)
    │
@@ -22,7 +22,8 @@
 [packages/bridge-daemon (ローカル常駐ブリッジ: 127.0.0.1 固定)]
    ├─ @orca-social-bridge/core
    │    ・ホワイトリスト検証 (parseNormalizedMessageEvent / parseSelfRoleUpdateEvent / parseMemberRoleUpdateEvent 等)
-   │    ・SQLite + FTS5 ストア (SqliteHistoryStore: node:sqlite / WAL / owner_activities / self_guild_roles / space_roles)
+   │    ・SQLite + FTS5 ストア (SqliteHistoryStore: node:sqlite / WAL / user_directory / message_attachments / owner_activities / self_guild_roles / space_roles)
+   │    ・添付ローカル自動保存・TTL/総容量クリーンアップ (AttachmentManager: DM/オプトイン限定・HTTPS CDN ホワイトリスト・SSRF 防止・0o700/0o600)
    │    ・RAM 限定 LRU+TTL 揮発キャッシュ (VolatileMemberRoleCache: 第三者ロール一時照合専用・非永続)
    │    ・Phase 1 history.json -> bridge.sqlite 初回自動移行 (migrateLegacyHistoryJsonToSqlite)
    │    ・フィルタ判定 (DM・Group DM / オプトイン許可サーバーの個人宛て＆ロール宛てメンション / allowedChannels / Bot既定除外)
@@ -30,7 +31,7 @@
    └─ @orca-social-bridge/orca-sink
         ・Webhook クライアント (timing メタ付与・Standard Webhooks HMAC-SHA256 署名・指数バックオフリトライ)
         ・読み取り専用 MCP サーバー (WAL PRAGMA query_only=ON 直接読取:
-          list_conversations / list_spaces / get_recent_messages / get_message_context / search_messages / get_channel_coverage)
+          list_conversations / list_spaces / get_recent_messages / get_message_context / search_messages / get_channel_coverage / list_active_conversations / get_messages_in_range)
    │
    ▼  HTTP POST (ORCA_WEBHOOK_URL / 任意で Standard Webhooks 署名ヘッダ付与)
 [Orca Bot (連絡対応 Bot 等)]
@@ -104,8 +105,8 @@ Orca の `where=` / `subject-from=` / `pick=` でそのまま参照しやすい�
 | `guild` | `{ id, name }` または `null` |
 | `channel` | `{ id, name }` |
 | `note` | 外部テキストを信頼できないデータとして扱うための注意書き |
-| `messages` | 待機期間でまとまった今回の未反応メッセージ配列（`forwards`, `attachments`, `triggerReason`, `matchedRoleIds`, `matchedRoleNames`, `peerCancelable` 含む） |
-| `recentContext` | ローカル履歴ストアから抽出した発火時点の直近メッセージ（件数・文字数上限付き） |
+| `messages` | 待機期間でまとまった今回の未反応メッセージ配列（`resolvedContent`, `resolvedMentions`, `forwards`, `attachments` [localPath/downloadStatus 含む], `triggerReason`, `matchedRoleIds`, `matchedRoleNames`, `peerCancelable` 含む） |
+| `recentContext` | ローカル履歴ストアから抽出した発火時点の直近メッセージ（`resolvedContent`, `resolvedMentions` 含む・件数・文字数上限付き） |
 | `capabilities` | `{ canAutoReply: false, canDraftInBrowser: false }` |
 | `timing` | 任意（Phase 3）。`{ firstUnrepliedAt, lastMessageAt, dispatchedAt, unrepliedMinutes, delayMs, wasRestoredAfterRestart }` |
 
@@ -119,11 +120,11 @@ Orca の `where=` / `subject-from=` / `pick=` でそのまま参照しやすい�
 2. **機密情報の非収集・非漏洩**:
    - リクエスト・レスポンスの `Authorization`、`Cookie`、`Set-Cookie` ヘッダは一切参照しません。
    - Discord Gateway `READY` から抽出するのは `d.user.id`（`isSelf` / `mentionsSelf` 判定用）と Guild/Channel ID・名称のみとし、`session_id` / `resume_gateway_url` / `email` / `phone` / `token` は破棄します。
-   - 添付ファイルは非機密メタ（`id`, `filename`, `contentType`, `size`, `width`, `height`, `description`）のみ抽出し、署名パラメータを含む `url` / `proxy_url` は保存しません。
+   - 添付ファイルは非機密メタ（`id`, `filename`, `contentType`, `size`, `width`, `height`, `description`）を保存し、署名パラメータを含む `url` / `proxy_url` は SQLite・`pending.json`・Webhook・MCP・ログへ一切保存/出力しません。DM / オプトインサーバー向けに拡張 → `bridge-daemon` 間でのみ `https://cdn.discordapp.com/...` / `https://media.discordapp.net/...` に厳密一致する一過性フィールド `transientDownloadUrl` を受け渡し、`bridge-daemon` がリダイレクト再検証・サイズ上限・`0o700`/`0o600` 権限・TTL/総容量自動掃除付きで非同期ダウンロードします。
    - URL 表示・保存時は `sanitizeUrl()` で userinfo および機密クエリパラメータを `[REDACTED]` 化します。
 3. **ローカルブリッジの最小公開面**:
    - `bridge-daemon` は `127.0.0.1` のみにバインドし、`HOST` にそれ以外を指定した場合は起動エラーとします。
-   - `POST /v1/events`、`GET /v1/conversations`、`GET /v1/spaces`、`GET /v1/roles`、`GET /v1/pending`、`GET /v1/messages`、`GET /v1/search`、`GET /v1/coverage` はすべてタイミングセーフな `Authorization: Bearer <BRIDGE_TOKEN>` 認証を必須とします。
+   - `POST /v1/events`、`GET /v1/conversations`、`GET /v1/conversations/active`、`GET /v1/spaces`、`GET /v1/roles`、`GET /v1/pending`、`GET /v1/messages`、`GET /v1/messages/range`、`GET /v1/search`、`GET /v1/coverage` はすべてタイミングセーフな `Authorization: Bearer <BRIDGE_TOKEN>` 認証を必須とします。
    - 反応イベント（`MESSAGE_REACTION_ADD` / `THREAD_CREATE`）はアダプタ側で `nick` / `avatar` / `email` 等の PII を一切読まず、非自己リアクションは即破棄してオーナー自身の反応のみ `owner_activities` に記録します。
    - 自分の所属ロール（`self_guild_roles`）は `READY` / `READY_SUPPLEMENTAL` / `GUILD_CREATE` / `GUILD_MEMBER_UPDATE` / 自分の `MESSAGE_CREATE`・`MESSAGE_REACTION_ADD` から受動観測のみで収集します（大規模サーバーで `READY` に自分エントリが含まれない場合は、そのサーバーで 1 回リアクションまたは発言すると即取得されます）。
    - 第三者の `authorRoleIds`（`d.member.roles`）および `memberRoles` は `bridge-daemon` の RAM 上の `VolatileMemberRoleCache`（上限 2,000 件・TTL 6 時間）でのみ一時照合し、SQLite・`pending.json`・`PassiveCdpSnapshot.messages`・ログへは一切保存・出力しません。

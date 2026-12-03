@@ -4,6 +4,72 @@ const SENSITIVE_QUERY_KEY_PATTERN =
   /^(token|access_token|refresh_token|auth|authorization|key|api_key|apikey|secret|session|session_id|cookie|sig|signature|password|passwd|ticket|code|ex|is|hm)$/i;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const DISCORD_ATTACHMENT_CDN_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
+
+/**
+ * Discord 添付ファイルダウンロード URL が厳格なホワイトリスト（HTTPS かつ cdn.discordapp.com / media.discordapp.net）に
+ * 一致するか検証し、正規化 URL 文字列を返す。それ以外は null を返す（SSRF 防止）。
+ */
+export function validateDiscordAttachmentUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.port && parsed.port !== '443') return null;
+    if (!DISCORD_ATTACHMENT_CDN_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * パス構成要素（channelId / messageId / attachmentId 等）を安全な単一ディレクトリ／ファイル名断片へサニタイズする。
+ */
+export function sanitizeSafePathSegment(raw: unknown, fallback = 'unknown', maxLength = 80): string {
+  if (typeof raw !== 'string') return fallback;
+  let cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[/\\:*?"<>|]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return fallback;
+  }
+  if (cleaned.length > maxLength) {
+    cleaned = cleaned.slice(0, maxLength);
+  }
+  return cleaned;
+}
+
+/**
+ * 添付ファイル名をパストラバーサル（.. / / \）・制御文字除去の上で安全なファイル名へサニタイズする。
+ */
+export function sanitizeAttachmentFilename(raw: unknown, maxLength = 120): string {
+  if (typeof raw !== 'string') return 'attachment';
+  let cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[/\\:*?"<>|]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[.\s]+/, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return 'attachment';
+  }
+  if (cleaned.length <= maxLength) {
+    return cleaned;
+  }
+  const dotIdx = cleaned.lastIndexOf('.');
+  if (dotIdx > 0 && cleaned.length - dotIdx <= 16) {
+    const ext = cleaned.slice(dotIdx);
+    const stemMax = Math.max(1, maxLength - ext.length);
+    return `${cleaned.slice(0, stemMax)}${ext}`;
+  }
+  return cleaned.slice(0, maxLength);
+}
 
 /**
  * URL 内の認証情報（userinfo や機密クエリパラメータ）をマスクして安全な表示用文字列を返す。

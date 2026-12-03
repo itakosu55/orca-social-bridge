@@ -8,6 +8,7 @@ import {
   mergeTimingConfig,
   parseFiltersObject,
   sanitizeFiltersFileSchema,
+  type AttachmentSettingsConfig,
   type FilterConfig,
   type FiltersFileSchema,
   type MentionGuildMode,
@@ -64,6 +65,8 @@ export interface BridgeDaemonConfig {
   envFilterOverrides?: Partial<FilterConfig>;
   /** .env / 環境変数による TimingConfig オーバーライド（ホットリロード再マージ用） */
   envTimingOverrides?: Partial<TimingConfig>;
+  /** .env / 環境変数による添付設定オーバーライド（ホットリロード再マージ用） */
+  envAttachmentOverrides?: AttachmentSettingsConfig;
   /** .env / 環境変数により上書きされているドット記法キー一覧 */
   overriddenByEnv?: string[];
   /** Phase 2 SQLite データベースファイルパス（null 時はインメモリ ':memory:'） */
@@ -78,6 +81,11 @@ export interface BridgeDaemonConfig {
   webhookMaxAttempts: number;
   webhookContextMaxMessages: number;
   webhookContextMaxChars: number;
+  attachmentAutoDownload: boolean;
+  attachmentsDir: string;
+  attachmentMaxBytes: number;
+  attachmentRetentionDays: number;
+  attachmentMaxTotalBytes: number;
 }
 
 /**
@@ -384,6 +392,54 @@ export function loadBridgeConfig(
   const dbRetentionDays = parseNonNegInt(merged.DB_RETENTION_DAYS, 0, 'DB_RETENTION_DAYS');
   const pendingFileRaw = (merged.PENDING_FILE ?? './data/pending.json').trim();
 
+  const defaultDataDir =
+    resolvedDbFile && resolvedDbFile !== ':memory:'
+      ? dirname(resolvedDbFile)
+      : resolve(cwd, './data');
+  const attachmentsDirRaw = (merged.ATTACHMENTS_DIR ?? '').trim();
+  const attachmentsDir = attachmentsDirRaw ? resolve(cwd, attachmentsDirRaw) : resolve(defaultDataDir, 'attachments');
+
+  const envAttachmentOverrides: AttachmentSettingsConfig = {};
+  if (hasEnvValue(merged.ATTACHMENT_AUTO_DOWNLOAD)) {
+    envAttachmentOverrides.autoDownload = parseBool(merged.ATTACHMENT_AUTO_DOWNLOAD, true);
+    overriddenByEnv.push('attachments.autoDownload');
+  }
+  if (hasEnvValue(merged.ATTACHMENT_MAX_BYTES)) {
+    envAttachmentOverrides.maxBytes = parseNonNegInt(
+      merged.ATTACHMENT_MAX_BYTES,
+      25 * 1024 * 1024,
+      'ATTACHMENT_MAX_BYTES',
+    );
+    overriddenByEnv.push('attachments.maxBytes');
+  }
+  if (hasEnvValue(merged.ATTACHMENT_RETENTION_DAYS)) {
+    envAttachmentOverrides.retentionDays = parseNonNegInt(
+      merged.ATTACHMENT_RETENTION_DAYS,
+      90,
+      'ATTACHMENT_RETENTION_DAYS',
+    );
+    overriddenByEnv.push('attachments.retentionDays');
+  }
+  if (hasEnvValue(merged.ATTACHMENT_MAX_TOTAL_BYTES)) {
+    envAttachmentOverrides.maxTotalBytes = parseNonNegInt(
+      merged.ATTACHMENT_MAX_TOTAL_BYTES,
+      5 * 1024 * 1024 * 1024,
+      'ATTACHMENT_MAX_TOTAL_BYTES',
+    );
+    overriddenByEnv.push('attachments.maxTotalBytes');
+  }
+
+  const attachmentAutoDownload =
+    envAttachmentOverrides.autoDownload ?? parsedFilters.attachments?.autoDownload ?? true;
+  const attachmentMaxBytes =
+    envAttachmentOverrides.maxBytes ?? parsedFilters.attachments?.maxBytes ?? 25 * 1024 * 1024;
+  const attachmentRetentionDays =
+    envAttachmentOverrides.retentionDays ?? parsedFilters.attachments?.retentionDays ?? 90;
+  const attachmentMaxTotalBytes =
+    envAttachmentOverrides.maxTotalBytes ??
+    parsedFilters.attachments?.maxTotalBytes ??
+    5 * 1024 * 1024 * 1024;
+
   return {
     host: '127.0.0.1',
     port,
@@ -407,6 +463,7 @@ export function loadBridgeConfig(
     rawFilters,
     envFilterOverrides,
     envTimingOverrides,
+    envAttachmentOverrides,
     overriddenByEnv,
     dbFile: resolvedDbFile,
     dbRetentionDays,
@@ -430,5 +487,10 @@ export function loadBridgeConfig(
       100,
       parseNonNegInt(merged.WEBHOOK_CONTEXT_MAX_CHARS, 3000, 'WEBHOOK_CONTEXT_MAX_CHARS'),
     ),
+    attachmentAutoDownload,
+    attachmentsDir,
+    attachmentMaxBytes,
+    attachmentRetentionDays,
+    attachmentMaxTotalBytes,
   };
 }

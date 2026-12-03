@@ -16,11 +16,20 @@ import {
 } from './coverage.js';
 import { buildContainsLikePattern, parseSearchQuery } from './query-parser.js';
 import type { MentionGuildMode } from './filter.js';
+import {
+  extractMentionIdsFromText,
+  isResolvableDisplayName,
+  resolveMentionsInText,
+  type UserDirectoryEntry,
+} from './mention-resolver.js';
 import { safeTruncate, type SafeLogger } from './sanitize.js';
 import {
   SCHEMA_VERSION,
   sanitizeSafeRoleIds,
   sanitizeSafeRoleName,
+  stripTransientAttachmentUrl,
+  type ActiveConversationSummary,
+  type AttachmentDownloadStatus,
   type AttachmentMeta,
   type ChannelCoverageReport,
   type ConversationScope,
@@ -29,7 +38,11 @@ import {
   type DirectoryUpdatePayload,
   type ForwardEmbedSummary,
   type ForwardSnapshot,
+  type GetMessagesInRangeOptions,
+  type GetMessagesInRangeResult,
   type IngestBatchPayload,
+  type ListActiveConversationsOptions,
+  type ListActiveConversationsResult,
   type MessageCaptureOrigin,
   type MessageContextResult,
   type MessageReferenceType,
@@ -73,6 +86,22 @@ export interface BatchIngestResult {
   sessionsUpdated: number;
   directoryUpdated: number;
   selfRolesUpdated: number;
+}
+
+export interface AttachmentDbRecord {
+  platform: string;
+  conversationKey: string;
+  messageId: string;
+  attachmentId: string;
+  filename: string;
+  contentType: string | null;
+  declaredSize: number | null;
+  localPath: string | null;
+  sha256: string | null;
+  downloadedBytes: number | null;
+  downloadStatus: AttachmentDownloadStatus;
+  downloadedAt: string | null;
+  updatedAt: string;
 }
 
 const SCHEMA_SQL = `
@@ -262,6 +291,38 @@ CREATE TABLE IF NOT EXISTS space_roles (
 
 CREATE INDEX IF NOT EXISTS idx_space_roles_space
   ON space_roles(platform, space_id);
+
+CREATE TABLE IF NOT EXISTS user_directory (
+  platform TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  is_self INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (platform, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_directory_self
+  ON user_directory(platform, is_self) WHERE is_self = 1;
+
+CREATE TABLE IF NOT EXISTS message_attachments (
+  platform TEXT NOT NULL,
+  conversation_key TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  attachment_id TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  content_type TEXT,
+  declared_size INTEGER,
+  local_path TEXT,
+  sha256 TEXT,
+  downloaded_bytes INTEGER,
+  download_status TEXT NOT NULL DEFAULT 'pending',
+  downloaded_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (platform, conversation_key, message_id, attachment_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_attachments_status_ts
+  ON message_attachments(download_status, downloaded_at);
 `;
 
 const SEARCH_DISCLAIMER =
@@ -426,7 +487,7 @@ function buildLikeSnippet(text: string, terms: readonly string[]): string | null
 
 function rowToNormalizedEvent(row: DbMessageJoinedRow): NormalizedMessageEvent {
   const forwards = safeJsonParseArray<ForwardSnapshot>(row.forwards_json);
-  const attachments = safeJsonParseArray<AttachmentMeta>(row.attachments_json);
+  const attachments = safeJsonParseArray<AttachmentMeta>(row.attachments_json).map(stripTransientAttachmentUrl);
   const embeds = safeJsonParseArray<ForwardEmbedSummary>(row.embeds_json);
   const mentionedUserIds = safeJsonParseArray<string>(row.mentioned_user_ids_json);
   const scope = (['dm', 'guild', 'group', 'unknown'].includes(row.scope)
@@ -588,12 +649,58 @@ export class SqliteHistoryStore {
     db.exec('PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     db.exec(SCHEMA_SQL);
     this.db = db;
+    this.runSchemaMigrations(db);
 
     // 起動時に保持期間指定があれば古データ整理を実施
     if (this.retentionDays > 0) {
       this.pruneOlderThanDays(this.retentionDays);
     }
     return db;
+  }
+
+  private runSchemaMigrations(db: DatabaseSync): void {
+    const migrated = db
+      .prepare("SELECT value FROM bridge_meta WHERE key = 'user_directory_backfilled_v1'")
+      .get() as { value?: string } | undefined;
+    if (migrated?.value === '1') return;
+
+    const nowIso = new Date().toISOString();
+    this.withTransaction(db, () => {
+      db.prepare(
+        `INSERT INTO user_directory(platform, user_id, display_name, is_self, updated_at)
+         SELECT m.platform, m.author_id,
+                COALESCE(
+                  (SELECT m2.author_name FROM messages m2
+                   WHERE m2.platform = m.platform AND m2.author_id = m.author_id
+                     AND m2.author_name != '(不明な送信者)' AND m2.author_name != ('user:' || m.author_id)
+                   ORDER BY m2.updated_at DESC, m2.rowid DESC LIMIT 1),
+                  m.author_name
+                ),
+                MAX(m.is_self),
+                MAX(m.updated_at)
+         FROM messages m
+         WHERE m.author_id IS NOT NULL AND m.author_id != ''
+           AND m.author_name != '(不明な送信者)' AND m.author_name != ('user:' || m.author_id)
+         GROUP BY m.platform, m.author_id
+         ON CONFLICT(platform, user_id) DO UPDATE SET
+           is_self = MAX(user_directory.is_self, excluded.is_self)`,
+      ).run();
+
+      const selfRows = db
+        .prepare("SELECT DISTINCT platform, author_id FROM messages WHERE is_self = 1 AND author_id IS NOT NULL AND author_id != ''")
+        .all() as Array<{ platform: string; author_id: string }>;
+      for (const sr of selfRows) {
+        db.prepare(
+          `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ).run(`self_user_id:${sr.platform}`, sr.author_id, nowIso);
+      }
+
+      db.prepare(
+        `INSERT INTO bridge_meta(key, value, updated_at) VALUES ('user_directory_backfilled_v1', '1', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(nowIso);
+    });
   }
 
   private requireWritableDb(): DatabaseSync {
@@ -818,7 +925,73 @@ export class SqliteHistoryStore {
       count += this.upsertSpaceRolesInTx(db, dir.platform, dir.roles, nowIso);
     }
 
+    if (dir.selfUserId) {
+      db.prepare(
+        `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(`self_user_id:${dir.platform}`, dir.selfUserId, nowIso);
+      db.prepare('UPDATE user_directory SET is_self = 1, updated_at = ? WHERE platform = ? AND user_id = ?').run(
+        nowIso,
+        dir.platform,
+        dir.selfUserId,
+      );
+      count += 1;
+    }
+
     return count;
+  }
+
+  private upsertUserDirectoryInTx(
+    db: DatabaseSync,
+    platform: string,
+    userId: string | null | undefined,
+    displayName: string | null | undefined,
+    isSelf: boolean,
+    nowIso: string,
+  ): void {
+    if (!userId || !isResolvableDisplayName(displayName, userId)) return;
+    db.prepare(
+      `INSERT INTO user_directory(platform, user_id, display_name, is_self, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(platform, user_id) DO UPDATE SET
+         display_name = excluded.display_name,
+         is_self = MAX(user_directory.is_self, excluded.is_self),
+         updated_at = excluded.updated_at`,
+    ).run(platform, userId, displayName!.trim(), isSelf ? 1 : 0, nowIso);
+  }
+
+  private upsertMessageAttachmentsInTx(
+    db: DatabaseSync,
+    platform: string,
+    conversationKey: string,
+    messageId: string,
+    attachments: readonly AttachmentMeta[],
+    nowIso: string,
+  ): void {
+    if (attachments.length === 0) return;
+    const stmt = db.prepare(
+      `INSERT INTO message_attachments(
+         platform, conversation_key, message_id, attachment_id,
+         filename, content_type, declared_size, download_status, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+       ON CONFLICT(platform, conversation_key, message_id, attachment_id) DO UPDATE SET
+         filename = excluded.filename,
+         content_type = COALESCE(excluded.content_type, message_attachments.content_type),
+         declared_size = COALESCE(excluded.declared_size, message_attachments.declared_size),
+         updated_at = excluded.updated_at`,
+    );
+    for (const att of attachments) {
+      stmt.run(
+        platform,
+        conversationKey,
+        messageId,
+        att.id,
+        att.filename,
+        att.contentType ?? null,
+        att.size ?? null,
+        nowIso,
+      );
+    }
   }
 
   private upsertSpaceRolesInTx(
@@ -926,10 +1099,11 @@ export class SqliteHistoryStore {
     const hasForwards = pf?.forwards !== undefined ? pf.forwards : !isPartial || m.forwards.length > 0;
 
     const embeds = m.embeds ?? [];
+    const persistedAttachments = m.attachments.map(stripTransientAttachmentUrl);
     const forwardsJson = JSON.stringify(m.forwards);
     const forwardsText = flattenForwardsText(m.forwards);
-    const attachmentsJson = JSON.stringify(m.attachments);
-    const attachmentsText = flattenAttachmentsText(m.attachments);
+    const attachmentsJson = JSON.stringify(persistedAttachments);
+    const attachmentsText = flattenAttachmentsText(persistedAttachments);
     const embedsJson = JSON.stringify(embeds);
     const embedsText = flattenEmbedsText(embeds);
     const mentionedJson = JSON.stringify(m.mentionedUserIds);
@@ -1130,6 +1304,38 @@ export class SqliteHistoryStore {
         nowIso,
         nextJumpUrl,
         Number(existing.rowid),
+      );
+    }
+
+    // ユーザーディレクトリ（送信者・メンション対象・リプライ先）および添付メタテーブルを同期更新
+    this.upsertUserDirectoryInTx(db, event.platform, m.authorId, m.authorName, m.isSelf, nowIso);
+    if (m.isSelf && m.authorId) {
+      db.prepare(
+        `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(`self_user_id:${event.platform}`, m.authorId, nowIso);
+      db.prepare('UPDATE user_directory SET is_self = 1, updated_at = ? WHERE platform = ? AND user_id = ?').run(
+        nowIso,
+        event.platform,
+        m.authorId,
+      );
+    }
+    if (Array.isArray(m.mentionedUsers)) {
+      for (const mu of m.mentionedUsers) {
+        this.upsertUserDirectoryInTx(db, event.platform, mu.id, mu.displayName, false, nowIso);
+      }
+    }
+    if (m.replyTo?.authorId && m.replyTo?.authorName) {
+      this.upsertUserDirectoryInTx(db, event.platform, m.replyTo.authorId, m.replyTo.authorName, false, nowIso);
+    }
+    if (hasAttachments && persistedAttachments.length > 0) {
+      this.upsertMessageAttachmentsInTx(
+        db,
+        event.platform,
+        event.conversationKey,
+        m.id,
+        persistedAttachments,
+        nowIso,
       );
     }
 
@@ -1514,7 +1720,7 @@ export class SqliteHistoryStore {
       .all(...params) as unknown as DbMessageJoinedRow[];
 
     rows.reverse();
-    const messages = rows.map(rowToNormalizedEvent);
+    const messages = this.enrichNormalizedEvents(rows.map(rowToNormalizedEvent));
     const covReport = this.getChannelCoverage(conversationKey);
 
     let hasGapBeforeOldestReturned = !covReport.reachedBeginning;
@@ -1683,8 +1889,9 @@ export class SqliteHistoryStore {
       )
       .all(...params, limit, offset) as unknown as DbMessageJoinedRow[];
 
-    const results: SearchMessageHit[] = rows.map((row) => {
-      const ev = rowToNormalizedEvent(row);
+    const enrichedEvents = this.enrichNormalizedEvents(rows.map(rowToNormalizedEvent));
+    const results: SearchMessageHit[] = rows.map((row, idx) => {
+      const ev = enrichedEvents[idx]!;
       const snippet =
         typeof row.content_snippet === 'string' && row.content_snippet.trim().length > 0
           ? row.content_snippet
@@ -2208,15 +2415,36 @@ export class SqliteHistoryStore {
       }
     }
 
+    const enrichedBatch = this.enrichNormalizedEvents([
+      targetEvent,
+      ...beforeRows.map(rowToNormalizedEvent),
+      ...afterRows.map(rowToNormalizedEvent),
+    ]);
+    const enrichedTarget = enrichedBatch[0]!;
+    const enrichedBefore = enrichedBatch.slice(1, 1 + beforeRows.length);
+    const enrichedAfter = enrichedBatch.slice(1 + beforeRows.length);
+
+    if (resolvedReferences?.replyTarget?.message) {
+      resolvedReferences.replyTarget.message =
+        this.enrichNormalizedEvents([resolvedReferences.replyTarget.message])[0] ?? null;
+    }
+    if (resolvedReferences?.forwardSources) {
+      for (const fs of resolvedReferences.forwardSources) {
+        if (fs.message) {
+          fs.message = this.enrichNormalizedEvents([fs.message])[0] ?? null;
+        }
+      }
+    }
+
     return {
       conversationKey,
       messageId,
       guild: spaceId ? { id: spaceId, name: spaceName } : null,
       channel: { id: channelId, name: channelName, parentId: parentChannelId },
-      target: targetEvent,
+      target: enrichedTarget,
       targetJumpUrl,
-      before: beforeRows.map(rowToNormalizedEvent),
-      after: afterRows.map(rowToNormalizedEvent),
+      before: enrichedBefore,
+      after: enrichedAfter,
       ...(resolvedReferences ? { resolvedReferences } : {}),
       coverage: {
         targetFound: true,
@@ -2236,12 +2464,12 @@ export class SqliteHistoryStore {
 
   /**
    * Webhook ペイロードの `recentContext` 用に、今回送る新着メッセージおよび削除済みメッセージを除いた
-   * 直近履歴を件数・文字数上限内で組み立てる。
+   * 直近履歴を件数・文字数上限内で組み立てる（メンション解決済み `resolvedContent` 付き）。
    */
   buildRecentContext(
     conversationKey: string,
     excludeMessageIds: ReadonlySet<string>,
-    opts: { maxMessages?: number; maxChars?: number; maxPerMessageChars?: number } = {},
+    opts: { maxMessages?: number; maxChars?: number; maxPerMessageChars?: number; selfUserIds?: readonly string[] } = {},
   ): OrcaWebhookContextItem[] {
     const db = this.getReadableDb();
     if (!db) return [];
@@ -2251,11 +2479,17 @@ export class SqliteHistoryStore {
     const maxPerMessageChars = Math.max(50, opts.maxPerMessageChars ?? 400);
     if (maxMessages === 0) return [];
 
+    const convRow = db
+      .prepare('SELECT platform, space_id FROM conversations WHERE conversation_key = ?')
+      .get(conversationKey) as { platform?: string; space_id?: string | null } | undefined;
+    const platform = convRow?.platform ?? (conversationKey.split(':')[0] || 'discord');
+    const guildId = convRow?.space_id ?? null;
+
     // excludeMessageIds を考慮して少し多めに新しい方から取得
     const fetchLimit = maxMessages + excludeMessageIds.size + 5;
     const rows = db
       .prepare(
-        `SELECT message_id, author_id, author_name, is_self, content,
+        `SELECT message_id, author_id, author_name, is_self, mentioned_user_ids_json, content,
                 forwards_json, attachments_json, embed_count, timestamp, captured_at
          FROM messages
          WHERE conversation_key = ? AND is_deleted = 0
@@ -2264,18 +2498,30 @@ export class SqliteHistoryStore {
       )
       .all(conversationKey, fetchLimit) as Array<Record<string, unknown>>;
 
-    const selected: OrcaWebhookContextItem[] = [];
+    const rawCandidates: Array<{
+      id: string;
+      authorId: string | null;
+      authorName: string;
+      isSelf: boolean;
+      rawContent: string;
+      text: string;
+      mentionedUserIds: string[];
+      forwardsCount: number;
+      attachmentsCount: number;
+      timestamp: string;
+    }> = [];
     let usedChars = 0;
 
     for (const row of rows) {
-      if (selected.length >= maxMessages) break;
+      if (rawCandidates.length >= maxMessages) break;
       const id = String(row.message_id);
       if (excludeMessageIds.has(id)) continue;
 
       const forwards = safeJsonParseArray<ForwardSnapshot>(row.forwards_json as string);
       const attachments = safeJsonParseArray<AttachmentMeta>(row.attachments_json as string);
+      const mentionedUserIds = safeJsonParseArray<string>(row.mentioned_user_ids_json as string);
       const rawContent = String(row.content ?? '');
-      const text = safeTruncate(
+      const sourceText =
         rawContent.trim().length > 0
           ? rawContent
           : buildDisplayPreview({
@@ -2283,29 +2529,61 @@ export class SqliteHistoryStore {
               forwards,
               attachments,
               embedCount: Number(row.embed_count ?? 0),
-            }),
-        maxPerMessageChars,
-      );
+            });
+      const text = safeTruncate(sourceText, maxPerMessageChars);
       const authorName = String(row.author_name ?? '(不明な送信者)');
       const cost = text.length + authorName.length;
-      if (selected.length > 0 && usedChars + cost > maxChars) {
+      if (rawCandidates.length > 0 && usedChars + cost > maxChars) {
         break;
       }
       usedChars += cost;
-      selected.push({
+      rawCandidates.push({
         id,
         authorId: (row.author_id as string | null) ?? null,
         authorName,
         isSelf: Number(row.is_self ?? 0) === 1,
-        content: text,
+        rawContent: sourceText,
+        text,
+        mentionedUserIds,
         forwardsCount: forwards.length,
         attachmentsCount: attachments.length,
         timestamp: (row.timestamp as string | null) ?? String(row.captured_at),
       });
     }
 
-    selected.reverse();
-    return selected;
+    rawCandidates.reverse();
+
+    const allUserIds: string[] = [];
+    const allRoleIds: string[] = [];
+    for (const c of rawCandidates) {
+      const extracted = extractMentionIdsFromText(c.rawContent);
+      allUserIds.push(...extracted.userIds, ...c.mentionedUserIds);
+      allRoleIds.push(...extracted.roleIds);
+    }
+    const ctx = this.getMentionResolutionContext(platform, guildId, allUserIds, allRoleIds, opts.selfUserIds);
+
+    return rawCandidates.map((c) => {
+      const resolved = resolveMentionsInText({
+        content: c.rawContent,
+        mentionedUserIds: c.mentionedUserIds,
+        userDirectory: ctx.userDirectory,
+        roleDirectory: ctx.roleDirectory,
+        selfUserIds: ctx.selfUserIds,
+        maxResolvedLength: maxPerMessageChars + 200,
+      });
+      return {
+        id: c.id,
+        authorId: c.authorId,
+        authorName: c.authorName,
+        isSelf: c.isSelf,
+        content: c.text,
+        resolvedContent: resolved.resolvedContent,
+        ...(resolved.resolvedMentions ? { resolvedMentions: resolved.resolvedMentions } : {}),
+        forwardsCount: c.forwardsCount,
+        attachmentsCount: c.attachmentsCount,
+        timestamp: c.timestamp,
+      };
+    });
   }
 
   /**
@@ -2862,6 +3140,748 @@ export class SqliteHistoryStore {
     } catch (err) {
       this.logger?.warn(`自動パージ中にエラーが発生しました: ${(err as Error).message}`);
     }
+  }
+
+  private parseIsoTimestampSec(raw: string, label: string): { iso: string; epochSec: number } {
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) {
+      throw new Error(`${label} は有効な ISO-8601 日時で指定してください: ${raw}`);
+    }
+    return { iso: new Date(ms).toISOString(), epochSec: ms / 1000 };
+  }
+
+  /**
+   * 観測済みのオーナー自己ユーザー ID セットを取得する（user_directory / bridge_meta / messages / 追加設定を統合）。
+   */
+  getSelfUserIds(platform = 'discord', extraSelfUserIds: readonly string[] = []): Set<string> {
+    const selfSet = new Set<string>(extraSelfUserIds.filter((s) => typeof s === 'string' && s.length > 0));
+    const db = this.getReadableDb();
+    if (!db) return selfSet;
+
+    const metaVal = this.getMeta(`self_user_id:${platform}`);
+    if (metaVal) selfSet.add(metaVal);
+
+    try {
+      const dirRows = db
+        .prepare('SELECT user_id FROM user_directory WHERE platform = ? AND is_self = 1')
+        .all(platform) as Array<{ user_id: string }>;
+      for (const r of dirRows) {
+        if (r.user_id) selfSet.add(r.user_id);
+      }
+    } catch {
+      // 古い読み取り専用 DB 互換
+    }
+
+    const msgRows = db
+      .prepare("SELECT DISTINCT author_id FROM messages WHERE platform = ? AND is_self = 1 AND author_id IS NOT NULL AND author_id != ''")
+      .all(platform) as Array<{ author_id: string }>;
+    for (const r of msgRows) {
+      if (r.author_id) selfSet.add(r.author_id);
+    }
+
+    return selfSet;
+  }
+
+  /**
+   * 指定ユーザー ID 群の表示名・自己フラグを user_directory（未登録分は messages フォールバック）から解決する。
+   */
+  resolveUserDirectory(platform: string, userIds: readonly string[]): Map<string, UserDirectoryEntry> {
+    const result = new Map<string, UserDirectoryEntry>();
+    const uniqueIds = [...new Set(userIds.filter((id) => typeof id === 'string' && id.length > 0))];
+    if (uniqueIds.length === 0) return result;
+    const db = this.getReadableDb();
+    if (!db) return result;
+
+    const ph = uniqueIds.map(() => '?').join(', ');
+    try {
+      const rows = db
+        .prepare(
+          `SELECT user_id, display_name, is_self
+           FROM user_directory
+           WHERE platform = ? AND user_id IN (${ph})`,
+        )
+        .all(platform, ...uniqueIds) as Array<{ user_id: string; display_name: string; is_self: number }>;
+      for (const r of rows) {
+        if (isResolvableDisplayName(r.display_name, r.user_id)) {
+          result.set(r.user_id, { displayName: r.display_name, isSelf: r.is_self === 1 });
+        }
+      }
+    } catch {
+      // 古い読み取り専用 DB で user_directory 未作成時は messages へフォールバック
+    }
+
+    const missingIds = uniqueIds.filter((id) => !result.has(id));
+    if (missingIds.length > 0) {
+      const mPh = missingIds.map(() => '?').join(', ');
+      const fallbackRows = db
+        .prepare(
+          `SELECT author_id, author_name, is_self
+           FROM messages
+           WHERE platform = ? AND author_id IN (${mPh})
+           ORDER BY updated_at DESC, rowid DESC`,
+        )
+        .all(platform, ...missingIds) as Array<{ author_id: string; author_name: string; is_self: number }>;
+      for (const r of fallbackRows) {
+        if (!result.has(r.author_id) && isResolvableDisplayName(r.author_name, r.author_id)) {
+          result.set(r.author_id, { displayName: r.author_name, isSelf: r.is_self === 1 });
+        }
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * メンション解決用のディレクトリ（ユーザー表示名・ロール名・自己 ID）を一括取得する。
+   */
+  getMentionResolutionContext(
+    platform: string,
+    guildId: string | null,
+    userIds: readonly string[],
+    roleIds: readonly string[],
+    extraSelfUserIds: readonly string[] = [],
+  ): {
+    userDirectory: Map<string, UserDirectoryEntry>;
+    roleDirectory: Map<string, string>;
+    selfUserIds: Set<string>;
+  } {
+    const userDirectory = this.resolveUserDirectory(platform, userIds);
+    const roleDirectory =
+      guildId && roleIds.length > 0
+        ? this.resolveRoleNames(platform, guildId, [...new Set(roleIds)])
+        : new Map<string, string>();
+    const selfUserIds = this.getSelfUserIds(platform, extraSelfUserIds);
+    return { userDirectory, roleDirectory, selfUserIds };
+  }
+
+  /**
+   * 読み取り済みメッセージ配列に `resolvedContent` / `resolvedMentions` および
+   * 添付ファイルの `localPath` / `downloadStatus` を一括付与する（原文 `content` は不変）。
+   */
+  enrichNormalizedEvents(
+    events: NormalizedMessageEvent[],
+    extraSelfUserIds: readonly string[] = [],
+  ): NormalizedMessageEvent[] {
+    if (events.length === 0) return [];
+
+    const byPlatform = new Map<string, NormalizedMessageEvent[]>();
+    for (const ev of events) {
+      const list = byPlatform.get(ev.platform) ?? [];
+      list.push(ev);
+      byPlatform.set(ev.platform, list);
+    }
+
+    const attMetaMaps = new Map<string, Map<string, { localPath: string | null; downloadStatus: AttachmentDownloadStatus }>>();
+    const selfMaps = new Map<string, Set<string>>();
+    const userMaps = new Map<string, Map<string, UserDirectoryEntry>>();
+    const roleMapsByPlatformGuild = new Map<string, Map<string, string>>();
+
+    for (const [platform, pEvents] of byPlatform.entries()) {
+      const userIds: string[] = [];
+      const rolesByGuild = new Map<string, Set<string>>();
+      const msgKeys: Array<{ conversationKey: string; messageId: string }> = [];
+
+      for (const ev of pEvents) {
+        const extracted = extractMentionIdsFromText(ev.message.content);
+        userIds.push(...extracted.userIds, ...ev.message.mentionedUserIds);
+        if (ev.guild?.id) {
+          const rSet = rolesByGuild.get(ev.guild.id) ?? new Set<string>();
+          for (const rid of extracted.roleIds) rSet.add(rid);
+          for (const rid of ev.message.mentionedRoleIds ?? []) rSet.add(rid);
+          if (rSet.size > 0) rolesByGuild.set(ev.guild.id, rSet);
+        }
+        if (ev.message.attachments.length > 0) {
+          msgKeys.push({ conversationKey: ev.conversationKey, messageId: ev.message.id });
+        }
+      }
+
+      selfMaps.set(platform, this.getSelfUserIds(platform, extraSelfUserIds));
+      userMaps.set(platform, this.resolveUserDirectory(platform, userIds));
+      for (const [gid, rSet] of rolesByGuild.entries()) {
+        roleMapsByPlatformGuild.set(
+          `${platform}:${gid}`,
+          this.resolveRoleNames(platform, gid, [...rSet]),
+        );
+      }
+      attMetaMaps.set(
+        platform,
+        msgKeys.length > 0 ? this.getAttachmentsForMessages(platform, msgKeys) : new Map(),
+      );
+    }
+
+    return events.map((ev) => {
+      const selfUserIds = selfMaps.get(ev.platform) ?? new Set<string>();
+      const userDirectory = userMaps.get(ev.platform) ?? new Map<string, UserDirectoryEntry>();
+      const roleDirectory = ev.guild?.id
+        ? roleMapsByPlatformGuild.get(`${ev.platform}:${ev.guild.id}`)
+        : undefined;
+      const attMap = attMetaMaps.get(ev.platform);
+
+      const resolved = resolveMentionsInText({
+        content: ev.message.content,
+        mentionedUserIds: ev.message.mentionedUserIds,
+        mentionedRoleIds: ev.message.mentionedRoleIds,
+        inlineUsers: ev.message.mentionedUsers,
+        userDirectory,
+        roleDirectory,
+        selfUserIds,
+      });
+
+      const enrichedAttachments = ev.message.attachments.map((att) => {
+        const clean = stripTransientAttachmentUrl(att);
+        const dbMeta = attMap?.get(`${ev.conversationKey}:${ev.message.id}:${att.id}`);
+        if (!dbMeta) return clean;
+        return {
+          ...clean,
+          localPath: dbMeta.localPath,
+          downloadStatus: dbMeta.downloadStatus,
+        };
+      });
+
+      return {
+        ...ev,
+        message: {
+          ...ev.message,
+          attachments: enrichedAttachments,
+          resolvedContent: resolved.resolvedContent,
+          ...(resolved.resolvedMentions ? { resolvedMentions: resolved.resolvedMentions } : {}),
+        },
+      };
+    });
+  }
+
+  /**
+   * 添付ファイルの保存レコードを取得する。
+   */
+  getAttachmentRecord(
+    platform: string,
+    conversationKey: string,
+    messageId: string,
+    attachmentId: string,
+  ): AttachmentDbRecord | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+    try {
+      const r = db
+        .prepare(
+          `SELECT * FROM message_attachments
+           WHERE platform = ? AND conversation_key = ? AND message_id = ? AND attachment_id = ?`,
+        )
+        .get(platform, conversationKey, messageId, attachmentId) as Record<string, unknown> | undefined;
+      if (!r) return null;
+      return {
+        platform: String(r.platform),
+        conversationKey: String(r.conversation_key),
+        messageId: String(r.message_id),
+        attachmentId: String(r.attachment_id),
+        filename: String(r.filename),
+        contentType: (r.content_type as string | null) ?? null,
+        declaredSize: typeof r.declared_size === 'number' ? r.declared_size : null,
+        localPath: (r.local_path as string | null) ?? null,
+        sha256: (r.sha256 as string | null) ?? null,
+        downloadedBytes: typeof r.downloaded_bytes === 'number' ? r.downloaded_bytes : null,
+        downloadStatus: String(r.download_status) as AttachmentDownloadStatus,
+        downloadedAt: (r.downloaded_at as string | null) ?? null,
+        updatedAt: String(r.updated_at),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 添付ファイルのダウンロード状態・保存パス・SHA-256・サイズを更新する。
+   */
+  updateAttachmentDownloadState(opts: {
+    platform: string;
+    conversationKey: string;
+    messageId: string;
+    attachmentId: string;
+    filename: string;
+    contentType?: string | null;
+    declaredSize?: number | null;
+    downloadStatus: AttachmentDownloadStatus;
+    localPath?: string | null;
+    sha256?: string | null;
+    downloadedBytes?: number | null;
+    downloadedAt?: string | null;
+    updatedAt?: string;
+  }): void {
+    const db = this.requireWritableDb();
+    const nowIso = opts.updatedAt ?? new Date().toISOString();
+    db.prepare(
+      `INSERT INTO message_attachments(
+         platform, conversation_key, message_id, attachment_id,
+         filename, content_type, declared_size,
+         local_path, sha256, downloaded_bytes, download_status, downloaded_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(platform, conversation_key, message_id, attachment_id) DO UPDATE SET
+         filename = excluded.filename,
+         content_type = COALESCE(excluded.content_type, message_attachments.content_type),
+         declared_size = COALESCE(excluded.declared_size, message_attachments.declared_size),
+         local_path = excluded.local_path,
+         sha256 = COALESCE(excluded.sha256, message_attachments.sha256),
+         downloaded_bytes = COALESCE(excluded.downloaded_bytes, message_attachments.downloaded_bytes),
+         download_status = excluded.download_status,
+         downloaded_at = COALESCE(excluded.downloaded_at, message_attachments.downloaded_at),
+         updated_at = excluded.updated_at`,
+    ).run(
+      opts.platform,
+      opts.conversationKey,
+      opts.messageId,
+      opts.attachmentId,
+      opts.filename,
+      opts.contentType ?? null,
+      opts.declaredSize ?? null,
+      opts.localPath ?? null,
+      opts.sha256 ?? null,
+      opts.downloadedBytes ?? null,
+      opts.downloadStatus,
+      opts.downloadedAt ?? null,
+      nowIso,
+    );
+  }
+
+  /**
+   * メッセージ群に対する添付ファイル状態（localPath / downloadStatus）を一括取得する。
+   */
+  getAttachmentsForMessages(
+    platform: string,
+    items: ReadonlyArray<{ conversationKey: string; messageId: string }>,
+  ): Map<string, { localPath: string | null; downloadStatus: AttachmentDownloadStatus }> {
+    const map = new Map<string, { localPath: string | null; downloadStatus: AttachmentDownloadStatus }>();
+    if (items.length === 0) return map;
+    const db = this.getReadableDb();
+    if (!db) return map;
+
+    const msgIds = [...new Set(items.map((i) => i.messageId))];
+    const convKeys = new Set(items.map((i) => i.conversationKey));
+    const ph = msgIds.map(() => '?').join(', ');
+
+    try {
+      const rows = db
+        .prepare(
+          `SELECT conversation_key, message_id, attachment_id, local_path, download_status
+           FROM message_attachments
+           WHERE platform = ? AND message_id IN (${ph})`,
+        )
+        .all(platform, ...msgIds) as Array<{
+        conversation_key: string;
+        message_id: string;
+        attachment_id: string;
+        local_path: string | null;
+        download_status: string;
+      }>;
+      for (const r of rows) {
+        if (!convKeys.has(r.conversation_key)) continue;
+        const status = r.download_status as AttachmentDownloadStatus;
+        map.set(`${r.conversation_key}:${r.message_id}:${r.attachment_id}`, {
+          localPath: status === 'downloaded' ? r.local_path : null,
+          downloadStatus: status,
+        });
+      }
+    } catch {
+      // 古い読み取り専用 DB 互換
+    }
+    return map;
+  }
+
+  /**
+   * 保持日数 TTL を超過したローカル保存済み添付ファイル一覧を返す。
+   */
+  listExpiredDownloadedAttachments(cutoffIso: string): AttachmentDbRecord[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const rows = db
+        .prepare(
+          `SELECT * FROM message_attachments
+           WHERE download_status = 'downloaded' AND COALESCE(downloaded_at, updated_at) < ?
+           ORDER BY COALESCE(downloaded_at, updated_at) ASC`,
+        )
+        .all(cutoffIso) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        platform: String(r.platform),
+        conversationKey: String(r.conversation_key),
+        messageId: String(r.message_id),
+        attachmentId: String(r.attachment_id),
+        filename: String(r.filename),
+        contentType: (r.content_type as string | null) ?? null,
+        declaredSize: typeof r.declared_size === 'number' ? r.declared_size : null,
+        localPath: (r.local_path as string | null) ?? null,
+        sha256: (r.sha256 as string | null) ?? null,
+        downloadedBytes: typeof r.downloaded_bytes === 'number' ? r.downloaded_bytes : null,
+        downloadStatus: String(r.download_status) as AttachmentDownloadStatus,
+        downloadedAt: (r.downloaded_at as string | null) ?? null,
+        updatedAt: String(r.updated_at),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * ローカル保存済み添付ファイルを古い順に取得する（総容量上限クリーンアップ用）。
+   */
+  listDownloadedAttachmentsOldestFirst(limit = 500): AttachmentDbRecord[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const rows = db
+        .prepare(
+          `SELECT * FROM message_attachments
+           WHERE download_status = 'downloaded'
+           ORDER BY COALESCE(downloaded_at, updated_at) ASC, rowid ASC
+           LIMIT ?`,
+        )
+        .all(limit) as Array<Record<string, unknown>>;
+      return rows.map((r) => ({
+        platform: String(r.platform),
+        conversationKey: String(r.conversation_key),
+        messageId: String(r.message_id),
+        attachmentId: String(r.attachment_id),
+        filename: String(r.filename),
+        contentType: (r.content_type as string | null) ?? null,
+        declaredSize: typeof r.declared_size === 'number' ? r.declared_size : null,
+        localPath: (r.local_path as string | null) ?? null,
+        sha256: (r.sha256 as string | null) ?? null,
+        downloadedBytes: typeof r.downloaded_bytes === 'number' ? r.downloaded_bytes : null,
+        downloadStatus: String(r.download_status) as AttachmentDownloadStatus,
+        downloadedAt: (r.downloaded_at as string | null) ?? null,
+        updatedAt: String(r.updated_at),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 現在ローカル保存済み添付ファイルの合計バイト数を返す。
+   */
+  getTotalDownloadedAttachmentBytes(): number {
+    const db = this.getReadableDb();
+    if (!db) return 0;
+    try {
+      const row = db
+        .prepare("SELECT COALESCE(SUM(COALESCE(downloaded_bytes, 0)), 0) AS total FROM message_attachments WHERE download_status = 'downloaded'")
+        .get() as { total?: number } | undefined;
+      return Number(row?.total ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * クリーンアップで削除した添付ファイルのステータスを `pruned`・`local_path = NULL` に更新する。
+   */
+  markAttachmentsPruned(
+    keys: ReadonlyArray<{ platform: string; conversationKey: string; messageId: string; attachmentId: string }>,
+    nowIso = new Date().toISOString(),
+  ): number {
+    if (keys.length === 0) return 0;
+    const db = this.requireWritableDb();
+    return this.withTransaction(db, () => {
+      const stmt = db.prepare(
+        `UPDATE message_attachments
+         SET download_status = 'pruned', local_path = NULL, updated_at = ?
+         WHERE platform = ? AND conversation_key = ? AND message_id = ? AND attachment_id = ?`,
+      );
+      let count = 0;
+      for (const k of keys) {
+        const res = stmt.run(nowIso, k.platform, k.conversationKey, k.messageId, k.attachmentId);
+        count += Number(res.changes ?? 0);
+      }
+      return count;
+    });
+  }
+
+  /**
+   * 日次バッチ振り返り用: 指定期間内に 1 件以上の未削除メッセージが存在するアクティブ会話一覧を返す。
+   */
+  listActiveConversations(opts: ListActiveConversationsOptions = {}): ListActiveConversationsResult {
+    const afterRaw =
+      opts.after && opts.after.trim().length > 0
+        ? opts.after.trim()
+        : new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const afterParsed = this.parseIsoTimestampSec(afterRaw, 'after');
+    const beforeParsed =
+      opts.before && opts.before.trim().length > 0
+        ? this.parseIsoTimestampSec(opts.before.trim(), 'before')
+        : null;
+
+    const db = this.getReadableDb();
+    if (!db) {
+      return {
+        after: afterParsed.iso,
+        before: beforeParsed?.iso ?? null,
+        count: 0,
+        conversations: [],
+      };
+    }
+
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const where: string[] = [
+      'm.is_deleted = 0',
+      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
+      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
+    ];
+    const params: SQLInputValue[] = [afterParsed.epochSec];
+
+    if (beforeParsed) {
+      where.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
+      params.push(beforeParsed.epochSec);
+    }
+    if (opts.platform) {
+      where.push('c.platform = ?');
+      params.push(opts.platform);
+    }
+    if (opts.scope) {
+      where.push('c.scope = ?');
+      params.push(opts.scope);
+    }
+    if (opts.guildId) {
+      where.push('c.space_id = ?');
+      params.push(opts.guildId);
+    }
+    if (opts.guildName && opts.guildName.trim()) {
+      where.push("COALESCE(c.space_name, '') LIKE ? ESCAPE '\\'");
+      params.push(buildContainsLikePattern(opts.guildName.trim()));
+    }
+
+    const aggRows = db
+      .prepare(
+        `SELECT
+           c.conversation_key,
+           c.platform,
+           c.scope,
+           c.space_id,
+           c.space_name,
+           c.channel_id,
+           c.channel_name,
+           c.parent_channel_id,
+           COUNT(*) AS message_count_in_range,
+           SUM(CASE WHEN m.is_self = 1 THEN 1 ELSE 0 END) AS self_count_in_range,
+           SUM(CASE WHEN m.is_self = 0 THEN 1 ELSE 0 END) AS other_count_in_range,
+           MAX(CASE WHEN m.attachments_json != '[]' THEN 1 ELSE 0 END) AS has_attachments_in_range,
+           MAX(unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec')) AS max_ts_sec
+         FROM messages m
+         JOIN conversations c ON c.conversation_key = m.conversation_key
+         WHERE ${where.join(' AND ')}
+         GROUP BY c.conversation_key
+         HAVING COUNT(*) >= 1
+         ORDER BY max_ts_sec DESC, c.conversation_key ASC
+         LIMIT ?`,
+      )
+      .all(...params, limit) as Array<{
+      conversation_key: string;
+      platform: string;
+      scope: string;
+      space_id: string | null;
+      space_name: string | null;
+      channel_id: string;
+      channel_name: string | null;
+      parent_channel_id: string | null;
+      message_count_in_range: number;
+      self_count_in_range: number;
+      other_count_in_range: number;
+      has_attachments_in_range: number;
+    }>;
+
+    if (aggRows.length === 0) {
+      return {
+        after: afterParsed.iso,
+        before: beforeParsed?.iso ?? null,
+        count: 0,
+        conversations: [],
+      };
+    }
+
+    const convKeys = aggRows.map((r) => r.conversation_key);
+    const convPh = convKeys.map(() => '?').join(', ');
+    const detailWhere: string[] = [
+      `m.conversation_key IN (${convPh})`,
+      'm.is_deleted = 0',
+      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
+      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
+    ];
+    const detailParams: SQLInputValue[] = [...convKeys, afterParsed.epochSec];
+    if (beforeParsed) {
+      detailWhere.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
+      detailParams.push(beforeParsed.epochSec);
+    }
+
+    const detailRows = db
+      .prepare(
+        `SELECT m.conversation_key, m.author_name, COALESCE(m.timestamp, m.captured_at) AS ts,
+                unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') AS ts_sec
+         FROM messages m
+         WHERE ${detailWhere.join(' AND ')}
+         ORDER BY ts_sec ASC, m.sort_key ASC`,
+      )
+      .all(...detailParams) as Array<{
+      conversation_key: string;
+      author_name: string;
+      ts: string;
+      ts_sec: number;
+    }>;
+
+    const metaByConv = new Map<
+      string,
+      { firstMessageAt: string; lastMessageAt: string; participants: string[]; participantSet: Set<string> }
+    >();
+    for (const d of detailRows) {
+      let entry = metaByConv.get(d.conversation_key);
+      if (!entry) {
+        entry = {
+          firstMessageAt: d.ts,
+          lastMessageAt: d.ts,
+          participants: [],
+          participantSet: new Set<string>(),
+        };
+        metaByConv.set(d.conversation_key, entry);
+      } else {
+        entry.lastMessageAt = d.ts;
+      }
+      const name = d.author_name?.trim();
+      if (name && !entry.participantSet.has(name) && entry.participants.length < 20) {
+        entry.participantSet.add(name);
+        entry.participants.push(name);
+      }
+    }
+
+    const conversations: ActiveConversationSummary[] = aggRows.map((r) => {
+      const scope = (['dm', 'guild', 'group', 'unknown'].includes(r.scope) ? r.scope : 'unknown') as ConversationScope;
+      const meta = metaByConv.get(r.conversation_key);
+      const channelJumpUrl =
+        r.platform === 'discord'
+          ? buildDiscordJumpUrl({
+              guildId: r.space_id,
+              scope,
+              channelId: r.channel_id,
+              messageId: null,
+            })
+          : null;
+
+      return {
+        conversationKey: r.conversation_key,
+        platform: r.platform,
+        scope,
+        guild: r.space_id ? { id: r.space_id, name: r.space_name } : null,
+        channel: {
+          id: r.channel_id,
+          name: r.channel_name,
+          parentId: r.parent_channel_id,
+        },
+        messageCountInRange: Number(r.message_count_in_range ?? 0),
+        selfMessageCountInRange: Number(r.self_count_in_range ?? 0),
+        otherMessageCountInRange: Number(r.other_count_in_range ?? 0),
+        firstMessageAt: meta?.firstMessageAt ?? afterParsed.iso,
+        lastMessageAt: meta?.lastMessageAt ?? afterParsed.iso,
+        hasAttachmentsInRange: Number(r.has_attachments_in_range ?? 0) === 1,
+        participants: meta?.participants ?? [],
+        channelJumpUrl,
+      };
+    });
+
+    return {
+      after: afterParsed.iso,
+      before: beforeParsed?.iso ?? null,
+      count: conversations.length,
+      conversations,
+    };
+  }
+
+  /**
+   * 日次バッチ振り返り用: 指定会話の期間内メッセージを時系列順（古→新）かつページネーション付きで返す。
+   */
+  getMessagesInRange(opts: GetMessagesInRangeOptions): GetMessagesInRangeResult {
+    const conversationKey = opts.conversationKey.trim();
+    if (!conversationKey) {
+      throw new Error('conversationKey は必須です');
+    }
+    if (!opts.after || !opts.after.trim()) {
+      throw new Error('after は必須です');
+    }
+    const afterParsed = this.parseIsoTimestampSec(opts.after.trim(), 'after');
+    const beforeParsed =
+      opts.before && opts.before.trim().length > 0
+        ? this.parseIsoTimestampSec(opts.before.trim(), 'before')
+        : null;
+
+    const db = this.getReadableDb();
+    const coverage = this.getChannelCoverage(conversationKey, {
+      after: afterParsed.iso,
+      before: beforeParsed?.iso,
+    });
+
+    if (!db) {
+      return {
+        conversationKey,
+        after: afterParsed.iso,
+        before: beforeParsed?.iso ?? null,
+        messages: [],
+        hasMore: false,
+        nextAfterMessageId: null,
+        coverage,
+      };
+    }
+
+    const limit = Math.max(1, Math.min(opts.limit ?? 100, 300));
+    const includeDeleted = opts.includeDeleted ?? false;
+    const where: string[] = [
+      'm.conversation_key = ?',
+      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
+      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
+    ];
+    const params: SQLInputValue[] = [conversationKey, afterParsed.epochSec];
+
+    if (beforeParsed) {
+      where.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
+      params.push(beforeParsed.epochSec);
+    }
+    if (!includeDeleted) {
+      where.push('m.is_deleted = 0');
+    }
+    if (opts.afterMessageId && opts.afterMessageId.trim().length > 0) {
+      const cursorId = opts.afterMessageId.trim();
+      const anchor = db
+        .prepare('SELECT sort_key FROM messages WHERE conversation_key = ? AND message_id = ?')
+        .get(conversationKey, cursorId) as { sort_key?: string } | undefined;
+      if (anchor?.sort_key) {
+        where.push('m.sort_key > ?');
+        params.push(anchor.sort_key);
+      } else if (isSnowflakeId(cursorId)) {
+        where.push('m.sort_key > ?');
+        params.push(snowflakeToSortKey(cursorId));
+      }
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
+         FROM messages m
+         JOIN conversations c ON c.conversation_key = m.conversation_key
+         WHERE ${where.join(' AND ')}
+         ORDER BY m.sort_key ASC
+         LIMIT ?`,
+      )
+      .all(...params, limit + 1) as unknown as DbMessageJoinedRow[];
+
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const messages = this.enrichNormalizedEvents(sliced.map(rowToNormalizedEvent));
+    const nextAfterMessageId =
+      hasMore && messages.length > 0 ? messages[messages.length - 1]!.message.id : null;
+
+    return {
+      conversationKey,
+      after: afterParsed.iso,
+      before: beforeParsed?.iso ?? null,
+      messages,
+      hasMore,
+      nextAfterMessageId,
+      coverage,
+    };
   }
 
   getStats(): {

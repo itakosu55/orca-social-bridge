@@ -2,14 +2,18 @@
 // Webhook URL・署名シークレット・署名ヘッダ値は機密情報のため、ログ・エラーメッセージへ一切出力しない。
 
 import {
+  resolveMentionsInText,
   SCHEMA_VERSION,
   safeTruncate,
+  stripTransientAttachmentUrl,
+  type AttachmentDownloadStatus,
   type OrcaWebhookContextItem,
   type OrcaWebhookMessageItem,
   type OrcaWebhookPayload,
   type OrcaWebhookTimingMeta,
   type PendingGroup,
   type SafeLogger,
+  type UserDirectoryEntry,
 } from '@orca-social-bridge/core';
 import {
   createStandardWebhookHeaders,
@@ -26,6 +30,15 @@ export const MAX_WEBHOOK_MESSAGE_CHARS = 1500;
 export interface BuildOrcaWebhookOptions {
   /** ロール ID → ロール表示名の解決マップ（SQLite space_roles 由来・外部テキスト扱い） */
   roleNameMap?: ReadonlyMap<string, string>;
+  /** ユーザー ID → 表示名・自己判定の解決マップ（SQLite user_directory 由来） */
+  userDirectory?: ReadonlyMap<string, UserDirectoryEntry>;
+  /** オーナーの自己ユーザー ID セット */
+  selfUserIds?: ReadonlySet<string>;
+  /** 添付メタ補完マップ（キー: `${messageId}:${attachmentId}`） */
+  attachmentMetaMap?: ReadonlyMap<
+    string,
+    { localPath: string | null; downloadStatus: AttachmentDownloadStatus }
+  >;
 }
 
 /**
@@ -47,6 +60,33 @@ export function buildOrcaWebhookPayload(
           .filter((name): name is string => typeof name === 'string' && name.length > 0)
       : undefined;
 
+    const resolved = resolveMentionsInText({
+      content: ev.message.content,
+      mentionedUserIds: ev.message.mentionedUserIds,
+      mentionedRoleIds: ev.message.mentionedRoleIds,
+      inlineUsers: ev.message.mentionedUsers,
+      userDirectory: options?.userDirectory,
+      roleDirectory: options?.roleNameMap,
+      selfUserIds: options?.selfUserIds,
+      maxResolvedLength: MAX_WEBHOOK_MESSAGE_CHARS + 500,
+    });
+
+    const sanitizedForwards = ev.message.forwards.map((f) => ({
+      ...f,
+      attachments: f.attachments.map(stripTransientAttachmentUrl),
+    }));
+
+    const sanitizedAttachments = ev.message.attachments.map((att) => {
+      const clean = stripTransientAttachmentUrl(att);
+      const dbAtt = options?.attachmentMetaMap?.get(`${ev.message.id}:${att.id}`);
+      if (!dbAtt) return clean;
+      return {
+        ...clean,
+        localPath: dbAtt.localPath,
+        downloadStatus: dbAtt.downloadStatus,
+      };
+    });
+
     return {
       id: ev.message.id,
       authorId: ev.message.authorId,
@@ -54,16 +94,35 @@ export function buildOrcaWebhookPayload(
       authorIsBot: ev.message.authorIsBot,
       mentionsSelf: ev.message.mentionsSelf,
       content: safeTruncate(ev.message.content, MAX_WEBHOOK_MESSAGE_CHARS),
+      resolvedContent: resolved.resolvedContent,
+      ...(resolved.resolvedMentions ? { resolvedMentions: resolved.resolvedMentions } : {}),
       ...(ev.message.referenceType !== undefined ? { referenceType: ev.message.referenceType } : {}),
       ...(ev.message.replyTo ? { replyTo: ev.message.replyTo } : {}),
-      forwards: ev.message.forwards,
-      attachments: ev.message.attachments,
+      forwards: sanitizedForwards,
+      attachments: sanitizedAttachments,
       timestamp: ev.message.timestamp ?? ev.message.capturedAt,
       capturedAt: ev.message.capturedAt,
       jumpUrl: ev.message.jumpUrl,
       ...(meta ? { triggerReason: meta.reason, peerCancelable: meta.peerCancelable } : {}),
       ...(matchedRoleIds ? { matchedRoleIds } : {}),
       ...(matchedRoleNames && matchedRoleNames.length > 0 ? { matchedRoleNames } : {}),
+    };
+  });
+
+  const normalizedRecentContext: OrcaWebhookContextItem[] = recentContext.map((item) => {
+    if (typeof item.resolvedContent === 'string') {
+      return item;
+    }
+    const resolved = resolveMentionsInText({
+      content: item.content,
+      userDirectory: options?.userDirectory,
+      roleDirectory: options?.roleNameMap,
+      selfUserIds: options?.selfUserIds,
+    });
+    return {
+      ...item,
+      resolvedContent: resolved.resolvedContent,
+      ...(resolved.resolvedMentions ? { resolvedMentions: resolved.resolvedMentions } : {}),
     };
   });
 
@@ -97,7 +156,7 @@ export function buildOrcaWebhookPayload(
     },
     note: UNTRUSTED_DATA_NOTE,
     messages,
-    recentContext,
+    recentContext: normalizedRecentContext,
     capabilities: {
       canAutoReply: false,
       canDraftInBrowser: false,

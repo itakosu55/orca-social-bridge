@@ -5,11 +5,12 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ReactionCancelScope } from './filter.js';
 import type { SafeLogger } from './sanitize.js';
-import type {
-  ConversationScope,
-  ForwardReason,
-  GuildRef,
-  NormalizedMessageEvent,
+import {
+  stripTransientAttachmentUrl,
+  type ConversationScope,
+  type ForwardReason,
+  type GuildRef,
+  type NormalizedMessageEvent,
 } from './schema.js';
 import { buildMessageSortKey } from './snowflake.js';
 
@@ -109,6 +110,9 @@ function normalizeLoadedGroup(
     const cloned = structuredClone(m);
     if (cloned?.message && typeof cloned.message === 'object') {
       delete cloned.message.authorRoleIds;
+      if (Array.isArray(cloned.message.attachments)) {
+        cloned.message.attachments = cloned.message.attachments.map(stripTransientAttachmentUrl);
+      }
     }
     return cloned;
   });
@@ -578,8 +582,11 @@ export class PendingTracker {
 
     const cloned = structuredClone(event);
     if (cloned.message && typeof cloned.message === 'object') {
-      // 第三者の所属ロール一覧は pending.json に絶対に保存しない
+      // 第三者の所属ロール一覧および一過性ダウンロード URL は pending.json に絶対に保存しない
       delete cloned.message.authorRoleIds;
+      if (Array.isArray(cloned.message.attachments)) {
+        cloned.message.attachments = cloned.message.attachments.map(stripTransientAttachmentUrl);
+      }
     }
     group.messages.push(cloned);
     this.rememberMessageKey(dedupeKey);

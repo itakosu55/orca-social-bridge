@@ -21,6 +21,7 @@ import {
   createDefaultFiltersFileSchema,
   createSafeLogger,
   evaluateMessageEvent,
+  extractMentionIdsFromText,
   JsonFilePendingStore,
   maskSecretsInText,
   MemoryPendingStore,
@@ -42,6 +43,8 @@ import {
   sanitizeFiltersFileSchema,
   SqliteHistoryStore,
   VolatileMemberRoleCache,
+  type AttachmentDownloadStatus,
+  type AttachmentSettingsConfig,
   type Clock,
   type ConversationScope,
   type CoverageObservation,
@@ -69,6 +72,7 @@ import {
   extractSecretValuesForRedaction,
   type WebhookDeliverer,
 } from '@orca-social-bridge/orca-sink';
+import { AttachmentManager } from './attachment-manager.js';
 import type { BridgeDaemonConfig } from './config.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB（REST 50件 + ディレクトリ同期バッチ対応）
@@ -148,6 +152,7 @@ export interface BridgeServerDeps {
   logger?: SafeLogger;
   clock?: Clock;
   deliver?: WebhookDeliverer;
+  attachmentFetch?: typeof fetch;
   onWebhookPayload?: (payload: OrcaWebhookPayload) => void;
 }
 
@@ -174,6 +179,7 @@ export interface BridgeServerHandle {
   readonly server: Server;
   readonly store: SqliteHistoryStore;
   readonly tracker: PendingTracker;
+  readonly attachmentManager: AttachmentManager;
   readonly logger: SafeLogger;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
@@ -214,6 +220,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     : {};
   const envTimingOverrides: Partial<TimingConfig> = config.envTimingOverrides
     ? structuredClone(config.envTimingOverrides)
+    : {};
+  const envAttachmentOverrides: AttachmentSettingsConfig = config.envAttachmentOverrides
+    ? structuredClone(config.envAttachmentOverrides)
     : {};
   const overriddenByEnv: string[] = [...(config.overriddenByEnv ?? [])];
 
@@ -258,6 +267,19 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   // 第三者の所属ロール用 RAM 限定 LRU + TTL 揮発キャッシュ（SQLite・pending.json・ログへは絶対保存しない）
   const memberRoleCache = new VolatileMemberRoleCache({
     now: deps.clock ? () => deps.clock!.now() : undefined,
+  });
+
+  const attachmentManager = new AttachmentManager({
+    store,
+    filter: config.filter,
+    enabled: config.attachmentAutoDownload,
+    attachmentsDir: config.attachmentsDir,
+    maxBytes: config.attachmentMaxBytes,
+    retentionDays: config.attachmentRetentionDays,
+    maxTotalBytes: config.attachmentMaxTotalBytes,
+    fetch: deps.attachmentFetch,
+    now: deps.clock ? () => deps.clock!.now() : undefined,
+    logger,
   });
 
   const deliver =
@@ -487,22 +509,55 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       const recentContext = store.buildRecentContext(group.conversationKey, excludeIds, {
         maxMessages: config.webhookContextMaxMessages,
         maxChars: config.webhookContextMaxChars,
+        selfUserIds: config.filter.selfUserIds,
       });
       const nowMs = deps.clock ? deps.clock.now() : Date.now();
-      let roleNameMap: Map<string, string> | undefined;
-      if (group.guild?.id) {
-        const roleIds = new Set<string>();
-        for (const m of group.messages) {
-          const matched = group.itemMeta?.[m.message.id]?.matchedRoleIds;
-          if (matched) {
-            for (const rid of matched) roleIds.add(rid);
-          }
+
+      const allUserIds: string[] = [];
+      const allRoleIds: string[] = [];
+      const attachmentTargets: Array<{ conversationKey: string; messageId: string }> = [];
+
+      for (const m of group.messages) {
+        const extracted = extractMentionIdsFromText(m.message.content);
+        allUserIds.push(...extracted.userIds, ...m.message.mentionedUserIds);
+        allRoleIds.push(...extracted.roleIds, ...(m.message.mentionedRoleIds ?? []));
+        const matched = group.itemMeta?.[m.message.id]?.matchedRoleIds;
+        if (matched) {
+          for (const rid of matched) allRoleIds.push(rid);
         }
-        if (roleIds.size > 0) {
-          roleNameMap = store.resolveRoleNames(group.platform, group.guild.id, [...roleIds]);
+        if (m.message.attachments.length > 0) {
+          attachmentTargets.push({ conversationKey: group.conversationKey, messageId: m.message.id });
         }
       }
-      const payload = buildOrcaWebhookPayload(group, recentContext, nowMs, { roleNameMap });
+
+      const mentionCtx = store.getMentionResolutionContext(
+        group.platform,
+        group.guild?.id ?? null,
+        allUserIds,
+        allRoleIds,
+        config.filter.selfUserIds,
+      );
+
+      const attachmentMetaMap = new Map<
+        string,
+        { localPath: string | null; downloadStatus: AttachmentDownloadStatus }
+      >();
+      if (attachmentTargets.length > 0) {
+        const dbAtts = store.getAttachmentsForMessages(group.platform, attachmentTargets);
+        const prefix = `${group.conversationKey}:`;
+        for (const [k, val] of dbAtts.entries()) {
+          if (k.startsWith(prefix)) {
+            attachmentMetaMap.set(k.slice(prefix.length), val);
+          }
+        }
+      }
+
+      const payload = buildOrcaWebhookPayload(group, recentContext, nowMs, {
+        roleNameMap: mentionCtx.roleDirectory,
+        userDirectory: mentionCtx.userDirectory,
+        selfUserIds: mentionCtx.selfUserIds,
+        attachmentMetaMap,
+      });
       deps.onWebhookPayload?.(payload);
       const result = await deliver(payload);
       if (result === 'sent' || result === 'dry-run') {
@@ -729,6 +784,11 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       ingestStats.deletionsApplied += batchRes.deletionsApplied;
       ingestStats.coverageObservations += batchRes.coverageUpdated;
       ingestStats.sessionEvents += batchRes.sessionsUpdated;
+    }
+
+    // 非同期添付ダウンロードをキュー投入（SQLite 保存や HTTP 応答をブロックしない）
+    if (validEvents.length > 0) {
+      attachmentManager.enqueueFromEvents(validEvents);
     }
 
     // 自己所属ロールの最新マップ（SQLite 永続済み）をロードしてフィルタ評価に利用
@@ -1026,6 +1086,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         retentionDays: config.dbRetentionDays,
       },
       onlineSessionActive: historyStats.onlineSessionActive,
+      attachments: attachmentManager.getStats(),
       webhook: {
         configured: config.orcaWebhookUrl.length > 0 && !config.dryRun,
         signed: config.orcaWebhookSecret.length > 0,
@@ -1105,6 +1166,31 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
 
           const conversations = store.listConversations({ platform, scope, query, limit });
           sendJson(res, 200, { ok: true, count: conversations.length, conversations });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/conversations/active') {
+          const scopeRaw = url.searchParams.get('scope');
+          const scope =
+            scopeRaw && ['dm', 'guild', 'group', 'unknown'].includes(scopeRaw)
+              ? (scopeRaw as ConversationScope)
+              : undefined;
+          const limitRaw = Number(url.searchParams.get('limit') ?? '50');
+          const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 50;
+          try {
+            const activeResult = store.listActiveConversations({
+              after: url.searchParams.get('after') ?? undefined,
+              before: url.searchParams.get('before') ?? undefined,
+              platform: url.searchParams.get('platform') ?? undefined,
+              scope,
+              guildId: url.searchParams.get('guildId') ?? undefined,
+              guildName: url.searchParams.get('guildName') ?? undefined,
+              limit,
+            });
+            sendJson(res, 200, { ok: true, ...activeResult });
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: (err as Error).message });
+          }
           return;
         }
 
@@ -1225,6 +1311,60 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             reactionCancelScope: nextTiming.reactionCancelScope,
           });
 
+          const resolveSetting = <T>(
+            envVal: T | undefined,
+            nextFileVal: T | undefined,
+            prevFileVal: T | undefined,
+            currentVal: T,
+            defaultVal: T,
+          ): T => {
+            if (envVal !== undefined) return envVal;
+            if (nextFileVal !== undefined) return nextFileVal;
+            return prevFileVal !== undefined ? defaultVal : currentVal;
+          };
+
+          const nextAttachmentAutoDownload = resolveSetting(
+            envAttachmentOverrides.autoDownload,
+            parsedFilters.attachments?.autoDownload,
+            currentRawFilters.attachments?.autoDownload,
+            config.attachmentAutoDownload,
+            true,
+          );
+          const nextAttachmentMaxBytes = resolveSetting(
+            envAttachmentOverrides.maxBytes,
+            parsedFilters.attachments?.maxBytes,
+            currentRawFilters.attachments?.maxBytes,
+            config.attachmentMaxBytes,
+            25 * 1024 * 1024,
+          );
+          const nextAttachmentRetentionDays = resolveSetting(
+            envAttachmentOverrides.retentionDays,
+            parsedFilters.attachments?.retentionDays,
+            currentRawFilters.attachments?.retentionDays,
+            config.attachmentRetentionDays,
+            90,
+          );
+          const nextAttachmentMaxTotalBytes = resolveSetting(
+            envAttachmentOverrides.maxTotalBytes,
+            parsedFilters.attachments?.maxTotalBytes,
+            currentRawFilters.attachments?.maxTotalBytes,
+            config.attachmentMaxTotalBytes,
+            5 * 1024 * 1024 * 1024,
+          );
+
+          config.attachmentAutoDownload = nextAttachmentAutoDownload;
+          config.attachmentMaxBytes = nextAttachmentMaxBytes;
+          config.attachmentRetentionDays = nextAttachmentRetentionDays;
+          config.attachmentMaxTotalBytes = nextAttachmentMaxTotalBytes;
+
+          attachmentManager.updateConfig({
+            filter: nextFilter,
+            enabled: nextAttachmentAutoDownload,
+            maxBytes: nextAttachmentMaxBytes,
+            retentionDays: nextAttachmentRetentionDays,
+            maxTotalBytes: nextAttachmentMaxTotalBytes,
+          });
+
           currentRawFilters = normalizedRaw;
           filtersFileExists = true;
 
@@ -1321,6 +1461,34 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           return;
         }
 
+        if (method === 'GET' && url.pathname === '/v1/messages/range') {
+          const rawConvKey = (url.searchParams.get('conversationKey') ?? '').trim();
+          const rawChannelId = (url.searchParams.get('channelId') ?? '').trim();
+          const platformHint = (url.searchParams.get('platform') ?? 'discord').trim() || 'discord';
+          const conversationKey = rawConvKey || (rawChannelId ? `${platformHint}:channel:${rawChannelId}` : '');
+          const after = (url.searchParams.get('after') ?? '').trim();
+          if (!conversationKey || !after) {
+            sendJson(res, 400, { ok: false, error: 'conversationKey と after クエリパラメータが必須です' });
+            return;
+          }
+          const limitRaw = Number(url.searchParams.get('limit') ?? '100');
+          const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 100;
+          try {
+            const rangeResult = store.getMessagesInRange({
+              conversationKey,
+              after,
+              before: url.searchParams.get('before') ?? undefined,
+              afterMessageId: url.searchParams.get('afterMessageId') ?? undefined,
+              limit,
+              includeDeleted: parseOptionalBoolParam(url.searchParams.get('includeDeleted')) ?? false,
+            });
+            sendJson(res, 200, { ok: true, ...rangeResult });
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: (err as Error).message });
+          }
+          return;
+        }
+
         if (method === 'GET' && url.pathname === '/v1/search') {
           const scopeRaw = url.searchParams.get('scope');
           const scope =
@@ -1388,8 +1556,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     server,
     store,
     tracker,
+    attachmentManager,
     logger,
     async start() {
+      attachmentManager.start();
       tracker.start();
       await new Promise<void>((resolveListen, rejectListen) => {
         server.once('error', rejectListen);
@@ -1409,6 +1579,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     async stop() {
       tracker.stop();
       await tracker.whenIdle();
+      await attachmentManager.stop();
       server.closeAllConnections?.();
       await new Promise<void>((resolveClose) => {
         server.close(() => resolveClose());

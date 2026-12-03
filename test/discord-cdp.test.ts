@@ -156,7 +156,7 @@ describe('discord-cdp: READY selfUserId・mentionsSelf・転送・添付メタ�
     expect(dumped).not.toContain('friend@secret.example.com');
   });
 
-  it('message_snapshots（転送文・添付・Embed）と attachments メタ情報を安全に抽出し、署名 URL を除外すること', () => {
+  it('message_snapshots（転送文・添付・Embed）と attachments メタ情報を安全に抽出し、一過性URLのみ保持してスナップショットから除外すること', () => {
     const msg = normalizeDiscordMessage(
       {
         id: 'msg-fwd-1',
@@ -164,7 +164,15 @@ describe('discord-cdp: READY selfUserId・mentionsSelf・転送・添付メタ�
         guild_id: 'g-100',
         author: { id: 'other-1', username: 'bob', global_name: 'ボブ' },
         content: '<@self-user-777> こちら転送します',
-        mentions: [{ id: 'self-user-777', username: 'owner' }],
+        mentions: [
+          {
+            id: 'self-user-777',
+            username: 'owner',
+            global_name: 'オーナー',
+            email: 'SECRET_MENTION_EMAIL',
+            phone: '+819099998888',
+          },
+        ],
         attachments: [
           {
             id: 'att-main-1',
@@ -222,6 +230,7 @@ describe('discord-cdp: READY selfUserId・mentionsSelf・転送・添付メタ�
 
     expect(msg.isSelf).toBe(false);
     expect(msg.mentionsSelf).toBe(true);
+    expect(msg.mentionedUsers).toEqual([{ id: 'self-user-777', displayName: 'オーナー (@owner)' }]);
     expect(msg.attachments).toEqual([
       {
         id: 'att-main-1',
@@ -231,6 +240,7 @@ describe('discord-cdp: READY selfUserId・mentionsSelf・転送・添付メタ�
         width: null,
         height: null,
         description: '月次レポート',
+        transientDownloadUrl: 'https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=SECRET_EX&hm=SECRET_HM',
       },
     ]);
     expect(msg.forwards).toHaveLength(1);
@@ -245,11 +255,11 @@ describe('discord-cdp: READY selfUserId・mentionsSelf・転送・添付メタ�
     expect(msg.forwards[0]?.embeds[0]?.url).toContain('token=%5BREDACTED%5D');
 
     const dumped = JSON.stringify(msg);
-    expect(dumped).not.toContain('SECRET_EX');
-    expect(dumped).not.toContain('SECRET_HM');
     expect(dumped).not.toContain('SECRET_PROXY');
     expect(dumped).not.toContain('SECRET_FWD_URL');
     expect(dumped).not.toContain('SECRET_EMBED_TOK');
+    expect(dumped).not.toContain('SECRET_MENTION_EMAIL');
+    expect(dumped).not.toContain('+819099998888');
 
     // NormalizedMessageEvent へ変換できること
     const normalized = toNormalizedMessageEvent(msg);

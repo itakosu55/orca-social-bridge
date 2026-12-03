@@ -12,6 +12,7 @@ import {
   sanitizeUrl,
   SCHEMA_VERSION,
   snowflakeToSortKey,
+  stripTransientAttachmentUrl,
   type CoverageObservation,
   type CoverageQueryKind,
   type DirectoryUpdatePayload,
@@ -307,6 +308,7 @@ export class PassiveCdpSession {
           const { authorRoleIds: _dropped, ...rest } = m;
           return {
             ...rest,
+            attachments: Array.isArray(m.attachments) ? m.attachments.map(stripTransientAttachmentUrl) : [],
             mentionedRoleIds: Array.isArray(m.mentionedRoleIds) ? [...m.mentionedRoleIds] : [],
             mentionsEveryone: Boolean(m.mentionsEveryone),
           };
@@ -358,6 +360,7 @@ export class PassiveCdpSession {
         return {
           ...rest,
           mentionedUserIds: [...m.mentionedUserIds],
+          ...(Array.isArray(m.mentionedUsers) ? { mentionedUsers: m.mentionedUsers.map((u) => ({ ...u })) } : {}),
           mentionedRoleIds: Array.isArray(m.mentionedRoleIds) ? [...m.mentionedRoleIds] : [],
           mentionsEveryone: Boolean(m.mentionsEveryone),
           forwards: m.forwards.map((f) => ({
@@ -365,7 +368,7 @@ export class PassiveCdpSession {
             attachments: f.attachments.map((a) => ({ ...a })),
             embeds: f.embeds.map((e) => ({ ...e })),
           })),
-          attachments: m.attachments.map((a) => ({ ...a })),
+          attachments: m.attachments.map(stripTransientAttachmentUrl),
           embeds: Array.isArray(m.embeds) ? m.embeds.map((e) => ({ ...e })) : [],
           replyTo: m.replyTo ? { ...m.replyTo } : null,
           presentFields: m.presentFields ? { ...m.presentFields } : {},
@@ -851,11 +854,12 @@ export class PassiveCdpSession {
     // 反応イベント（selfUserId 確定時は本人のみ通過させ、未確定時はレート制限付きで daemon 照合へ送出）
     const batchActivities = this.filterAndNormalizeActivities(extracted.activities, capturedAt);
 
-    // ディレクトリ更新（Guild/Channel/Role 名の同期）
+    // ディレクトリ更新（Guild/Channel/Role 名および自己 ID の同期）
     const directoryPayload = this.buildDirectoryUpdatePayload(
       extracted.guilds,
       extracted.channels,
       extracted.roles,
+      selfChanged ? this.state.selfUserId : undefined,
     );
 
     if (
@@ -1220,6 +1224,7 @@ export class PassiveCdpSession {
     guilds: SafeGuildInfo[],
     channels: SafeChannelInfo[],
     roles: SafeRoleDirectoryItem[] = [],
+    selfUserId?: string | null,
   ): DirectoryUpdatePayload | undefined {
     const spaces = guilds.filter((g) => Boolean(g?.id)).map((g) => ({ id: g.id, name: g.name }));
     const resolvedChannels = channels
@@ -1238,13 +1243,14 @@ export class PassiveCdpSession {
       .filter((r) => isSnowflakeId(r.id) && isSnowflakeId(r.guildId) && r.id !== r.guildId)
       .map((r) => ({ id: r.id, guildId: r.guildId, name: r.name }));
 
-    if (spaces.length === 0 && resolvedChannels.length === 0 && safeRoles.length === 0) {
+    if (spaces.length === 0 && resolvedChannels.length === 0 && safeRoles.length === 0 && !selfUserId) {
       return undefined;
     }
 
     return {
       platform: DISCORD_PLATFORM,
       source: DISCORD_CDP_SOURCE,
+      ...(selfUserId ? { selfUserId } : {}),
       ...(spaces.length > 0 ? { spaces } : {}),
       ...(resolvedChannels.length > 0 ? { channels: resolvedChannels } : {}),
       ...(safeRoles.length > 0 ? { roles: safeRoles } : {}),
@@ -1438,8 +1444,12 @@ export class PassiveCdpSession {
   }
 
   private recordMessage(msg: DiscordCapturedMessage): void {
-    // PassiveCdpSnapshot.messages には第三者の authorRoleIds を絶対に保持しない
-    const { authorRoleIds: _dropped, ...sanitizedMsg } = msg;
+    // PassiveCdpSnapshot.messages には第三者の authorRoleIds および一過性ダウンロード URL を絶対に保持しない
+    const { authorRoleIds: _dropped, ...restMsg } = msg;
+    const sanitizedMsg: DiscordCapturedMessage = {
+      ...restMsg,
+      attachments: restMsg.attachments.map(stripTransientAttachmentUrl),
+    };
     const existingIndex = this.state.messages.findIndex(
       (m) => m.id === sanitizedMsg.id && m.channelId === sanitizedMsg.channelId,
     );

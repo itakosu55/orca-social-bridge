@@ -45,6 +45,12 @@ export interface FiltersFileSchema {
     allowAuthorIds?: RawIdEntry[];
   };
   selfUserIds?: RawIdEntry[];
+  attachments?: {
+    autoDownload?: boolean;
+    maxBytes?: number;
+    retentionDays?: number;
+    maxTotalBytes?: number;
+  };
   timing?: {
     unrepliedDelayMs?: number;
     maxWaitMs?: number;
@@ -59,9 +65,17 @@ export interface FiltersFileSchema {
   };
 }
 
+export interface AttachmentSettingsConfig {
+  autoDownload?: boolean;
+  maxBytes?: number;
+  retentionDays?: number;
+  maxTotalBytes?: number;
+}
+
 export interface ParsedFiltersFile {
   filter: Partial<FilterConfig>;
   timing: Partial<TimingConfig>;
+  attachments?: AttachmentSettingsConfig;
 }
 
 const VALID_GUILD_MODES = new Set<MentionGuildMode>(['allowlist', 'all']);
@@ -251,6 +265,20 @@ export function parseFiltersObject(raw: unknown): ParsedFiltersFile {
   const selfUserIds = parseIdEntryList(root.selfUserIds, 'selfUserIds');
   if (selfUserIds !== undefined) filter.selfUserIds = selfUserIds;
 
+  let attachments: AttachmentSettingsConfig | undefined;
+  if (root.attachments !== undefined) {
+    const att = assertPlainObject(root.attachments, 'attachments');
+    attachments = {};
+    const autoDownload = parseOptionalBool(att.autoDownload, 'attachments.autoDownload');
+    if (autoDownload !== undefined) attachments.autoDownload = autoDownload;
+    const maxBytes = parseOptionalNonNegInt(att.maxBytes, 'attachments.maxBytes');
+    if (maxBytes !== undefined) attachments.maxBytes = maxBytes;
+    const retentionDays = parseOptionalNonNegInt(att.retentionDays, 'attachments.retentionDays');
+    if (retentionDays !== undefined) attachments.retentionDays = retentionDays;
+    const maxTotalBytes = parseOptionalNonNegInt(att.maxTotalBytes, 'attachments.maxTotalBytes');
+    if (maxTotalBytes !== undefined) attachments.maxTotalBytes = maxTotalBytes;
+  }
+
   if (root.timing !== undefined) {
     const t = assertPlainObject(root.timing, 'timing');
     const unrepliedDelayMs = parseOptionalNonNegInt(t.unrepliedDelayMs, 'timing.unrepliedDelayMs');
@@ -287,7 +315,7 @@ export function parseFiltersObject(raw: unknown): ParsedFiltersFile {
     }
   }
 
-  return { filter, timing };
+  return { filter, timing, ...(attachments ? { attachments } : {}) };
 }
 
 /**
@@ -470,6 +498,16 @@ export function sanitizeFiltersFileSchema(raw: unknown): FiltersFileSchema {
 
   const selfUserIds = normalizeRawIdEntryList(root.selfUserIds, 'selfUserIds');
   if (selfUserIds !== undefined) out.selfUserIds = selfUserIds;
+
+  if (root.attachments !== undefined) {
+    const att = root.attachments as Record<string, unknown>;
+    const attOut: NonNullable<FiltersFileSchema['attachments']> = {};
+    if (att.autoDownload !== undefined) attOut.autoDownload = att.autoDownload as boolean;
+    if (att.maxBytes !== undefined) attOut.maxBytes = att.maxBytes as number;
+    if (att.retentionDays !== undefined) attOut.retentionDays = att.retentionDays as number;
+    if (att.maxTotalBytes !== undefined) attOut.maxTotalBytes = att.maxTotalBytes as number;
+    out.attachments = attOut;
+  }
 
   if (root.timing !== undefined) {
     const t = root.timing as Record<string, unknown>;
