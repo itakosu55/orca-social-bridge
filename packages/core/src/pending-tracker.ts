@@ -299,12 +299,12 @@ function eventSortKey(event: NormalizedMessageEvent): string {
 }
 
 export class PendingTracker {
-  private readonly defaultDelayMs: number;
-  private readonly maxWaitMs: number;
-  private readonly pendingMaxAgeMs: number;
-  private readonly startupGraceMs: number;
+  private defaultDelayMs: number;
+  private maxWaitMs: number;
+  private pendingMaxAgeMs: number;
+  private startupGraceMs: number;
   private readonly sleepJumpThresholdMs: number;
-  private readonly reactionCancelScope: ReactionCancelScope;
+  private reactionCancelScope: ReactionCancelScope;
   private readonly resolveDelayMsFn?: PendingTrackerOptions['resolveDelayMs'];
   private readonly beforeDispatchFn?: PendingTrackerOptions['beforeDispatch'];
   private readonly dedupeCacheSize: number;
@@ -426,6 +426,31 @@ export class PendingTracker {
     if (this.timer !== undefined) {
       this.clock.clearTimeout(this.timer);
       this.timer = undefined;
+    }
+  }
+
+  /** 実行中のタイミング設定（ホットリロード用）を即時更新する */
+  updateTimingConfig(opts: {
+    unrepliedDelayMs?: number;
+    maxWaitMs?: number;
+    pendingMaxAgeMs?: number;
+    startupGraceMs?: number;
+    reactionCancelScope?: ReactionCancelScope;
+  }): void {
+    if (opts.unrepliedDelayMs !== undefined && Number.isFinite(opts.unrepliedDelayMs)) {
+      this.defaultDelayMs = Math.max(0, opts.unrepliedDelayMs);
+    }
+    if (opts.maxWaitMs !== undefined && Number.isFinite(opts.maxWaitMs)) {
+      this.maxWaitMs = Math.max(0, opts.maxWaitMs);
+    }
+    if (opts.pendingMaxAgeMs !== undefined && Number.isFinite(opts.pendingMaxAgeMs)) {
+      this.pendingMaxAgeMs = Math.max(0, opts.pendingMaxAgeMs);
+    }
+    if (opts.startupGraceMs !== undefined && Number.isFinite(opts.startupGraceMs)) {
+      this.startupGraceMs = Math.max(0, opts.startupGraceMs);
+    }
+    if (opts.reactionCancelScope !== undefined) {
+      this.reactionCancelScope = opts.reactionCancelScope;
     }
   }
 

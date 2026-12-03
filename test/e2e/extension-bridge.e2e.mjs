@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { constants as zlibConstants, createDeflate } from 'node:zlib';
 import { chromium } from 'playwright-core';
@@ -99,7 +99,7 @@ function createZlibStreamEmitter() {
 function findBrowserExecutable() {
   const localAppData = process.env.LOCALAPPDATA ?? '';
   const pwRoot = join(localAppData, 'ms-playwright');
-  if (existsSync(pwRoot)) {
+  if (localAppData && existsSync(pwRoot)) {
     const dirs = readdirSync(pwRoot)
       .filter((d) => /^chromium-\d+$/.test(d))
       .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
@@ -113,7 +113,25 @@ function findBrowserExecutable() {
     }
   }
 
+  const linuxPwRoot = join(homedir(), '.cache', 'ms-playwright');
+  if (existsSync(linuxPwRoot)) {
+    const dirs = readdirSync(linuxPwRoot)
+      .filter((d) => /^chromium-\d+$/.test(d))
+      .sort((a, b) => Number(b.split('-')[1]) - Number(a.split('-')[1]));
+    for (const dir of dirs) {
+      for (const rel of ['chrome-linux/chrome', 'chrome-linux64/chrome']) {
+        const candidate = join(linuxPwRoot, dir, rel);
+        if (existsSync(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
   const fallbacks = [
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
     join(process.env.ProgramFiles ?? '', 'Google/Chrome/Application/chrome.exe'),
     join(process.env['ProgramFiles(x86)'] ?? '', 'Google/Chrome/Application/chrome.exe'),
     join(localAppData, 'Google/Chrome/Application/chrome.exe'),
@@ -1043,25 +1061,33 @@ async function runE2E() {
     const mockPage = await context.newPage();
     await mockPage.goto(`${mockDiscord.origin}/channels/@me/dm-e2e-1`, { waitUntil: 'domcontentloaded' });
 
-    const uiPage = await context.newPage();
-    await uiPage.goto(`${extensionOrigin}/sidepanel/sidepanel.html`, { waitUntil: 'domcontentloaded' });
-    await uiPage.waitForSelector('#bridge-url');
+    const optionsPage = await context.newPage();
+    await optionsPage.goto(`${extensionOrigin}/options/options.html`, { waitUntil: 'domcontentloaded' });
+    await optionsPage.waitForSelector('#bridge-url');
 
-    await uiPage.check('#bridge-enabled');
-    await uiPage.fill('#bridge-url', daemonInfo.url);
-    await uiPage.fill('#bridge-token', E2E_BRIDGE_TOKEN);
-    await uiPage.click('#bridge-save-btn');
-    await uiPage.waitForFunction(
+    await optionsPage.check('#bridge-enabled');
+    await optionsPage.fill('#bridge-url', daemonInfo.url);
+    await optionsPage.fill('#bridge-token', E2E_BRIDGE_TOKEN);
+    await optionsPage.click('#bridge-save-btn');
+    await optionsPage.waitForFunction(
       () => document.getElementById('bridge-feedback')?.textContent?.includes('保存しました'),
       { timeout: 5000 },
     );
 
-    await uiPage.click('#bridge-test-btn');
-    await uiPage.waitForFunction(
+    await optionsPage.click('#bridge-test-btn');
+    await optionsPage.waitForFunction(
       () => document.getElementById('bridge-feedback')?.textContent?.includes('接続成功'),
       { timeout: 5000 },
     );
-    console.log('[e2e] Bridge connection test passed from Side Panel UI');
+    await optionsPage.waitForFunction(
+      () => !document.getElementById('filters-editor-container')?.hidden,
+      { timeout: 5000 },
+    );
+    console.log('[e2e] Bridge connection test & filters load passed from Options UI');
+
+    const uiPage = await context.newPage();
+    await uiPage.goto(`${extensionOrigin}/sidepanel/sidepanel.html`, { waitUntil: 'domcontentloaded' });
+    await uiPage.waitForSelector('#tab-select');
 
     const attachResult = await uiPage.evaluate(async (origin) => {
       for (let i = 0; i < 20; i += 1) {
@@ -1137,7 +1163,15 @@ async function runE2E() {
       after: 2,
     });
 
-    await uiPage.click('#spaces-heading');
+    // Side Panel ダッシュボードの更新＆ログタブ表示、Options 画面のサーバー・ロール表示を取得
+    await uiPage.click('#refresh-health-btn');
+    await uiPage.waitForFunction(
+      () => document.getElementById('stage-daemon-badge')?.textContent?.includes('接続OK'),
+      { timeout: 5000 },
+    );
+    const dashboardText = await uiPage.evaluate(() => document.body.innerText);
+
+    await uiPage.click('#tab-btn-logs');
     const extCapture = await uiPage.evaluate(async () => {
       const stateRes = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
       const sessionStorage = await chrome.storage.session.get(null);
@@ -1147,6 +1181,18 @@ async function runE2E() {
         uiText: document.body.innerText,
       };
     });
+
+    await optionsPage.click('#reload-filters-top-btn');
+    await optionsPage.waitForFunction(
+      () => document.body.innerText.includes('E2E検証サーバー') && document.body.innerText.includes('guild-e2e-optout'),
+      { timeout: 5000 },
+    );
+    await optionsPage.selectOption('#roles-guild-select', SF_GUILD_ROLE_E2E);
+    await optionsPage.waitForFunction(
+      () => document.body.innerText.includes('自己所属ロール: 2 件観測済み'),
+      { timeout: 5000 },
+    );
+    const optionsUiText = await optionsPage.evaluate(() => document.body.innerText);
 
     const webhooks = mockWebhook.received;
     const dmHook = webhooks.find((w) => w.conversationKey === 'discord:channel:dm-e2e-1');
@@ -1248,9 +1294,10 @@ async function runE2E() {
           ctxAfterAround.coverage?.suggestedJumpUrl === null,
         'ジャンプ URL 遷移時の around=50 受動取込で前後文脈が連続補完されること',
       ],
-      [extCapture.uiText.includes('E2E 転送本文: 明日の14時で確定しました'), 'Side Panel UI に転送本文が表示されていること'],
-      [extCapture.uiText.includes('estimate.pdf'), 'Side Panel UI に添付ファイルが表示されていること'],
-      [extCapture.uiText.includes('E2E検証サーバー') && extCapture.uiText.includes('guild-e2e-optout'), 'Side Panel UI に観測済みサーバー一覧が表示されていること'],
+      [dashboardText.includes('拡張機能') && dashboardText.includes('Bridge Daemon') && dashboardText.includes('Orca Webhook'), 'Side Panel ダッシュボードに 3 段階パイプラインヘルスが表示されていること'],
+      [extCapture.uiText.includes('E2E 転送本文: 明日の14時で確定しました'), 'Side Panel ログタブに転送本文が表示されていること'],
+      [extCapture.uiText.includes('estimate.pdf'), 'Side Panel ログタブに添付ファイルが表示されていること'],
+      [optionsUiText.includes('E2E検証サーバー') && optionsUiText.includes('guild-e2e-optout'), 'Options UI に観測済みサーバー一覧が表示されていること'],
       // Phase 3 アサーション
       [
         Boolean(mentionHook?.timing) &&
@@ -1299,8 +1346,8 @@ async function runE2E() {
         'Phase 4 シナリオC: @everyone は SQLite 検索ヒットしつつ Webhook 非発火であること',
       ],
       [
-        extCapture.uiText.includes('自ロール: 2件') && extCapture.uiText.includes('@ops'),
-        'Side Panel UI に自ロール観測件数および @ops ロールメンションバッジが表示されていること',
+        optionsUiText.includes('自己所属ロール: 2 件観測済み') && extCapture.uiText.includes('@ops'),
+        'Options UI に自ロール観測件数および Side Panel UI に @ops ロールメンションバッジが表示されていること',
       ],
     ];
 

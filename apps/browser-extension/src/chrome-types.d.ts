@@ -50,6 +50,7 @@ declare const chrome: {
     };
     connect(connectInfo?: { name?: string }): chrome.runtime.Port;
     sendMessage<T = unknown>(message: unknown): Promise<T>;
+    openOptionsPage(): Promise<void>;
   };
   storage: {
     local: chrome.storage.StorageArea;

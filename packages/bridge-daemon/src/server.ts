@@ -7,19 +7,29 @@
 //   GET  /v1/search         SQLite + FTS5 横断全文検索（1〜2文字 LIKE フォールバック対応）
 //   GET  /v1/coverage       指定チャンネルのカバレッジ区間・オンラインセッション・欠損候補確認
 //   GET  /v1/spaces         観測済みサーバー／スペース一覧とオプトイン状態確認
+//   GET  /v1/roles          観測済みサーバーロール一覧取得
+//   GET  /v1/config/filters 現在のフィルタ・タイミング設定（filters.local.json + .env 上書き情報）取得
+//   PUT  /v1/config/filters フィルタ・タイミング設定を検証・原子的保存し即時ホットリロード
 //   GET  /v1/pending        現在未反応待機中の会話メタ一覧（本文非含有）
 
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { dirname, resolve } from 'node:path';
 import {
   buildMessageSortKey,
+  createDefaultFiltersFileSchema,
   createSafeLogger,
   evaluateMessageEvent,
   JsonFilePendingStore,
+  maskSecretsInText,
   MemoryPendingStore,
+  mergeFilterConfig,
+  mergeTimingConfig,
   migrateLegacyHistoryJsonToSqlite,
   parseCoverageObservation,
   parseDirectoryUpdate,
+  parseFiltersObject,
   parseMemberRoleUpdateEvent,
   parseNormalizedActivityEvent,
   parseNormalizedMessageDeleteEvent,
@@ -29,12 +39,15 @@ import {
   PendingTracker,
   resolveDelayMs,
   resolveIsSelf,
+  sanitizeFiltersFileSchema,
   SqliteHistoryStore,
   VolatileMemberRoleCache,
   type Clock,
   type ConversationScope,
   type CoverageObservation,
   type DirectoryUpdatePayload,
+  type FilterConfig,
+  type FiltersFileSchema,
   type ForwardReason,
   type MemberRoleUpdateEvent,
   type NormalizedActivityEvent,
@@ -42,11 +55,13 @@ import {
   type NormalizedMessageEvent,
   type OnlineSessionEvent,
   type OrcaWebhookPayload,
+  type ParsedFiltersFile,
   type PendingGroup,
   type PendingMessageMeta,
   type SafeLogger,
   type SearchSortOrder,
   type SelfRoleUpdateEvent,
+  type TimingConfig,
 } from '@orca-social-bridge/core';
 import {
   buildOrcaWebhookPayload,
@@ -187,6 +202,41 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   }
 
   const startedAtMs = Date.now();
+
+  const filtersTargetPath =
+    config.filtersTargetPath ?? config.filtersFilePath ?? resolve(process.cwd(), './filters.local.json');
+  let filtersFileExists = Boolean(config.filtersFilePath);
+  let currentRawFilters: FiltersFileSchema = config.rawFilters
+    ? structuredClone(config.rawFilters)
+    : createDefaultFiltersFileSchema();
+  const envFilterOverrides: Partial<FilterConfig> = config.envFilterOverrides
+    ? structuredClone(config.envFilterOverrides)
+    : {};
+  const envTimingOverrides: Partial<TimingConfig> = config.envTimingOverrides
+    ? structuredClone(config.envTimingOverrides)
+    : {};
+  const overriddenByEnv: string[] = [...(config.overriddenByEnv ?? [])];
+
+  function buildFiltersConfigPayload() {
+    return {
+      ok: true,
+      exists: filtersFileExists,
+      filtersFilePath: filtersTargetPath,
+      raw: structuredClone(currentRawFilters),
+      effective: {
+        filter: structuredClone(config.filter),
+        timing: {
+          unrepliedDelayMs: config.unrepliedDelayMs,
+          maxWaitMs: config.unrepliedMaxWaitMs,
+          pendingMaxAgeMs: config.pendingMaxAgeMs,
+          startupGraceMs: config.startupGraceMs,
+          reactionCancelScope: config.reactionCancelScope,
+          overrides: structuredClone(config.timingOverrides),
+        },
+      },
+      overriddenByEnv: [...overriddenByEnv],
+    };
+  }
 
   const store = new SqliteHistoryStore({
     dbPath: config.dbFile ?? ':memory:',
@@ -1101,6 +1151,88 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             selfRoleIds,
             roles,
           });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/config/filters') {
+          sendJson(res, 200, buildFiltersConfigPayload());
+          return;
+        }
+
+        if (method === 'PUT' && url.pathname === '/v1/config/filters') {
+          const parsedBody = await readJsonBody(req);
+          if (!parsedBody.ok) {
+            sendJson(res, parsedBody.status, { ok: false, error: parsedBody.error });
+            return;
+          }
+
+          let candidate: unknown = parsedBody.value;
+          if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+            const obj = candidate as Record<string, unknown>;
+            if ('config' in obj && Object.keys(obj).length === 1) {
+              candidate = obj.config;
+            }
+          }
+
+          let parsedFilters: ParsedFiltersFile;
+          let normalizedRaw: FiltersFileSchema;
+          try {
+            parsedFilters = parseFiltersObject(candidate);
+            normalizedRaw = sanitizeFiltersFileSchema(candidate);
+          } catch (err) {
+            const secrets = [config.bridgeToken, config.orcaWebhookUrl, ...secretRedactions].filter(
+              (s) => s.length > 0,
+            );
+            const rawMsg = err instanceof Error ? err.message : 'filters 設定の検証に失敗しました';
+            sendJson(res, 400, { ok: false, error: maskSecretsInText(rawMsg, secrets) });
+            return;
+          }
+
+          const nextFilter = mergeFilterConfig(parsedFilters.filter, envFilterOverrides);
+          const nextTiming = mergeTimingConfig(parsedFilters.timing, envTimingOverrides);
+
+          mkdirSync(dirname(filtersTargetPath), { recursive: true });
+          const tmpPath = `${filtersTargetPath}.${process.pid}.${Date.now()}.tmp`;
+          try {
+            writeFileSync(tmpPath, `${JSON.stringify(normalizedRaw, null, 2)}\n`, 'utf8');
+            renameSync(tmpPath, filtersTargetPath);
+          } catch (err) {
+            try {
+              if (existsSync(tmpPath)) unlinkSync(tmpPath);
+            } catch {
+              // 一時ファイル削除失敗は無視
+            }
+            throw err;
+          }
+
+          config.filter = nextFilter;
+          config.unrepliedDelayMs = nextTiming.unrepliedDelayMs;
+          config.unrepliedMaxWaitMs = nextTiming.maxWaitMs;
+          config.debounceMs = nextTiming.unrepliedDelayMs;
+          config.maxWaitMs = nextTiming.maxWaitMs;
+          config.pendingMaxAgeMs = nextTiming.pendingMaxAgeMs;
+          config.startupGraceMs = nextTiming.startupGraceMs;
+          config.reactionCancelScope = nextTiming.reactionCancelScope;
+          config.timingOverrides = nextTiming.overrides ?? {};
+          config.filtersFilePath = filtersTargetPath;
+          config.rawFilters = normalizedRaw;
+
+          tracker.updateTimingConfig({
+            unrepliedDelayMs: nextTiming.unrepliedDelayMs,
+            maxWaitMs: nextTiming.maxWaitMs,
+            pendingMaxAgeMs: nextTiming.pendingMaxAgeMs,
+            startupGraceMs: nextTiming.startupGraceMs,
+            reactionCancelScope: nextTiming.reactionCancelScope,
+          });
+
+          currentRawFilters = normalizedRaw;
+          filtersFileExists = true;
+
+          logger.info(
+            `filters 設定を保存しホットリロードしました (mentionGuildMode=${config.filter.mentionGuildMode}, allowedGuilds=${config.filter.allowedGuildIds.length}, allowedChannels=${config.filter.allowedChannelIds.length}, unrepliedDelayMs=${config.unrepliedDelayMs})`,
+          );
+
+          sendJson(res, 200, buildFiltersConfigPayload());
           return;
         }
 

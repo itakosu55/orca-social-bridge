@@ -4,165 +4,132 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
-  <title>Orca Social Bridge (Passive CDP)</title>
+  <title>Orca Social Bridge</title>
   <link rel="stylesheet" href="sidepanel.css">
 </head>
 <body>
   <header class="header">
     <div class="header-title-row">
-      <h1>Orca Social Bridge</h1>
-      <span id="status-badge" class="badge badge-idle" role="status" aria-live="polite">待機中</span>
+      <div class="header-brand">
+        <h1>Orca Social Bridge</h1>
+        <span id="status-badge" class="badge badge-idle" role="status" aria-live="polite">待機中</span>
+      </div>
+      <button
+        id="open-options-btn"
+        type="button"
+        class="icon-btn"
+        title="設定を開く（別タブ）"
+        aria-label="設定を開く"
+      >
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
     </div>
-    <p class="subtitle">
-      <code>chrome.debugger</code>（CDP Network）で受動的にメッセージを読み取り、ローカルブリッジ（127.0.0.1）経由で Orca Bot へ連携します。トークン・Cookie・認証ヘッダは一切記録・送信しません。
-    </p>
+    <nav class="tab-bar" role="tablist" aria-label="表示切替">
+      <button
+        id="tab-btn-dashboard"
+        type="button"
+        class="tab-btn is-active"
+        role="tab"
+        aria-selected="true"
+        aria-controls="panel-dashboard"
+      >
+        ダッシュボード
+      </button>
+      <button
+        id="tab-btn-logs"
+        type="button"
+        class="tab-btn"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-logs"
+      >
+        ログ・診断
+      </button>
+    </nav>
   </header>
 
   <main class="main">
-    <section class="card" aria-labelledby="control-heading">
-      <h2 id="control-heading">対象タブと監視制御</h2>
-      <div class="control-row">
-        <label class="sr-only" for="tab-select">監視対象タブ</label>
-        <select id="tab-select" class="tab-select"></select>
-        <button id="refresh-tabs-btn" type="button" class="btn btn-secondary" title="タブ一覧を更新">更新</button>
-      </div>
-      <div class="button-row">
-        <button id="attach-btn" type="button" class="btn btn-primary">監視開始 (Attach)</button>
-        <button id="detach-btn" type="button" class="btn btn-danger" disabled>停止 (Detach)</button>
-        <button id="clear-btn" type="button" class="btn btn-secondary">ログ消去</button>
-      </div>
-
-      <div id="attached-info" class="info-box" hidden></div>
-      <div id="self-user-info" class="info-box info-muted" hidden></div>
-      <div id="detach-info" class="info-box info-muted" hidden></div>
-      <div id="error-box" class="info-box info-error" role="alert" hidden></div>
-
-      <p class="hint">
-        アタッチ中は Chrome 上部に「このブラウザのデバッグを開始しました」警告バーが表示されます。既に開いている Discord タブの WebSocket 圧縮ストリームと自分ユーザー ID（READY）を最初から捕捉するには、アタッチ後にページを再読み込み（F5）してください。
-      </p>
-    </section>
-
-    <section class="card" aria-labelledby="bridge-heading">
-      <div class="section-header">
-        <h2 id="bridge-heading">ローカルブリッジ連携</h2>
-        <span id="bridge-status-badge" class="badge badge-idle">未確認</span>
-      </div>
-      <div class="form-stack">
-        <label class="checkbox-row" for="bridge-enabled">
-          <input id="bridge-enabled" type="checkbox">
-          <span>捕捉イベントをローカルブリッジへ送信する</span>
-        </label>
-
-        <div class="field-group">
-          <label class="field-label" for="bridge-url">Bridge URL（127.0.0.1 / localhost 限定）</label>
-          <input id="bridge-url" type="url" class="text-input" value="http://127.0.0.1:48731" placeholder="http://127.0.0.1:48731">
+    <section id="panel-dashboard" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-dashboard">
+      <section class="card" aria-labelledby="pipeline-heading">
+        <div class="section-header">
+          <h2 id="pipeline-heading">パイプライン接続ヘルス</h2>
+          <button id="refresh-health-btn" type="button" class="btn btn-secondary btn-compact">状態更新</button>
         </div>
 
-        <div class="field-group">
-          <label class="field-label" for="bridge-token">ローカル認証トークン（BRIDGE_TOKEN）</label>
-          <input id="bridge-token" type="password" class="text-input" autocomplete="off" placeholder="トークンを入力">
-        </div>
-
-        <div class="button-row">
-          <button id="bridge-save-btn" type="button" class="btn btn-primary">設定を保存</button>
-          <button id="bridge-test-btn" type="button" class="btn btn-secondary">接続テスト</button>
-        </div>
-
-        <div id="bridge-feedback" class="info-box info-muted" role="status" aria-live="polite" hidden></div>
-
-        <dl class="stats-grid stats-grid-compact">
-          <div class="stat-item">
-            <dt>ブリッジ送信成功 / 失敗</dt>
-            <dd id="stat-bridge-sent">0 / 0</dd>
+        <div class="pipeline-track" aria-label="3段階パイプライン状態">
+          <div class="pipeline-stage" id="stage-ext">
+            <span class="stage-name">拡張機能</span>
+            <span id="stage-ext-badge" class="badge badge-idle">待機中</span>
           </div>
-          <div class="stat-item">
-            <dt>最終送信時刻</dt>
-            <dd id="stat-bridge-last">-</dd>
+          <span class="pipeline-arrow" aria-hidden="true">→</span>
+          <div class="pipeline-stage" id="stage-daemon">
+            <span class="stage-name">Bridge Daemon</span>
+            <span id="stage-daemon-badge" class="badge badge-idle">未確認</span>
           </div>
-        </dl>
-      </div>
+          <span class="pipeline-arrow" aria-hidden="true">→</span>
+          <div class="pipeline-stage" id="stage-webhook">
+            <span class="stage-name">Orca Webhook</span>
+            <span id="stage-webhook-badge" class="badge badge-idle">不明</span>
+          </div>
+        </div>
+
+        <div id="pipeline-detail" class="info-box info-muted" hidden></div>
+
+        <div id="pipeline-cta" class="cta-banner" hidden>
+          <span id="pipeline-cta-text" class="cta-text"></span>
+          <button id="pipeline-open-options-btn" type="button" class="btn btn-primary btn-compact">設定を開く</button>
+        </div>
+      </section>
+
+      <section class="apps-section" aria-labelledby="apps-heading">
+        <h2 id="apps-heading" class="section-label">監視対象アプリ</h2>
+        <div id="app-cards-container" class="app-cards-list"></div>
+      </section>
     </section>
 
-    <section class="card" aria-labelledby="stats-heading">
-      <div class="section-header">
-        <h2 id="stats-heading">キャプチャ統計</h2>
-        <span id="capabilities-summary" class="caps-text"></span>
-      </div>
-      <dl class="stats-grid" id="stats-grid">
-        <div class="stat-item">
-          <dt>WS 受信フレーム</dt>
-          <dd id="stat-ws-frames">0</dd>
+    <section id="panel-logs" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-logs" hidden>
+      <section class="card" aria-labelledby="sockets-heading">
+        <div class="section-header">
+          <h2 id="sockets-heading">検出した WebSocket 接続</h2>
+          <span id="capabilities-summary" class="caps-text"></span>
         </div>
-        <div class="stat-item">
-          <dt>WS 展開成功</dt>
-          <dd id="stat-ws-decoded">0</dd>
+        <div id="sockets-list" class="sockets-list">
+          <p class="empty-text">まだ WebSocket 接続は検出されていません。</p>
         </div>
-        <div class="stat-item">
-          <dt>WS 抽出メッセージ</dt>
-          <dd id="stat-ws-messages">0</dd>
-        </div>
-        <div class="stat-item">
-          <dt>WS エラー / 未対応</dt>
-          <dd id="stat-ws-errors">0 / 0</dd>
-        </div>
-        <div class="stat-item">
-          <dt>REST API 捕捉</dt>
-          <dd id="stat-rest-matched">0</dd>
-        </div>
-        <div class="stat-item">
-          <dt>REST 抽出メッセージ</dt>
-          <dd id="stat-rest-messages">0</dd>
-        </div>
-      </dl>
-    </section>
+      </section>
 
-    <section class="card" aria-labelledby="sockets-heading">
-      <h2 id="sockets-heading">検出した WebSocket 接続</h2>
-      <div id="sockets-list" class="sockets-list">
-        <p class="empty-text">まだ WebSocket 接続は検出されていません。</p>
-      </div>
-    </section>
-
-    <section class="card" aria-labelledby="spaces-heading">
-      <details id="spaces-details" class="spaces-details">
-        <summary id="spaces-heading" class="spaces-summary">
-          <span>観測済みサーバー一覧（Guild ID 確認）</span>
-          <span id="spaces-count" class="count-pill">0 件</span>
-        </summary>
-        <p class="hint">
-          サーバーメンション通知をオプトインしたい場合、以下の Guild ID をコピーして <code>filters.local.json</code> の <code>mentions.allowedGuilds</code> または <code>.env</code> の <code>ALLOWED_GUILD_IDS</code> へ設定してください。
-        </p>
-        <ul id="spaces-list" class="spaces-list">
-          <li class="empty-text">まだサーバー情報は観測されていません。</li>
+      <section class="card" aria-labelledby="messages-heading">
+        <div class="section-header">
+          <h2 id="messages-heading">抽出メッセージ</h2>
+          <div class="header-actions">
+            <span id="messages-count" class="count-pill">0 件</span>
+            <button id="clear-btn" type="button" class="btn btn-secondary btn-compact">ログ消去</button>
+          </div>
+        </div>
+        <div class="filter-row">
+          <label class="sr-only" for="source-filter">取得元フィルタ</label>
+          <select id="source-filter" class="filter-select">
+            <option value="ALL">すべて (WS + REST)</option>
+            <option value="WS">WS のみ</option>
+            <option value="REST">REST のみ</option>
+          </select>
+          <label class="sr-only" for="text-filter">チャンネルIDまたは本文で絞り込み</label>
+          <input id="text-filter" type="search" class="filter-input" placeholder="チャンネルID・送信者・本文・転送で絞り込み...">
+        </div>
+        <ul id="messages-list" class="messages-list">
+          <li class="empty-text">まだメッセージは捕捉されていません。</li>
         </ul>
-      </details>
-    </section>
+      </section>
 
-    <section class="card" aria-labelledby="messages-heading">
-      <div class="section-header">
-        <h2 id="messages-heading">抽出メッセージ</h2>
-        <span id="messages-count" class="count-pill">0 件</span>
-      </div>
-      <div class="filter-row">
-        <label class="sr-only" for="source-filter">取得元フィルタ</label>
-        <select id="source-filter" class="filter-select">
-          <option value="ALL">すべて (WS + REST)</option>
-          <option value="WS">WS のみ</option>
-          <option value="REST">REST のみ</option>
-        </select>
-        <label class="sr-only" for="text-filter">チャンネルIDまたは本文で絞り込み</label>
-        <input id="text-filter" type="search" class="filter-input" placeholder="チャンネルID・送信者・本文・転送で絞り込み...">
-      </div>
-      <ul id="messages-list" class="messages-list">
-        <li class="empty-text">まだメッセージは捕捉されていません。</li>
-      </ul>
-    </section>
-
-    <section class="card" aria-labelledby="diagnostics-heading">
-      <h2 id="diagnostics-heading">診断ログ（非機密）</h2>
-      <ul id="diagnostics-list" class="diagnostics-list">
-        <li class="empty-text">診断ログはありません。</li>
-      </ul>
+      <section class="card" aria-labelledby="diagnostics-heading">
+        <h2 id="diagnostics-heading">診断ログ（非機密）</h2>
+        <ul id="diagnostics-list" class="diagnostics-list">
+          <li class="empty-text">診断ログはありません。</li>
+        </ul>
+      </section>
     </section>
   </main>
 

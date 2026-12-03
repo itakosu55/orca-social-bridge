@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Orca Social Bridge — 設定</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <div>
+        <h1>Orca Social Bridge 設定</h1>
+        <p class="header-subtitle">
+          ローカルブリッジ接続管理および通知フィルタ設定（正本: <code>filters.local.json</code>）
+        </p>
+      </div>
+      <nav class="section-nav" aria-label="設定セクション">
+        <a href="#section-connection" class="nav-link">1. 接続・Webhook</a>
+        <a href="#section-filters" class="nav-link">2. Discord フィルタ</a>
+        <a href="#section-timing" class="nav-link">タイミング</a>
+        <a href="#section-json" class="nav-link">3. JSON ツール</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <!-- 1. ローカルブリッジ接続設定 & Orca Webhook ステータス -->
+    <section id="section-connection" class="card" aria-labelledby="connection-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="connection-heading">1. ローカルブリッジ接続設定</h2>
+          <p class="section-desc">拡張機能とローカル常駐 daemon（<code>127.0.0.1</code>）間の接続設定です。</p>
+        </div>
+        <span id="bridge-status-badge" class="badge badge-idle">未確認</span>
+      </div>
+
+      <div class="connection-grid">
+        <div class="form-panel">
+          <label class="checkbox-row" for="bridge-enabled">
+            <input id="bridge-enabled" type="checkbox">
+            <span>捕捉イベントをローカルブリッジへ送信する</span>
+          </label>
+
+          <div class="field-group">
+            <label class="field-label" for="bridge-url">Bridge URL（127.0.0.1 / localhost 限定）</label>
+            <input
+              id="bridge-url"
+              type="url"
+              class="text-input"
+              value="http://127.0.0.1:48731"
+              placeholder="http://127.0.0.1:48731"
+            >
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="bridge-token">ローカル認証トークン（BRIDGE_TOKEN）</label>
+            <input
+              id="bridge-token"
+              type="password"
+              class="text-input"
+              autocomplete="off"
+              placeholder="BRIDGE_TOKEN を入力"
+            >
+          </div>
+
+          <div class="button-row">
+            <button id="bridge-save-btn" type="button" class="btn btn-primary">接続設定を保存</button>
+            <button id="bridge-test-btn" type="button" class="btn btn-secondary">接続テスト</button>
+            <button id="bridge-clear-token-btn" type="button" class="btn btn-secondary">トークン消去</button>
+          </div>
+
+          <div id="bridge-feedback" class="info-box info-muted" role="status" aria-live="polite" hidden></div>
+        </div>
+
+        <aside class="webhook-card" aria-labelledby="webhook-heading">
+          <div class="section-header">
+            <h3 id="webhook-heading">Orca Webhook ステータス（読み取り専用）</h3>
+            <span id="webhook-badge" class="badge badge-idle">未確認</span>
+          </div>
+          <dl class="kv-list">
+            <div class="kv-item">
+              <dt>Webhook URL</dt>
+              <dd id="webhook-configured-val">-</dd>
+            </div>
+            <div class="kv-item">
+              <dt>Standard Webhooks 署名</dt>
+              <dd id="webhook-signed-val">-</dd>
+            </div>
+            <div class="kv-item">
+              <dt>Dry-run モード</dt>
+              <dd id="webhook-dryrun-val">-</dd>
+            </div>
+            <div class="kv-item">
+              <dt>累計配送（成功 / 失敗）</dt>
+              <dd id="webhook-counts-val">-</dd>
+            </div>
+          </dl>
+          <p class="hint">
+            <code>ORCA_WEBHOOK_URL</code> と <code>ORCA_WEBHOOK_SECRET</code> はセキュリティ保護のため <code>.env</code> でのみ管理されます（GUI からの閲覧・変更はできません）。変更時は <code>.env</code> を編集し daemon を再起動してください。
+          </p>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 2. Discord 通知フィルタ設定 (filters.local.json) -->
+    <section id="section-filters" class="card" aria-labelledby="filters-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="filters-heading">2. Discord 通知フィルタ設定（filters.local.json）</h2>
+          <p class="section-desc">
+            対象ファイル: <code id="filters-file-path">未読込</code>
+            <span id="filters-file-exists-badge" class="badge badge-idle">未取得</span>
+          </p>
+        </div>
+        <button id="reload-filters-top-btn" type="button" class="btn btn-secondary">daemon から再読込</button>
+      </div>
+
+      <div id="filters-empty-state" class="empty-state-box" hidden>
+        <p id="filters-empty-message" class="empty-state-title">
+          ローカルブリッジへ接続できていないため、<code>filters.local.json</code> を読み込めません。
+        </p>
+        <p class="hint">
+          上の「1. ローカルブリッジ接続設定」で Bridge URL と <code>BRIDGE_TOKEN</code> を保存・接続テストしてから再読込してください。
+        </p>
+        <div class="button-row">
+          <button id="reload-filters-empty-btn" type="button" class="btn btn-primary">再読込</button>
+        </div>
+      </div>
+
+      <div id="filters-editor-container" hidden>
+        <div id="env-override-banner" class="warning-banner" role="alert" hidden>
+          <strong>.env / 環境変数による上書きを検出:</strong>
+          <span id="env-override-keys-text"></span>
+          <span class="hint-inline">（上書き中の項目は .env が優先されるため編集無効化しています）</span>
+        </div>
+
+        <!-- 基本設定 -->
+        <div class="subcard">
+          <h3>DM / メンション / Bot 基本設定</h3>
+          <div class="settings-grid-2">
+            <div class="setting-group">
+              <h4>DM 通知</h4>
+              <div class="field-row" data-env-field="dm.enabled">
+                <label class="checkbox-row">
+                  <input id="cfg-dm-enabled" type="checkbox">
+                  <span>DM の新着を通知対象にする</span>
+                </label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="field-row" data-env-field="dm.includeGroupDms">
+                <label class="checkbox-row">
+                  <input id="cfg-dm-group" type="checkbox">
+                  <span>グループ DM も通知対象にする</span>
+                </label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <h4>サーバーメンション・Bot</h4>
+              <div class="field-row" data-env-field="mentions.enabled">
+                <label class="checkbox-row">
+                  <input id="cfg-mentions-enabled" type="checkbox">
+                  <span>自分宛てメンション・返信を通知する</span>
+                </label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="field-row" data-env-field="mentions.guildMode">
+                <div class="inline-field">
+                  <label class="field-label" for="cfg-mentions-guild-mode">サーバー許可モード</label>
+                  <select id="cfg-mentions-guild-mode" class="select-input">
+                    <option value="allowlist">allowlist（許可サーバーのみ・推奨）</option>
+                    <option value="all">all（除外以外すべてのサーバー）</option>
+                  </select>
+                </div>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="field-row">
+                <label class="checkbox-row">
+                  <input id="cfg-mentions-replies" type="checkbox">
+                  <span>自分へのリプライもメンション扱いとして通知する</span>
+                </label>
+              </div>
+              <div class="field-row" data-env-field="mentions.includeEveryone">
+                <label class="checkbox-row">
+                  <input id="cfg-mentions-everyone" type="checkbox">
+                  <span>@everyone / @here も通知対象に含める</span>
+                </label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="field-row" data-env-field="mentions.roles.enabled">
+                <label class="checkbox-row">
+                  <input id="cfg-roles-enabled" type="checkbox">
+                  <span>自分の所属ロール宛てメンションを通知する</span>
+                </label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="field-row" data-env-field="mentions.roles.peerCancelEnabled">
+                <label class="checkbox-row">
+                  <input id="cfg-roles-peer-cancel" type="checkbox">
+                  <span>同ロール他メンバーが対応したらロールメンション保留を自動キャンセルする</span>
+                </label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="field-row" data-env-field="bots.ignore">
+                <label class="checkbox-row">
+                  <input id="cfg-bots-ignore" type="checkbox">
+                  <span>Bot 送信メッセージを通知から除外する</span>
+                </label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 観測済みサーバー選択 -->
+        <div class="subcard">
+          <div class="section-header">
+            <div>
+              <h3>サーバー選択（<code>/v1/spaces</code>）</h3>
+              <p class="section-desc">観測済みサーバーから「メンション許可」または「強制除外」を切り替えます（サーバー名を label 自動保存）。</p>
+            </div>
+            <button id="refresh-spaces-btn" type="button" class="btn btn-secondary btn-compact">サーバー一覧更新</button>
+          </div>
+          <div class="filter-toolbar">
+            <input id="spaces-search" type="search" class="text-input" placeholder="サーバー名または ID で検索...">
+          </div>
+          <div id="spaces-table-wrap" class="table-wrap"></div>
+
+          <div class="chips-section-grid">
+            <div class="chip-editor" data-env-field="mentions.allowedGuilds">
+              <div class="chip-editor-head">
+                <span class="field-label">メンション通知許可サーバー (<code>mentions.allowedGuilds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-allowed-guilds" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-allowed-guild-id" type="text" class="text-input" placeholder="Guild ID を手動追加">
+                <input id="add-allowed-guild-label" type="text" class="text-input" placeholder="表示名ラベル (任意)">
+                <button id="add-allowed-guild-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+
+            <div class="chip-editor" data-env-field="exclude.guildIds">
+              <div class="chip-editor-head">
+                <span class="field-label">強制除外サーバー (<code>exclude.guildIds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-exclude-guilds" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-exclude-guild-id" type="text" class="text-input" placeholder="除外 Guild ID を手動追加">
+                <input id="add-exclude-guild-label" type="text" class="text-input" placeholder="表示名ラベル (任意)">
+                <button id="add-exclude-guild-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 観測済みチャンネル・DM 選択 -->
+        <div class="subcard">
+          <div class="section-header">
+            <div>
+              <h3>チャンネル / DM 選択（<code>/v1/conversations</code>）</h3>
+              <p class="section-desc">観測済み会話から「常時通知」「強制除外」「DM 除外」をトグル管理します。</p>
+            </div>
+            <button id="refresh-convs-btn" type="button" class="btn btn-secondary btn-compact">会話一覧更新</button>
+          </div>
+          <div class="filter-toolbar">
+            <input id="convs-search" type="search" class="text-input" placeholder="チャンネル名・サーバー名・ID で検索...">
+            <select id="convs-scope-filter" class="select-input">
+              <option value="ALL">すべての種別</option>
+              <option value="guild">サーバーチャンネル</option>
+              <option value="dm">DM</option>
+              <option value="group">グループ DM</option>
+            </select>
+            <select id="convs-guild-filter" class="select-input">
+              <option value="ALL">すべてのサーバー</option>
+            </select>
+          </div>
+          <div id="convs-table-wrap" class="table-wrap"></div>
+
+          <div class="chips-section-grid">
+            <div class="chip-editor" data-env-field="allowedChannels">
+              <div class="chip-editor-head">
+                <span class="field-label">常時通知チャンネル (<code>allowedChannels</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-allowed-channels" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-allowed-channel-id" type="text" class="text-input" placeholder="Channel ID を手動追加">
+                <input id="add-allowed-channel-label" type="text" class="text-input" placeholder="ラベル (任意)">
+                <button id="add-allowed-channel-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+
+            <div class="chip-editor" data-env-field="exclude.channelIds">
+              <div class="chip-editor-head">
+                <span class="field-label">強制除外チャンネル (<code>exclude.channelIds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-exclude-channels" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-exclude-channel-id" type="text" class="text-input" placeholder="除外 Channel ID を手動追加">
+                <input id="add-exclude-channel-label" type="text" class="text-input" placeholder="ラベル (任意)">
+                <button id="add-exclude-channel-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+
+            <div class="chip-editor">
+              <div class="chip-editor-head">
+                <span class="field-label">DM 通知除外チャンネル (<code>dm.excludeChannelIds</code>)</span>
+              </div>
+              <div id="chips-dm-exclude-channels" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-dm-exclude-channel-id" type="text" class="text-input" placeholder="DM Channel ID を手動追加">
+                <input id="add-dm-exclude-channel-label" type="text" class="text-input" placeholder="ラベル (任意)">
+                <button id="add-dm-exclude-channel-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 観測済みロール選択 -->
+        <div class="subcard">
+          <div class="section-header">
+            <div>
+              <h3>ロール選択（<code>/v1/roles</code>）</h3>
+              <p class="section-desc">サーバーごとの観測済みロールから「通知除外」「他者対応キャンセル除外」を設定します。</p>
+            </div>
+            <button id="refresh-roles-btn" type="button" class="btn btn-secondary btn-compact">ロール一覧更新</button>
+          </div>
+          <div class="filter-toolbar">
+            <label class="field-label" for="roles-guild-select">対象サーバー</label>
+            <select id="roles-guild-select" class="select-input">
+              <option value="">サーバーを選択してください</option>
+            </select>
+            <span id="roles-self-summary" class="hint-inline"></span>
+          </div>
+          <div id="roles-table-wrap" class="table-wrap"></div>
+
+          <div class="chips-section-grid">
+            <div class="chip-editor" data-env-field="mentions.roles.excludeRoleIds">
+              <div class="chip-editor-head">
+                <span class="field-label">通知対象外ロール (<code>mentions.roles.excludeRoleIds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-exclude-roles" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-exclude-role-id" type="text" class="text-input" placeholder="Role ID を手動追加">
+                <input id="add-exclude-role-label" type="text" class="text-input" placeholder="ロール名ラベル (任意)">
+                <button id="add-exclude-role-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+
+            <div class="chip-editor" data-env-field="mentions.roles.noPeerCancelRoleIds">
+              <div class="chip-editor-head">
+                <span class="field-label">他者対応キャンセル無効ロール (<code>mentions.roles.noPeerCancelRoleIds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-no-peer-roles" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-no-peer-role-id" type="text" class="text-input" placeholder="Role ID を手動追加">
+                <input id="add-no-peer-role-label" type="text" class="text-input" placeholder="ロール名ラベル (任意)">
+                <button id="add-no-peer-role-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 手動ユーザー ID 管理 -->
+        <div class="subcard">
+          <h3>ユーザー ID 手動管理</h3>
+          <div class="chips-section-grid">
+            <div class="chip-editor" data-env-field="exclude.authorIds">
+              <div class="chip-editor-head">
+                <span class="field-label">除外送信者 ID (<code>exclude.authorIds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-exclude-authors" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-exclude-author-id" type="text" class="text-input" placeholder="User ID">
+                <input id="add-exclude-author-label" type="text" class="text-input" placeholder="メモ (任意)">
+                <button id="add-exclude-author-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+
+            <div class="chip-editor" data-env-field="bots.allowAuthorIds">
+              <div class="chip-editor-head">
+                <span class="field-label">例外許可 Bot ID (<code>bots.allowAuthorIds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-allow-bots" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-allow-bot-id" type="text" class="text-input" placeholder="Bot User ID">
+                <input id="add-allow-bot-label" type="text" class="text-input" placeholder="Bot 名 (任意)">
+                <button id="add-allow-bot-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+
+            <div class="chip-editor" data-env-field="selfUserIds">
+              <div class="chip-editor-head">
+                <span class="field-label">自分ユーザー ID 補完 (<code>selfUserIds</code>)</span>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div id="chips-self-users" class="chips-list"></div>
+              <div class="manual-add-row">
+                <input id="add-self-user-id" type="text" class="text-input" placeholder="自分の User ID">
+                <input id="add-self-user-label" type="text" class="text-input" placeholder="アカウントメモ (任意)">
+                <button id="add-self-user-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- タイミング設定 -->
+        <div id="section-timing" class="subcard">
+          <h3>タイミング設定（<code>timing</code>）</h3>
+          <div class="timing-grid">
+            <div class="field-group" data-env-field="timing.unrepliedDelayMs">
+              <div class="chip-editor-head">
+                <label class="field-label" for="cfg-timing-delay-min">未反応待機時間 (<code>unrepliedDelayMs</code>)</label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="dual-unit-row">
+                <input id="cfg-timing-delay-min" type="number" min="0" step="0.5" class="text-input" aria-label="未反応待機時間（分）">
+                <span class="unit-label">分</span>
+                <input id="cfg-timing-delay-ms" type="number" min="0" step="1" class="text-input" aria-label="未反応待機時間（ms）">
+                <span class="unit-label">ms</span>
+              </div>
+            </div>
+
+            <div class="field-group" data-env-field="timing.maxWaitMs">
+              <div class="chip-editor-head">
+                <label class="field-label" for="cfg-timing-max-wait">連投強制上限 ms (<code>maxWaitMs</code> / 0=無制限)</label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="dual-unit-row">
+                <input id="cfg-timing-max-wait" type="number" min="0" step="1" class="text-input">
+                <span id="cfg-timing-max-wait-hint" class="unit-label">ms</span>
+              </div>
+            </div>
+
+            <div class="field-group" data-env-field="timing.pendingMaxAgeMs">
+              <div class="chip-editor-head">
+                <label class="field-label" for="cfg-timing-max-age">滞留破棄上限 ms (<code>pendingMaxAgeMs</code> / 0=無制限)</label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="dual-unit-row">
+                <input id="cfg-timing-max-age" type="number" min="0" step="1" class="text-input">
+                <span id="cfg-timing-max-age-hint" class="unit-label">ms</span>
+              </div>
+            </div>
+
+            <div class="field-group" data-env-field="timing.startupGraceMs">
+              <div class="chip-editor-head">
+                <label class="field-label" for="cfg-timing-startup-grace">起動・復帰猶予 ms (<code>startupGraceMs</code>)</label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <div class="dual-unit-row">
+                <input id="cfg-timing-startup-grace" type="number" min="0" step="1" class="text-input">
+                <span id="cfg-timing-startup-grace-hint" class="unit-label">ms</span>
+              </div>
+            </div>
+
+            <div class="field-group" data-env-field="timing.reactionCancelScope">
+              <div class="chip-editor-head">
+                <label class="field-label" for="cfg-timing-cancel-scope">リアクション・スレッドキャンセル範囲 (<code>reactionCancelScope</code>)</label>
+                <span class="env-badge" hidden>.env 上書き中</span>
+              </div>
+              <select id="cfg-timing-cancel-scope" class="select-input">
+                <option value="up_to_message">up_to_message（対象以前の保留をまとめて解除）</option>
+                <option value="message_only">message_only（対象メッセージのみ解除）</option>
+                <option value="conversation">conversation（会話全体の保留を解除）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="overrides-section">
+            <h4>待機時間オーバーライド（<code>timing.overrides</code>）</h4>
+            <p class="hint">優先順位: <code>byChannelId</code> &gt; <code>byGuildId</code> &gt; <code>byReason</code> &gt; 既定値</p>
+
+            <div class="overrides-block">
+              <h5>理由別 (<code>byReason</code>)</h5>
+              <div id="overrides-by-reason-list" class="override-reason-grid"></div>
+            </div>
+
+            <div class="overrides-columns">
+              <div class="overrides-block">
+                <h5>サーバー別 (<code>byGuildId</code>)</h5>
+                <div id="overrides-by-guild-list" class="override-rows"></div>
+                <div class="manual-add-row">
+                  <input id="add-override-guild-id" type="text" class="text-input" list="observed-guilds-datalist" placeholder="Guild ID">
+                  <input id="add-override-guild-ms" type="number" min="0" step="1" class="text-input" placeholder="待機時間 (ms)">
+                  <button id="add-override-guild-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+                </div>
+                <datalist id="observed-guilds-datalist"></datalist>
+              </div>
+
+              <div class="overrides-block">
+                <h5>チャンネル別 (<code>byChannelId</code>)</h5>
+                <div id="overrides-by-channel-list" class="override-rows"></div>
+                <div class="manual-add-row">
+                  <input id="add-override-channel-id" type="text" class="text-input" list="observed-channels-datalist" placeholder="Channel ID">
+                  <input id="add-override-channel-ms" type="number" min="0" step="1" class="text-input" placeholder="待機時間 (ms)">
+                  <button id="add-override-channel-btn" type="button" class="btn btn-secondary btn-compact">追加</button>
+                </div>
+                <datalist id="observed-channels-datalist"></datalist>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 保存バー -->
+        <div class="save-bar" role="region" aria-label="設定保存コントロール">
+          <div class="save-bar-status">
+            <span id="dirty-indicator" class="badge badge-idle">変更なし</span>
+            <span id="filters-feedback" class="save-feedback" role="status" aria-live="polite"></span>
+          </div>
+          <div class="button-row">
+            <button id="reload-filters-btn" type="button" class="btn btn-secondary">daemon から再読込</button>
+            <button id="save-filters-btn" type="button" class="btn btn-primary">設定を保存（即時反映）</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. JSON ツール（折りたたみ） -->
+    <section id="section-json" class="card" aria-labelledby="json-heading">
+      <details id="json-tools-details">
+        <summary id="json-heading" class="details-summary">
+          <span>3. JSON ツール（Raw プレビュー / エクスポート / インポート）</span>
+          <span class="hint-inline">クリックで展開</span>
+        </summary>
+        <div class="json-tools-body">
+          <div class="button-row">
+            <button id="json-copy-btn" type="button" class="btn btn-secondary">JSON をコピー</button>
+            <button id="json-download-btn" type="button" class="btn btn-secondary">filters.local.json ダウンロード</button>
+            <label class="btn btn-secondary file-btn">
+              JSON ファイルを選択
+              <input id="json-file-input" type="file" accept=".json,application/json" hidden>
+            </label>
+          </div>
+
+          <div class="json-columns">
+            <div class="field-group">
+              <label class="field-label" for="json-preview">現在編集中の Raw JSON プレビュー</label>
+              <textarea id="json-preview" class="code-textarea" readonly rows="14"></textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="json-import-text">JSON インポート（貼り付けまたはファイル読込 → 検証してフォームへ反映）</label>
+              <textarea id="json-import-text" class="code-textarea" rows="14" placeholder='{"version": 1, ...}'></textarea>
+              <div class="button-row">
+                <button id="json-import-apply-btn" type="button" class="btn btn-primary">検証してフォームへ反映</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="json-feedback" class="info-box info-muted" role="status" aria-live="polite" hidden></div>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

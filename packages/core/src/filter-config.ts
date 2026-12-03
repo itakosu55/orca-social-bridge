@@ -96,18 +96,19 @@ function parseOptionalNonNegInt(value: unknown, label: string): number | undefin
 }
 
 /**
- * 文字列（`"123"`）または `{ "id": "123", "label": "..." }` 形式の配列から ID 文字列配列を正規化する。
+ * 文字列（`"123"`）または `{ "id": "123", "label": "..." }` 形式の配列から `{ id, label }` を保持しつつ正規化する。
  */
-export function parseIdEntryList(raw: unknown, fieldName: string): string[] | undefined {
+export function normalizeRawIdEntryList(raw: unknown, fieldName: string): RawIdEntry[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) {
     throw new Error(`${fieldName} は配列で指定してください`);
   }
-  const seen = new Set<string>();
-  const result: string[] = [];
+  const indexById = new Map<string, number>();
+  const result: RawIdEntry[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const item = raw[i];
-    let idVal: string | null = null;
+    let idVal: string;
+    let labelVal: string | undefined;
     if (typeof item === 'string') {
       idVal = item.trim();
     } else if (item && typeof item === 'object' && !Array.isArray(item)) {
@@ -115,19 +116,39 @@ export function parseIdEntryList(raw: unknown, fieldName: string): string[] | un
       if (typeof obj.id !== 'string') {
         throw new Error(`${fieldName}[${i}].id は文字列で指定してください`);
       }
+      if (obj.label !== undefined && typeof obj.label !== 'string') {
+        throw new Error(`${fieldName}[${i}].label は文字列で指定してください`);
+      }
       idVal = obj.id.trim();
+      const trimmedLabel = typeof obj.label === 'string' ? obj.label.trim() : '';
+      if (trimmedLabel.length > 0) {
+        labelVal = trimmedLabel;
+      }
     } else {
       throw new Error(`${fieldName}[${i}] は文字列または { "id": "..." } オブジェクトで指定してください`);
     }
     if (!idVal) {
       throw new Error(`${fieldName}[${i}] の ID が空です`);
     }
-    if (!seen.has(idVal)) {
-      seen.add(idVal);
-      result.push(idVal);
+    const entry: RawIdEntry = labelVal ? { id: idVal, label: labelVal } : idVal;
+    const existingIdx = indexById.get(idVal);
+    if (existingIdx === undefined) {
+      indexById.set(idVal, result.length);
+      result.push(entry);
+    } else if (labelVal && typeof result[existingIdx] === 'string') {
+      result[existingIdx] = entry;
     }
   }
   return result;
+}
+
+/**
+ * 文字列（`"123"`）または `{ "id": "123", "label": "..." }` 形式の配列から ID 文字列配列を正規化する。
+ */
+export function parseIdEntryList(raw: unknown, fieldName: string): string[] | undefined {
+  const entries = normalizeRawIdEntryList(raw, fieldName);
+  if (!entries) return undefined;
+  return entries.map((item) => (typeof item === 'string' ? item : item.id));
 }
 
 function parseDelayMap(raw: unknown, fieldName: string, allowedKeys?: Set<string>): Record<string, number> | undefined {
@@ -317,4 +338,160 @@ export function mergeTimingConfig(
       ...(fromEnv.overrides ?? {}),
     },
   };
+}
+
+/**
+ * 既定値ベースの初期 FiltersFileSchema オブジェクトを生成する。
+ */
+export function createDefaultFiltersFileSchema(): FiltersFileSchema {
+  return {
+    version: 1,
+    dm: {
+      enabled: DEFAULT_FILTER_CONFIG.includeDms,
+      includeGroupDms: DEFAULT_FILTER_CONFIG.includeGroupDms,
+      excludeChannelIds: [],
+    },
+    mentions: {
+      enabled: DEFAULT_FILTER_CONFIG.includeMentions,
+      guildMode: DEFAULT_FILTER_CONFIG.mentionGuildMode,
+      includeReplies: DEFAULT_FILTER_CONFIG.includeMentionReplies,
+      includeEveryone: DEFAULT_FILTER_CONFIG.includeEveryoneMentions,
+      allowedGuilds: [],
+      roles: {
+        enabled: DEFAULT_FILTER_CONFIG.includeRoleMentions,
+        peerCancelEnabled: DEFAULT_FILTER_CONFIG.roleMentionPeerCancel,
+        excludeRoleIds: [],
+        noPeerCancelRoleIds: [],
+      },
+    },
+    allowedChannels: [],
+    exclude: {
+      guildIds: [],
+      channelIds: [],
+      authorIds: [],
+    },
+    bots: {
+      ignore: DEFAULT_FILTER_CONFIG.ignoreBots,
+      allowAuthorIds: [],
+    },
+    selfUserIds: [],
+    timing: {
+      unrepliedDelayMs: DEFAULT_TIMING_CONFIG.unrepliedDelayMs,
+      maxWaitMs: DEFAULT_TIMING_CONFIG.maxWaitMs,
+      pendingMaxAgeMs: DEFAULT_TIMING_CONFIG.pendingMaxAgeMs,
+      startupGraceMs: DEFAULT_TIMING_CONFIG.startupGraceMs,
+      reactionCancelScope: DEFAULT_TIMING_CONFIG.reactionCancelScope,
+      overrides: {
+        byReason: {},
+        byGuildId: {},
+        byChannelId: {},
+      },
+    },
+  };
+}
+
+/**
+ * 入力された filters 設定を厳密検証し、`RawIdEntry` の `{ id, label }` を保持しつつ
+ * ホワイトリスト形式で正規化した `FiltersFileSchema` を返す。
+ */
+export function sanitizeFiltersFileSchema(raw: unknown): FiltersFileSchema {
+  parseFiltersObject(raw);
+  const root = raw as Record<string, unknown>;
+  if (root.description !== undefined && typeof root.description !== 'string') {
+    throw new Error('description は文字列で指定してください');
+  }
+
+  const out: FiltersFileSchema = {
+    version: 1,
+  };
+  if (typeof root.description === 'string' && root.description.trim().length > 0) {
+    out.description = root.description.trim();
+  }
+
+  if (root.dm !== undefined) {
+    const dm = root.dm as Record<string, unknown>;
+    const dmOut: NonNullable<FiltersFileSchema['dm']> = {};
+    if (dm.enabled !== undefined) dmOut.enabled = dm.enabled as boolean;
+    if (dm.includeGroupDms !== undefined) dmOut.includeGroupDms = dm.includeGroupDms as boolean;
+    const exc = normalizeRawIdEntryList(dm.excludeChannelIds, 'dm.excludeChannelIds');
+    if (exc !== undefined) dmOut.excludeChannelIds = exc;
+    out.dm = dmOut;
+  }
+
+  if (root.mentions !== undefined) {
+    const m = root.mentions as Record<string, unknown>;
+    const mOut: NonNullable<FiltersFileSchema['mentions']> = {};
+    if (m.enabled !== undefined) mOut.enabled = m.enabled as boolean;
+    if (m.guildMode !== undefined) mOut.guildMode = m.guildMode as MentionGuildMode;
+    if (m.includeReplies !== undefined) mOut.includeReplies = m.includeReplies as boolean;
+    if (m.includeEveryone !== undefined) mOut.includeEveryone = m.includeEveryone as boolean;
+    const allowedGuilds = normalizeRawIdEntryList(m.allowedGuilds, 'mentions.allowedGuilds');
+    if (allowedGuilds !== undefined) mOut.allowedGuilds = allowedGuilds;
+    if (m.roles !== undefined) {
+      const r = m.roles as Record<string, unknown>;
+      const rOut: NonNullable<NonNullable<FiltersFileSchema['mentions']>['roles']> = {};
+      if (r.enabled !== undefined) rOut.enabled = r.enabled as boolean;
+      if (r.peerCancelEnabled !== undefined) rOut.peerCancelEnabled = r.peerCancelEnabled as boolean;
+      const excludeRoleIds = normalizeRawIdEntryList(r.excludeRoleIds, 'mentions.roles.excludeRoleIds');
+      if (excludeRoleIds !== undefined) rOut.excludeRoleIds = excludeRoleIds;
+      const noPeerCancelRoleIds = normalizeRawIdEntryList(
+        r.noPeerCancelRoleIds,
+        'mentions.roles.noPeerCancelRoleIds',
+      );
+      if (noPeerCancelRoleIds !== undefined) rOut.noPeerCancelRoleIds = noPeerCancelRoleIds;
+      mOut.roles = rOut;
+    }
+    out.mentions = mOut;
+  }
+
+  const allowedChannels = normalizeRawIdEntryList(root.allowedChannels, 'allowedChannels');
+  if (allowedChannels !== undefined) out.allowedChannels = allowedChannels;
+
+  if (root.exclude !== undefined) {
+    const exc = root.exclude as Record<string, unknown>;
+    const excOut: NonNullable<FiltersFileSchema['exclude']> = {};
+    const guildIds = normalizeRawIdEntryList(exc.guildIds, 'exclude.guildIds');
+    if (guildIds !== undefined) excOut.guildIds = guildIds;
+    const channelIds = normalizeRawIdEntryList(exc.channelIds, 'exclude.channelIds');
+    if (channelIds !== undefined) excOut.channelIds = channelIds;
+    const authorIds = normalizeRawIdEntryList(exc.authorIds, 'exclude.authorIds');
+    if (authorIds !== undefined) excOut.authorIds = authorIds;
+    out.exclude = excOut;
+  }
+
+  if (root.bots !== undefined) {
+    const b = root.bots as Record<string, unknown>;
+    const bOut: NonNullable<FiltersFileSchema['bots']> = {};
+    if (b.ignore !== undefined) bOut.ignore = b.ignore as boolean;
+    const allowAuthorIds = normalizeRawIdEntryList(b.allowAuthorIds, 'bots.allowAuthorIds');
+    if (allowAuthorIds !== undefined) bOut.allowAuthorIds = allowAuthorIds;
+    out.bots = bOut;
+  }
+
+  const selfUserIds = normalizeRawIdEntryList(root.selfUserIds, 'selfUserIds');
+  if (selfUserIds !== undefined) out.selfUserIds = selfUserIds;
+
+  if (root.timing !== undefined) {
+    const t = root.timing as Record<string, unknown>;
+    const tOut: NonNullable<FiltersFileSchema['timing']> = {};
+    if (t.unrepliedDelayMs !== undefined) tOut.unrepliedDelayMs = t.unrepliedDelayMs as number;
+    if (t.maxWaitMs !== undefined) tOut.maxWaitMs = t.maxWaitMs as number;
+    if (t.pendingMaxAgeMs !== undefined) tOut.pendingMaxAgeMs = t.pendingMaxAgeMs as number;
+    if (t.startupGraceMs !== undefined) tOut.startupGraceMs = t.startupGraceMs as number;
+    if (t.reactionCancelScope !== undefined) tOut.reactionCancelScope = t.reactionCancelScope as ReactionCancelScope;
+    if (t.overrides !== undefined) {
+      const ov = t.overrides as Record<string, unknown>;
+      const ovOut: NonNullable<NonNullable<FiltersFileSchema['timing']>['overrides']> = {};
+      const byReason = parseDelayMap(ov.byReason, 'timing.overrides.byReason', VALID_REASONS);
+      if (byReason !== undefined) ovOut.byReason = byReason as Partial<Record<ForwardReason, number>>;
+      const byGuildId = parseDelayMap(ov.byGuildId, 'timing.overrides.byGuildId');
+      if (byGuildId !== undefined) ovOut.byGuildId = byGuildId;
+      const byChannelId = parseDelayMap(ov.byChannelId, 'timing.overrides.byChannelId');
+      if (byChannelId !== undefined) ovOut.byChannelId = byChannelId;
+      tOut.overrides = ovOut;
+    }
+    out.timing = tOut;
+  }
+
+  return out;
 }

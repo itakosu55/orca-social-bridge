@@ -1,14 +1,13 @@
-// Side Panel UI ロジック
+// Side Panel UI ロジック（ダッシュボード + ログ・診断 2タブ構成）
 // 規約: 生の HTML 文字列代入は一切使用せず、document.createElement + textContent のみで安全に描画する。
 
 import type { AttachmentMeta, SafeRoleDirectoryItem } from '@orca-social-bridge/core';
 import type {
   DiscordCapturedMessage,
   PassiveCdpSnapshot,
-  SafeGuildInfo,
   SocketMeta,
 } from '@orca-social-bridge/adapter-discord-cdp';
-import type { BridgeDeliveryStats } from '@orca-social-bridge/extension-core';
+import type { BridgeDeliveryStats, BridgeHealthStats } from '@orca-social-bridge/extension-core';
 
 interface SafeBridgeSettingsView {
   enabled: boolean;
@@ -39,51 +38,97 @@ interface RuntimeEnvelopeResponse {
   state?: PassiveCdpSnapshot;
   bridgeSettings?: SafeBridgeSettingsView;
   bridgeStats?: BridgeDeliveryStats;
+  daemonStats?: BridgeHealthStats | null;
   capabilities?: BrowserCapabilities;
   tabs?: CandidateTab[];
-  health?: { ok: boolean; status: string; detail: string };
+  health?: { ok: boolean; status: string; detail: string; stats?: BridgeHealthStats };
+}
+
+/**
+ * 将来 Gmail 等を追加しやすいアプリ別カードモデル。
+ */
+export interface SocialAppCardModel {
+  id: 'discord';
+  name: string;
+  subtitle: string;
+  statusKind: 'attached' | 'busy' | 'idle';
+  statusLabel: string;
+  attachedTabText: string | null;
+  selfUserText: string | null;
+  lastDetachText: string | null;
+  lastErrorText: string | null;
+  canAttach: boolean;
+  canDetach: boolean;
+  sessionStats: Array<{ label: string; value: string }>;
+  daemonStats: Array<{ label: string; value: string }>;
 }
 
 const statusBadgeEl = document.getElementById('status-badge') as HTMLElement;
-const tabSelectEl = document.getElementById('tab-select') as HTMLSelectElement;
-const refreshTabsBtn = document.getElementById('refresh-tabs-btn') as HTMLButtonElement;
-const attachBtn = document.getElementById('attach-btn') as HTMLButtonElement;
-const detachBtn = document.getElementById('detach-btn') as HTMLButtonElement;
-const clearBtn = document.getElementById('clear-btn') as HTMLButtonElement;
-const attachedInfoEl = document.getElementById('attached-info') as HTMLElement;
-const selfUserInfoEl = document.getElementById('self-user-info') as HTMLElement;
-const detachInfoEl = document.getElementById('detach-info') as HTMLElement;
-const errorBoxEl = document.getElementById('error-box') as HTMLElement;
+const openOptionsBtn = document.getElementById('open-options-btn') as HTMLButtonElement;
+const tabBtnDashboard = document.getElementById('tab-btn-dashboard') as HTMLButtonElement;
+const tabBtnLogs = document.getElementById('tab-btn-logs') as HTMLButtonElement;
+const panelDashboard = document.getElementById('panel-dashboard') as HTMLElement;
+const panelLogs = document.getElementById('panel-logs') as HTMLElement;
+
+const refreshHealthBtn = document.getElementById('refresh-health-btn') as HTMLButtonElement;
+const stageExtBadgeEl = document.getElementById('stage-ext-badge') as HTMLElement;
+const stageDaemonBadgeEl = document.getElementById('stage-daemon-badge') as HTMLElement;
+const stageWebhookBadgeEl = document.getElementById('stage-webhook-badge') as HTMLElement;
+const pipelineDetailEl = document.getElementById('pipeline-detail') as HTMLElement;
+const pipelineCtaEl = document.getElementById('pipeline-cta') as HTMLElement;
+const pipelineCtaTextEl = document.getElementById('pipeline-cta-text') as HTMLElement;
+const pipelineOpenOptionsBtn = document.getElementById('pipeline-open-options-btn') as HTMLButtonElement;
+
+const appCardsContainerEl = document.getElementById('app-cards-container') as HTMLElement;
+
 const capsSummaryEl = document.getElementById('capabilities-summary') as HTMLElement;
-
-const bridgeStatusBadgeEl = document.getElementById('bridge-status-badge') as HTMLElement;
-const bridgeEnabledEl = document.getElementById('bridge-enabled') as HTMLInputElement;
-const bridgeUrlEl = document.getElementById('bridge-url') as HTMLInputElement;
-const bridgeTokenEl = document.getElementById('bridge-token') as HTMLInputElement;
-const bridgeSaveBtn = document.getElementById('bridge-save-btn') as HTMLButtonElement;
-const bridgeTestBtn = document.getElementById('bridge-test-btn') as HTMLButtonElement;
-const bridgeFeedbackEl = document.getElementById('bridge-feedback') as HTMLElement;
-const statBridgeSentEl = document.getElementById('stat-bridge-sent') as HTMLElement;
-const statBridgeLastEl = document.getElementById('stat-bridge-last') as HTMLElement;
-
-const statWsFramesEl = document.getElementById('stat-ws-frames') as HTMLElement;
-const statWsDecodedEl = document.getElementById('stat-ws-decoded') as HTMLElement;
-const statWsMessagesEl = document.getElementById('stat-ws-messages') as HTMLElement;
-const statWsErrorsEl = document.getElementById('stat-ws-errors') as HTMLElement;
-const statRestMatchedEl = document.getElementById('stat-rest-matched') as HTMLElement;
-const statRestMessagesEl = document.getElementById('stat-rest-messages') as HTMLElement;
-
 const socketsListEl = document.getElementById('sockets-list') as HTMLElement;
-const spacesCountEl = document.getElementById('spaces-count') as HTMLElement;
-const spacesListEl = document.getElementById('spaces-list') as HTMLElement;
 const messagesCountEl = document.getElementById('messages-count') as HTMLElement;
+const clearBtn = document.getElementById('clear-btn') as HTMLButtonElement;
 const sourceFilterEl = document.getElementById('source-filter') as HTMLSelectElement;
 const textFilterEl = document.getElementById('text-filter') as HTMLInputElement;
 const messagesListEl = document.getElementById('messages-list') as HTMLElement;
 const diagnosticsListEl = document.getElementById('diagnostics-list') as HTMLElement;
 
 let currentState: PassiveCdpSnapshot | null = null;
-let bridgeFormInitialized = false;
+let currentBridgeSettings: SafeBridgeSettingsView | null = null;
+let currentBridgeStats: BridgeDeliveryStats | null = null;
+let currentDaemonStats: BridgeHealthStats | null = null;
+let currentTabs: CandidateTab[] = [];
+let selectedTabIdValue = '';
+
+// Discord カード DOM 参照（タブ一覧・入力状態を維持しつつ高速更新するため初回構築後に参照保持）
+interface DiscordCardDom {
+  root: HTMLElement;
+  badge: HTMLElement;
+  tabSelect: HTMLSelectElement;
+  refreshTabsBtn: HTMLButtonElement;
+  attachBtn: HTMLButtonElement;
+  detachBtn: HTMLButtonElement;
+  attachedInfo: HTMLElement;
+  selfUserInfo: HTMLElement;
+  detachInfo: HTMLElement;
+  errorBox: HTMLElement;
+  sessionStatsGrid: HTMLElement;
+  daemonStatsGrid: HTMLElement;
+}
+
+let discordCardDom: DiscordCardDom | null = null;
+
+function openOptionsPage(): void {
+  void chrome.runtime.openOptionsPage();
+}
+
+function setActiveTab(tab: 'dashboard' | 'logs'): void {
+  const isDashboard = tab === 'dashboard';
+  tabBtnDashboard.classList.toggle('is-active', isDashboard);
+  tabBtnDashboard.setAttribute('aria-selected', isDashboard ? 'true' : 'false');
+  panelDashboard.hidden = !isDashboard;
+
+  tabBtnLogs.classList.toggle('is-active', !isDashboard);
+  tabBtnLogs.setAttribute('aria-selected', !isDashboard ? 'true' : 'false');
+  panelLogs.hidden = isDashboard;
+}
 
 function formatTime(iso: string | null | undefined): string {
   if (!iso) return '-';
@@ -116,23 +161,342 @@ function formatDetachReason(reason: string): string {
   return label ? `${reason}（${label}）` : reason;
 }
 
-function showBridgeFeedback(message: string, kind: 'muted' | 'ok' | 'error'): void {
-  bridgeFeedbackEl.hidden = false;
-  bridgeFeedbackEl.className = 'info-box';
-  if (kind === 'ok') bridgeFeedbackEl.classList.add('info-ok');
-  else if (kind === 'error') bridgeFeedbackEl.classList.add('info-error');
-  else bridgeFeedbackEl.classList.add('info-muted');
-  bridgeFeedbackEl.textContent = message;
+function setBadge(el: HTMLElement, kind: 'idle' | 'attached' | 'busy' | 'error', text: string): void {
+  el.className = 'badge';
+  el.classList.add(`badge-${kind}`);
+  el.textContent = text;
 }
 
-async function refreshTabList(): Promise<void> {
-  const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({ type: 'LIST_TABS' });
-  if (!res?.ok || !Array.isArray(res.tabs)) return;
+function renderStatItems(container: HTMLElement, items: Array<{ label: string; value: string }>): void {
+  container.replaceChildren();
+  for (const item of items) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'stat-item';
+    const dt = document.createElement('dt');
+    dt.textContent = item.label;
+    const dd = document.createElement('dd');
+    dd.textContent = item.value;
+    wrapper.append(dt, dd);
+    container.appendChild(wrapper);
+  }
+}
 
-  const prevValue = tabSelectEl.value;
-  tabSelectEl.replaceChildren();
+function renderPipelineHealth(): void {
+  const st = currentState;
+  const settings = currentBridgeSettings;
+  const stats = currentBridgeStats;
+  const daemon = currentDaemonStats;
 
-  const sorted = [...res.tabs].sort((a, b) => {
+  // 1. 拡張機能ステージ
+  if (st?.status === 'attached') {
+    setBadge(stageExtBadgeEl, 'attached', '監視中');
+  } else if (st?.status === 'attaching' || st?.status === 'detaching') {
+    setBadge(stageExtBadgeEl, 'busy', st.status === 'attaching' ? '接続中' : '停止中');
+  } else {
+    setBadge(stageExtBadgeEl, 'idle', '待機中');
+  }
+
+  // 2. Bridge Daemon ステージ
+  let ctaReason: string | null = null;
+  if (!settings?.enabled) {
+    setBadge(stageDaemonBadgeEl, 'idle', 'オフ');
+    ctaReason = 'ブリッジ送信がオフです。設定画面から有効化できます。';
+  } else if (!settings.hasToken) {
+    setBadge(stageDaemonBadgeEl, 'error', '未設定');
+    ctaReason = 'BRIDGE_TOKEN が未設定です。設定画面でトークンを入力してください。';
+  } else if (stats?.lastHealthStatus === 'ok') {
+    setBadge(stageDaemonBadgeEl, 'attached', '接続OK');
+  } else if (stats?.lastHealthStatus === 'unauthorized') {
+    setBadge(stageDaemonBadgeEl, 'error', '認証エラー');
+    ctaReason = 'BRIDGE_TOKEN が一致しません。設定画面で確認してください。';
+  } else if (stats?.lastHealthStatus === 'unreachable') {
+    setBadge(stageDaemonBadgeEl, 'error', '未接続');
+    ctaReason = 'Bridge Daemon に接続できません。daemon 起動状態または設定を確認してください。';
+  } else {
+    setBadge(stageDaemonBadgeEl, 'idle', '未確認');
+  }
+
+  // 3. Orca Webhook ステージ
+  if (daemon?.webhook) {
+    const wh = daemon.webhook;
+    if (wh.dryRun && !wh.configured) {
+      setBadge(stageWebhookBadgeEl, wh.signed ? 'busy' : 'idle', wh.signed ? 'Dry-run (署名)' : 'Dry-run / 未設定');
+      if (!ctaReason) {
+        ctaReason = 'Orca Webhook が未設定または Dry-run 中です（設定は .env で管理）。';
+      }
+    } else if (wh.configured) {
+      setBadge(stageWebhookBadgeEl, 'attached', wh.signed ? '有効 (署名あり)' : '有効 (署名なし)');
+    } else {
+      setBadge(stageWebhookBadgeEl, 'idle', '未設定');
+      if (!ctaReason) {
+        ctaReason = 'Orca Webhook が未設定です（.env の ORCA_WEBHOOK_URL を確認）。';
+      }
+    }
+  } else {
+    setBadge(stageWebhookBadgeEl, 'idle', '未取得');
+  }
+
+  if (stats?.lastError) {
+    pipelineDetailEl.hidden = false;
+    pipelineDetailEl.className = 'info-box info-error';
+    pipelineDetailEl.textContent = stats.lastError;
+  } else if (stats?.lastHealthCheckedAt && stats.lastHealthStatus === 'ok') {
+    pipelineDetailEl.hidden = false;
+    pipelineDetailEl.className = 'info-box info-muted';
+    pipelineDetailEl.textContent = `最終ヘルス確認: ${formatTime(stats.lastHealthCheckedAt)} — SQLite WAL ${daemon?.storage?.walMode ? '有効' : '待機'}`;
+  } else {
+    pipelineDetailEl.hidden = true;
+    pipelineDetailEl.textContent = '';
+  }
+
+  if (ctaReason) {
+    pipelineCtaEl.hidden = false;
+    pipelineCtaTextEl.textContent = ctaReason;
+  } else {
+    pipelineCtaEl.hidden = true;
+    pipelineCtaTextEl.textContent = '';
+  }
+}
+
+function buildDiscordAppCardModel(): SocialAppCardModel {
+  const st = currentState;
+  const bStats = currentBridgeStats;
+  const dStats = currentDaemonStats;
+
+  let statusKind: 'attached' | 'busy' | 'idle' = 'idle';
+  let statusLabel = '待機中';
+  if (st?.status === 'attached') {
+    statusKind = 'attached';
+    statusLabel = '監視中 (Attached)';
+  } else if (st?.status === 'attaching' || st?.status === 'detaching') {
+    statusKind = 'busy';
+    statusLabel = st.status === 'attaching' ? '接続中...' : '停止中...';
+  }
+
+  const attachedTabText = st?.attachedTab
+    ? `監視対象: [tab:${st.attachedTab.id}] ${st.attachedTab.title || '(無題)'} — ${st.attachedTab.url}`
+    : null;
+  const selfUserText = st?.selfUserId ? `自分ユーザー ID（READY 受動取得）: ${st.selfUserId}` : null;
+  const lastDetachText = st?.lastDetach
+    ? `最終デタッチ (${formatTime(st.lastDetach.at)}): ${formatDetachReason(st.lastDetach.reason)}`
+    : null;
+  const lastErrorText = st?.lastError ?? null;
+
+  const sentOk = bStats?.sentOk ?? 0;
+  const sentErr = bStats?.sentErrors ?? 0;
+  const wsMsgs = st?.stats.wsMessagesExtracted ?? 0;
+  const restMsgs = st?.stats.restMessagesExtracted ?? 0;
+
+  const totalSqliteMsgs = dStats?.history?.totalMessages;
+  const activeSqliteMsgs = dStats?.history?.activeMessages;
+  const convCount = dStats?.history?.conversationCount;
+  const whDelivered = dStats?.webhook?.delivered;
+  const whFailed = dStats?.webhook?.failed;
+
+  return {
+    id: 'discord',
+    name: 'Discord',
+    subtitle: 'Web クライアント (CDP 受動監視)',
+    statusKind,
+    statusLabel,
+    attachedTabText,
+    selfUserText,
+    lastDetachText,
+    lastErrorText,
+    canAttach: st?.status !== 'attaching' && st?.status !== 'detaching',
+    canDetach: st?.status === 'attached',
+    sessionStats: [
+      { label: 'WS 抽出メッセージ', value: String(wsMsgs) },
+      { label: 'REST 抽出メッセージ', value: String(restMsgs) },
+      { label: 'ブリッジ送信 成功 / 失敗', value: `${sentOk} / ${sentErr}` },
+      { label: '最終送信時刻', value: formatTime(bStats?.lastSentAt) },
+    ],
+    daemonStats: [
+      {
+        label: 'SQLite 累計メッセージ',
+        value: typeof totalSqliteMsgs === 'number'
+          ? `${totalSqliteMsgs} (有効 ${activeSqliteMsgs ?? totalSqliteMsgs})`
+          : '-',
+      },
+      {
+        label: '会話数',
+        value: typeof convCount === 'number' ? String(convCount) : '-',
+      },
+      {
+        label: 'Webhook 送信 成功 / 失敗',
+        value: typeof whDelivered === 'number' ? `${whDelivered} / ${whFailed ?? 0}` : '-',
+      },
+    ],
+  };
+}
+
+function ensureDiscordCardDom(): DiscordCardDom {
+  if (discordCardDom) return discordCardDom;
+
+  const card = document.createElement('section');
+  card.className = 'card';
+  card.setAttribute('aria-labelledby', 'app-card-discord-title');
+
+  const header = document.createElement('div');
+  header.className = 'app-card-header';
+
+  const titleGroup = document.createElement('div');
+  titleGroup.className = 'app-title-group';
+  const titleEl = document.createElement('h3');
+  titleEl.id = 'app-card-discord-title';
+  titleEl.className = 'app-title';
+  titleEl.textContent = 'Discord';
+  const subtitleEl = document.createElement('span');
+  subtitleEl.className = 'app-subtitle';
+  subtitleEl.textContent = 'Web クライアント (CDP 受動監視)';
+  titleGroup.append(titleEl, subtitleEl);
+
+  const badgeEl = document.createElement('span');
+  badgeEl.className = 'badge badge-idle';
+  badgeEl.textContent = '待機中';
+  header.append(titleGroup, badgeEl);
+
+  const controlRow = document.createElement('div');
+  controlRow.className = 'control-row';
+  const tabLabel = document.createElement('label');
+  tabLabel.className = 'sr-only';
+  tabLabel.htmlFor = 'tab-select';
+  tabLabel.textContent = '監視対象タブ';
+  const tabSelect = document.createElement('select');
+  tabSelect.id = 'tab-select';
+  tabSelect.className = 'tab-select';
+  tabSelect.addEventListener('change', () => {
+    selectedTabIdValue = tabSelect.value;
+  });
+
+  const refreshTabsBtn = document.createElement('button');
+  refreshTabsBtn.id = 'refresh-tabs-btn';
+  refreshTabsBtn.type = 'button';
+  refreshTabsBtn.className = 'btn btn-secondary';
+  refreshTabsBtn.title = 'タブ一覧を更新';
+  refreshTabsBtn.textContent = '更新';
+  refreshTabsBtn.addEventListener('click', () => {
+    void refreshTabList();
+  });
+  controlRow.append(tabLabel, tabSelect, refreshTabsBtn);
+
+  const buttonRow = document.createElement('div');
+  buttonRow.className = 'button-row';
+  const attachBtn = document.createElement('button');
+  attachBtn.id = 'attach-btn';
+  attachBtn.type = 'button';
+  attachBtn.className = 'btn btn-primary';
+  attachBtn.textContent = '監視開始 (Attach)';
+  attachBtn.addEventListener('click', () => {
+    void (async () => {
+      const selectedId = Number(tabSelect.value);
+      const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({
+        type: 'ATTACH_TAB',
+        tabId: Number.isFinite(selectedId) && selectedId > 0 ? selectedId : undefined,
+      });
+      if (res?.state) applyEnvelope(res);
+      else if (res?.error && discordCardDom) {
+        discordCardDom.errorBox.hidden = false;
+        discordCardDom.errorBox.textContent = res.error;
+      }
+    })();
+  });
+
+  const detachBtn = document.createElement('button');
+  detachBtn.id = 'detach-btn';
+  detachBtn.type = 'button';
+  detachBtn.className = 'btn btn-danger';
+  detachBtn.disabled = true;
+  detachBtn.textContent = '停止 (Detach)';
+  detachBtn.addEventListener('click', () => {
+    void (async () => {
+      const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({ type: 'DETACH_TAB' });
+      if (res?.state) applyEnvelope(res);
+    })();
+  });
+  buttonRow.append(attachBtn, detachBtn);
+
+  const attachedInfo = document.createElement('div');
+  attachedInfo.id = 'attached-info';
+  attachedInfo.className = 'info-box';
+  attachedInfo.hidden = true;
+
+  const selfUserInfo = document.createElement('div');
+  selfUserInfo.id = 'self-user-info';
+  selfUserInfo.className = 'info-box info-muted';
+  selfUserInfo.hidden = true;
+
+  const detachInfo = document.createElement('div');
+  detachInfo.id = 'detach-info';
+  detachInfo.className = 'info-box info-muted';
+  detachInfo.hidden = true;
+
+  const errorBox = document.createElement('div');
+  errorBox.id = 'error-box';
+  errorBox.className = 'info-box info-error';
+  errorBox.setAttribute('role', 'alert');
+  errorBox.hidden = true;
+
+  const hintP = document.createElement('p');
+  hintP.className = 'hint-compact';
+  hintP.textContent =
+    '既に開いているタブへ初回アタッチした際は、WS と READY 取得のため対象タブを再読み込み（F5）してください。';
+
+  const sessionStatsBlock = document.createElement('div');
+  sessionStatsBlock.className = 'stats-block';
+  const sessionStatsTitle = document.createElement('h4');
+  sessionStatsTitle.className = 'stats-subtitle';
+  sessionStatsTitle.textContent = '拡張側（今セッション）';
+  const sessionStatsGrid = document.createElement('dl');
+  sessionStatsGrid.className = 'stats-grid';
+  sessionStatsBlock.append(sessionStatsTitle, sessionStatsGrid);
+
+  const daemonStatsBlock = document.createElement('div');
+  daemonStatsBlock.className = 'stats-block';
+  const daemonStatsTitle = document.createElement('h4');
+  daemonStatsTitle.className = 'stats-subtitle';
+  daemonStatsTitle.textContent = 'Daemon 側（SQLite / Webhook 累計）';
+  const daemonStatsGrid = document.createElement('dl');
+  daemonStatsGrid.className = 'stats-grid';
+  daemonStatsBlock.append(daemonStatsTitle, daemonStatsGrid);
+
+  card.append(
+    header,
+    controlRow,
+    buttonRow,
+    attachedInfo,
+    selfUserInfo,
+    detachInfo,
+    errorBox,
+    hintP,
+    sessionStatsBlock,
+    daemonStatsBlock,
+  );
+
+  appCardsContainerEl.replaceChildren(card);
+
+  discordCardDom = {
+    root: card,
+    badge: badgeEl,
+    tabSelect,
+    refreshTabsBtn,
+    attachBtn,
+    detachBtn,
+    attachedInfo,
+    selfUserInfo,
+    detachInfo,
+    errorBox,
+    sessionStatsGrid,
+    daemonStatsGrid,
+  };
+  return discordCardDom;
+}
+
+function renderTabOptions(tabSelect: HTMLSelectElement): void {
+  const prevValue = selectedTabIdValue || tabSelect.value;
+  tabSelect.replaceChildren();
+
+  const sorted = [...currentTabs].sort((a, b) => {
     if (a.isDiscord !== b.isDiscord) return a.isDiscord ? -1 : 1;
     if (a.isLocalMock !== b.isLocalMock) return a.isLocalMock ? -1 : 1;
     if (a.active !== b.active) return a.active ? -1 : 1;
@@ -145,14 +509,65 @@ async function refreshTabList(): Promise<void> {
     const prefix = tab.isDiscord ? '[Discord] ' : tab.isLocalMock ? '[Mock] ' : '';
     const activeMark = tab.active ? '★ ' : '';
     opt.textContent = `${activeMark}${prefix}${tab.title} (${tab.url || 'URL不明'})`;
-    tabSelectEl.appendChild(opt);
+    tabSelect.appendChild(opt);
   }
 
   const attachedId = currentState?.attachedTab?.id;
   if (attachedId && sorted.some((t) => t.id === attachedId)) {
-    tabSelectEl.value = String(attachedId);
+    tabSelect.value = String(attachedId);
+    selectedTabIdValue = String(attachedId);
   } else if (prevValue && sorted.some((t) => String(t.id) === prevValue)) {
-    tabSelectEl.value = prevValue;
+    tabSelect.value = prevValue;
+    selectedTabIdValue = prevValue;
+  }
+}
+
+function renderAppCards(): void {
+  const cards: SocialAppCardModel[] = [buildDiscordAppCardModel()];
+  for (const model of cards) {
+    if (model.id === 'discord') {
+      const dom = ensureDiscordCardDom();
+      setBadge(dom.badge, model.statusKind, model.statusLabel);
+      dom.attachBtn.disabled = !model.canAttach;
+      dom.detachBtn.disabled = !model.canDetach;
+
+      dom.attachedInfo.hidden = !model.attachedTabText;
+      dom.attachedInfo.textContent = model.attachedTabText ?? '';
+
+      dom.selfUserInfo.hidden = !model.selfUserText;
+      dom.selfUserInfo.textContent = model.selfUserText ?? '';
+
+      dom.detachInfo.hidden = !model.lastDetachText;
+      dom.detachInfo.textContent = model.lastDetachText ?? '';
+
+      dom.errorBox.hidden = !model.lastErrorText;
+      dom.errorBox.textContent = model.lastErrorText ?? '';
+
+      renderStatItems(dom.sessionStatsGrid, model.sessionStats);
+      renderStatItems(dom.daemonStatsGrid, model.daemonStats);
+      renderTabOptions(dom.tabSelect);
+    }
+  }
+}
+
+async function refreshTabList(): Promise<void> {
+  const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({ type: 'LIST_TABS' });
+  if (!res?.ok || !Array.isArray(res.tabs)) return;
+  currentTabs = res.tabs;
+  if (discordCardDom) {
+    renderTabOptions(discordCardDom.tabSelect);
+  }
+}
+
+async function refreshBridgeHealth(): Promise<void> {
+  refreshHealthBtn.disabled = true;
+  try {
+    const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({ type: 'REFRESH_BRIDGE_HEALTH' });
+    if (res) {
+      applyEnvelope(res);
+    }
+  } finally {
+    refreshHealthBtn.disabled = false;
   }
 }
 
@@ -161,41 +576,6 @@ function renderCapabilities(caps?: BrowserCapabilities): void {
   const zlibLabel = caps.deflateStream ? 'deflate:対応' : 'deflate:非対応';
   const zstdLabel = caps.zstdStream ? 'zstd:対応' : 'zstd:非対応';
   capsSummaryEl.textContent = `DecompressionStream (${zlibLabel} / ${zstdLabel})`;
-}
-
-function renderBridgePanel(
-  settings?: SafeBridgeSettingsView,
-  stats?: BridgeDeliveryStats,
-  forceSyncInputs = false,
-): void {
-  if (settings && (!bridgeFormInitialized || forceSyncInputs)) {
-    bridgeEnabledEl.checked = settings.enabled;
-    bridgeUrlEl.value = settings.bridgeUrl;
-    bridgeTokenEl.placeholder = settings.hasToken ? '設定済み（変更時のみ入力）' : 'BRIDGE_TOKEN を入力';
-    bridgeFormInitialized = true;
-  } else if (settings) {
-    bridgeTokenEl.placeholder = settings.hasToken ? '設定済み（変更時のみ入力）' : 'BRIDGE_TOKEN を入力';
-  }
-
-  if (stats) {
-    statBridgeSentEl.textContent = `${stats.sentOk} / ${stats.sentErrors}`;
-    statBridgeLastEl.textContent = formatTime(stats.lastSentAt);
-
-    bridgeStatusBadgeEl.className = 'badge';
-    if (stats.lastHealthStatus === 'ok') {
-      bridgeStatusBadgeEl.classList.add('badge-attached');
-      bridgeStatusBadgeEl.textContent = settings?.enabled ? '連携 ON (正常)' : '疎通 OK (OFF)';
-    } else if (stats.lastHealthStatus === 'unauthorized') {
-      bridgeStatusBadgeEl.classList.add('badge-error');
-      bridgeStatusBadgeEl.textContent = '認証エラー';
-    } else if (stats.lastHealthStatus === 'unreachable') {
-      bridgeStatusBadgeEl.classList.add('badge-error');
-      bridgeStatusBadgeEl.textContent = '未接続';
-    } else {
-      bridgeStatusBadgeEl.classList.add('badge-idle');
-      bridgeStatusBadgeEl.textContent = settings?.enabled ? '連携 ON' : '連携 OFF';
-    }
-  }
 }
 
 function renderAttachmentList(attachments: AttachmentMeta[]): HTMLElement {
@@ -215,135 +595,6 @@ function renderAttachmentList(attachments: AttachmentMeta[]): HTMLElement {
     ul.appendChild(li);
   }
   return ul;
-}
-
-function renderState(state?: PassiveCdpSnapshot): void {
-  if (!state) return;
-  currentState = state;
-
-  statusBadgeEl.className = 'badge';
-  if (state.status === 'attached') {
-    statusBadgeEl.classList.add('badge-attached');
-    statusBadgeEl.textContent = '監視中 (Attached)';
-    attachBtn.disabled = false;
-    detachBtn.disabled = false;
-  } else if (state.status === 'attaching' || state.status === 'detaching') {
-    statusBadgeEl.classList.add('badge-busy');
-    statusBadgeEl.textContent = state.status === 'attaching' ? '接続中...' : '停止中...';
-    attachBtn.disabled = true;
-    detachBtn.disabled = true;
-  } else {
-    statusBadgeEl.classList.add('badge-idle');
-    statusBadgeEl.textContent = '待機中';
-    attachBtn.disabled = false;
-    detachBtn.disabled = true;
-  }
-
-  if (state.attachedTab) {
-    attachedInfoEl.hidden = false;
-    attachedInfoEl.textContent = `監視対象: [tab:${state.attachedTab.id}] ${state.attachedTab.title || '(無題)'} — ${state.attachedTab.url}`;
-  } else {
-    attachedInfoEl.hidden = true;
-    attachedInfoEl.textContent = '';
-  }
-
-  if (state.selfUserId) {
-    selfUserInfoEl.hidden = false;
-    selfUserInfoEl.textContent = `自分ユーザー ID（READY 受動取得）: ${state.selfUserId}`;
-  } else {
-    selfUserInfoEl.hidden = true;
-    selfUserInfoEl.textContent = '';
-  }
-
-  if (state.lastDetach) {
-    detachInfoEl.hidden = false;
-    detachInfoEl.textContent = `最終デタッチ (${formatTime(state.lastDetach.at)}): ${formatDetachReason(state.lastDetach.reason)}`;
-  } else {
-    detachInfoEl.hidden = true;
-    detachInfoEl.textContent = '';
-  }
-
-  if (state.lastError) {
-    errorBoxEl.hidden = false;
-    errorBoxEl.textContent = state.lastError;
-  } else {
-    errorBoxEl.hidden = true;
-    errorBoxEl.textContent = '';
-  }
-
-  const s = state.stats;
-  statWsFramesEl.textContent = `${s.wsFramesTotal} (T:${s.wsTextFrames} / B:${s.wsBinaryFrames})`;
-  statWsDecodedEl.textContent = String(s.wsDecodedOk);
-  statWsMessagesEl.textContent = String(s.wsMessagesExtracted);
-  statWsErrorsEl.textContent = `${s.wsDecodeErrors} / ${s.wsUnsupportedCompression}`;
-  statRestMatchedEl.textContent = `${s.restResponsesMatched} (成功:${s.restBodyFetchSuccess})`;
-  statRestMessagesEl.textContent = String(s.restMessagesExtracted);
-
-  renderSockets(state.sockets);
-  renderSpaces(state.guilds, state.selfRolesByGuild);
-  renderMessages(state.messages, state.selfRolesByGuild, state.roles);
-  renderDiagnostics(state.diagnostics);
-}
-
-function renderSpaces(
-  guilds: Record<string, SafeGuildInfo>,
-  selfRolesByGuild: Record<string, string[]> = {},
-): void {
-  const entries = Object.values(guilds ?? {}).sort((a, b) =>
-    (a.name ?? a.id).localeCompare(b.name ?? b.id, 'ja'),
-  );
-  spacesCountEl.textContent = `${entries.length} 件`;
-  spacesListEl.replaceChildren();
-
-  if (entries.length === 0) {
-    const li = document.createElement('li');
-    li.className = 'empty-text';
-    li.textContent = 'まだサーバー情報は観測されていません。';
-    spacesListEl.appendChild(li);
-    return;
-  }
-
-  for (const g of entries) {
-    const li = document.createElement('li');
-    li.className = 'space-item';
-
-    const infoDiv = document.createElement('div');
-    infoDiv.className = 'space-info';
-
-    const nameSpan = document.createElement('span');
-    nameSpan.className = 'space-name';
-    nameSpan.textContent = g.name ?? '(名称未取得)';
-    infoDiv.appendChild(nameSpan);
-
-    const idCode = document.createElement('code');
-    idCode.className = 'space-id';
-    const selfCount = Array.isArray(selfRolesByGuild?.[g.id]) ? selfRolesByGuild[g.id]!.length : 0;
-    idCode.textContent = `${g.id} (自ロール: ${selfCount}件)`;
-    infoDiv.appendChild(idCode);
-
-    li.appendChild(infoDiv);
-
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'btn btn-secondary btn-compact';
-    copyBtn.textContent = 'IDコピー';
-    copyBtn.addEventListener('click', () => {
-      void navigator.clipboard?.writeText(g.id).then(
-        () => {
-          copyBtn.textContent = 'コピー済';
-          setTimeout(() => {
-            copyBtn.textContent = 'IDコピー';
-          }, 1500);
-        },
-        () => {
-          copyBtn.textContent = 'コピー不可';
-        },
-      );
-    });
-    li.appendChild(copyBtn);
-
-    spacesListEl.appendChild(li);
-  }
 }
 
 function renderSockets(sockets: SocketMeta[]): void {
@@ -584,14 +835,37 @@ function renderDiagnostics(diagnostics: PassiveCdpSnapshot['diagnostics']): void
   }
 }
 
+function applyEnvelope(envelope: RuntimeEnvelopeResponse): void {
+  if (envelope.capabilities) renderCapabilities(envelope.capabilities);
+  if (envelope.bridgeSettings) currentBridgeSettings = envelope.bridgeSettings;
+  if (envelope.bridgeStats) currentBridgeStats = envelope.bridgeStats;
+  if (envelope.daemonStats !== undefined) currentDaemonStats = envelope.daemonStats;
+  if (envelope.state) {
+    currentState = envelope.state;
+
+    if (envelope.state.status === 'attached') {
+      setBadge(statusBadgeEl, 'attached', '監視中');
+    } else if (envelope.state.status === 'attaching' || envelope.state.status === 'detaching') {
+      setBadge(statusBadgeEl, 'busy', envelope.state.status === 'attaching' ? '接続中...' : '停止中...');
+    } else {
+      setBadge(statusBadgeEl, 'idle', '待機中');
+    }
+
+    renderSockets(envelope.state.sockets);
+    renderMessages(envelope.state.messages, envelope.state.selfRolesByGuild, envelope.state.roles);
+    renderDiagnostics(envelope.state.diagnostics);
+  }
+
+  renderPipelineHealth();
+  renderAppCards();
+}
+
 function connectLivePort(): void {
   const port = chrome.runtime.connect({ name: 'sidepanel-live' });
   port.onMessage.addListener((rawMsg) => {
     const msg = rawMsg as RuntimeEnvelopeResponse & { type?: string };
     if (msg?.type === 'STATE_UPDATED') {
-      if (msg.capabilities) renderCapabilities(msg.capabilities);
-      renderState(msg.state);
-      renderBridgePanel(msg.bridgeSettings, msg.bridgeStats);
+      applyEnvelope(msg);
     }
   });
   port.onDisconnect.addListener(() => {
@@ -607,81 +881,31 @@ function connectLivePort(): void {
 
 // --- イベントハンドラ ---
 
-refreshTabsBtn.addEventListener('click', () => {
-  void refreshTabList();
-});
-
-attachBtn.addEventListener('click', () => {
-  void (async () => {
-    const selectedId = Number(tabSelectEl.value);
-    const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({
-      type: 'ATTACH_TAB',
-      tabId: Number.isFinite(selectedId) && selectedId > 0 ? selectedId : undefined,
-    });
-    if (res?.state) renderState(res.state);
-    else if (res?.error) {
-      errorBoxEl.hidden = false;
-      errorBoxEl.textContent = res.error;
-    }
-  })();
-});
-
-detachBtn.addEventListener('click', () => {
-  void (async () => {
-    const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({ type: 'DETACH_TAB' });
-    if (res?.state) renderState(res.state);
-  })();
+openOptionsBtn.addEventListener('click', openOptionsPage);
+pipelineOpenOptionsBtn.addEventListener('click', openOptionsPage);
+tabBtnDashboard.addEventListener('click', () => setActiveTab('dashboard'));
+tabBtnLogs.addEventListener('click', () => setActiveTab('logs'));
+refreshHealthBtn.addEventListener('click', () => {
+  void refreshBridgeHealth();
 });
 
 clearBtn.addEventListener('click', () => {
   void (async () => {
     const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({ type: 'CLEAR_DATA' });
-    if (res?.state) renderState(res.state);
-    renderBridgePanel(res?.bridgeSettings, res?.bridgeStats);
-  })();
-});
-
-bridgeSaveBtn.addEventListener('click', () => {
-  void (async () => {
-    const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({
-      type: 'SAVE_BRIDGE_SETTINGS',
-      enabled: bridgeEnabledEl.checked,
-      bridgeUrl: bridgeUrlEl.value,
-      token: bridgeTokenEl.value,
-    });
-    if (res?.ok) {
-      bridgeTokenEl.value = '';
-      renderBridgePanel(res.bridgeSettings, res.bridgeStats, true);
-      showBridgeFeedback('ローカルブリッジ設定を保存しました。', 'ok');
-    } else {
-      showBridgeFeedback(res?.error ?? '設定の保存に失敗しました。', 'error');
-    }
-  })();
-});
-
-bridgeTestBtn.addEventListener('click', () => {
-  void (async () => {
-    showBridgeFeedback('接続テスト中...', 'muted');
-    const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({
-      type: 'TEST_BRIDGE_CONNECTION',
-      bridgeUrl: bridgeUrlEl.value,
-      token: bridgeTokenEl.value,
-    });
-    renderBridgePanel(res?.bridgeSettings, res?.bridgeStats);
-    if (res?.health?.ok) {
-      showBridgeFeedback(res.health.detail, 'ok');
-    } else {
-      showBridgeFeedback(res?.health?.detail ?? res?.error ?? '接続テストに失敗しました。', 'error');
-    }
+    if (res) applyEnvelope(res);
   })();
 });
 
 sourceFilterEl.addEventListener('change', () => {
-  if (currentState) renderMessages(currentState.messages);
+  if (currentState) {
+    renderMessages(currentState.messages, currentState.selfRolesByGuild, currentState.roles);
+  }
 });
 
 textFilterEl.addEventListener('input', () => {
-  if (currentState) renderMessages(currentState.messages);
+  if (currentState) {
+    renderMessages(currentState.messages, currentState.selfRolesByGuild, currentState.roles);
+  }
 });
 
 // 初期化
@@ -689,9 +913,10 @@ void (async () => {
   connectLivePort();
   const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({ type: 'GET_STATE' });
   if (res?.ok) {
-    renderCapabilities(res.capabilities);
-    renderState(res.state);
-    renderBridgePanel(res.bridgeSettings, res.bridgeStats, true);
+    applyEnvelope(res);
+    if (res.bridgeSettings?.hasToken) {
+      void refreshBridgeHealth();
+    }
   }
   await refreshTabList();
 })();

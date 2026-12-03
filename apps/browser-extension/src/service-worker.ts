@@ -6,25 +6,34 @@
 // - Discord 内部 API の直接呼び出し・自動送信は厳禁
 // - Authorization / Cookie / トークン / メール等の機密情報は一切ログ・UI スナップショットに出力しない
 
-import { sanitizeUrl, type IngestBatchPayload } from '@orca-social-bridge/core';
+import {
+  sanitizeUrl,
+  type ConversationScope,
+  type FiltersFileSchema,
+  type IngestBatchPayload,
+} from '@orca-social-bridge/core';
 import {
   isDecompressionFormatSupported,
   PassiveCdpSession,
   type PassiveCdpSnapshot,
 } from '@orca-social-bridge/adapter-discord-cdp';
 import {
+  BridgeClient,
   checkBridgeHealth,
   createDefaultBridgeSettings,
   createEmptyBridgeDeliveryStats,
   normalizeBridgeSettings,
   postIngestBatchToBridge,
+  type BridgeApiResult,
   type BridgeClientSettings,
   type BridgeDeliveryStats,
+  type BridgeHealthStats,
 } from '@orca-social-bridge/extension-core';
 
 const SESSION_STORAGE_KEY = 'orcaSocialBridgeSessionState';
 const BRIDGE_SETTINGS_KEY = 'orcaSocialBridgeSettings';
 const BRIDGE_STATS_KEY = 'orcaSocialBridgeDeliveryStats';
+const DAEMON_STATS_KEY = 'orcaSocialBridgeDaemonStats';
 const CDP_PROTOCOL_VERSION = '1.3';
 
 interface SafeBridgeSettingsView {
@@ -37,6 +46,7 @@ interface ExtensionEnvelope {
   state: PassiveCdpSnapshot;
   bridgeSettings: SafeBridgeSettingsView;
   bridgeStats: BridgeDeliveryStats;
+  daemonStats: BridgeHealthStats | null;
 }
 
 const uiPorts = new Set<chrome.runtime.Port>();
@@ -47,6 +57,7 @@ let persistRunning = false;
 
 let bridgeSettings: BridgeClientSettings = createDefaultBridgeSettings();
 let bridgeStats: BridgeDeliveryStats = createEmptyBridgeDeliveryStats();
+let daemonStats: BridgeHealthStats | null = null;
 let bridgeSendQueue: Promise<void> = Promise.resolve();
 
 function toSafeBridgeSettingsView(settings: BridgeClientSettings): SafeBridgeSettingsView {
@@ -62,6 +73,7 @@ function getEnvelope(): ExtensionEnvelope {
     state: session.getSnapshot(),
     bridgeSettings: toSafeBridgeSettingsView(bridgeSettings),
     bridgeStats: { ...bridgeStats },
+    daemonStats: daemonStats ? structuredClone(daemonStats) : null,
   };
 }
 
@@ -96,6 +108,7 @@ function schedulePersistAndBroadcast(): void {
         await chrome.storage.session.set({
           [SESSION_STORAGE_KEY]: latest,
           [BRIDGE_STATS_KEY]: bridgeStats,
+          [DAEMON_STATS_KEY]: daemonStats,
         });
       } while (persistScheduled);
     } catch (err) {
@@ -187,7 +200,7 @@ async function ensureInitialized(): Promise<void> {
 
   initPromise = (async () => {
     const [sessionStored, localStored] = await Promise.all([
-      chrome.storage.session.get([SESSION_STORAGE_KEY, BRIDGE_STATS_KEY]),
+      chrome.storage.session.get([SESSION_STORAGE_KEY, BRIDGE_STATS_KEY, DAEMON_STATS_KEY]),
       chrome.storage.local.get(BRIDGE_SETTINGS_KEY),
     ]);
 
@@ -205,6 +218,10 @@ async function ensureInitialized(): Promise<void> {
         ...createEmptyBridgeDeliveryStats(),
         ...(sessionStored[BRIDGE_STATS_KEY] as Partial<BridgeDeliveryStats>),
       };
+    }
+
+    if (sessionStored?.[DAEMON_STATS_KEY] && typeof sessionStored[DAEMON_STATS_KEY] === 'object') {
+      daemonStats = sessionStored[DAEMON_STATS_KEY] as BridgeHealthStats;
     }
 
     if (sessionStored?.[SESSION_STORAGE_KEY]) {
@@ -533,6 +550,10 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
           }
           bridgeSettings = normalized.settings;
           await chrome.storage.local.set({ [BRIDGE_SETTINGS_KEY]: bridgeSettings });
+          if (clearToken) {
+            bridgeStats.lastHealthStatus = 'unknown';
+            daemonStats = null;
+          }
           session.addDiagnostic(
             'info',
             `ローカルブリッジ設定を保存しました (enabled=${bridgeSettings.enabled}, url=${bridgeSettings.bridgeUrl})`,
@@ -541,7 +562,8 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
           sendResponse({ ok: true, ...getEnvelope() });
           break;
         }
-        case 'TEST_BRIDGE_CONNECTION': {
+        case 'TEST_BRIDGE_CONNECTION':
+        case 'REFRESH_BRIDGE_HEALTH': {
           const candidateUrl =
             typeof message.bridgeUrl === 'string' && message.bridgeUrl.trim().length > 0
               ? message.bridgeUrl.trim()
@@ -563,8 +585,68 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
           bridgeStats.lastHealthStatus = health.status;
           bridgeStats.lastHealthCheckedAt = new Date().toISOString();
           bridgeStats.lastError = health.ok ? null : health.detail;
+          if (health.stats) {
+            daemonStats = health.stats;
+          } else if (!health.ok) {
+            daemonStats = null;
+          }
           schedulePersistAndBroadcast();
           sendResponse({ ok: health.ok, health, ...getEnvelope() });
+          break;
+        }
+        case 'BRIDGE_GET_FILTERS': {
+          const client = new BridgeClient(bridgeSettings);
+          const result = await client.getFiltersConfig();
+          syncHealthStatusFromApiResult(result);
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'BRIDGE_PUT_FILTERS': {
+          const client = new BridgeClient(bridgeSettings);
+          const result = await client.updateFiltersConfig(message.config as FiltersFileSchema);
+          syncHealthStatusFromApiResult(result);
+          if (result.ok) {
+            const health = await client.getHealth();
+            if (health.stats) {
+              daemonStats = health.stats;
+            }
+            session.addDiagnostic('info', 'filters.local.json を保存し daemon をホットリロードしました');
+            schedulePersistAndBroadcast();
+          } else {
+            session.addDiagnostic('warn', `filters 設定保存失敗: ${result.error}`);
+          }
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'BRIDGE_LIST_SPACES': {
+          const client = new BridgeClient(bridgeSettings);
+          const result = await client.listSpaces({
+            platform: typeof message.platform === 'string' ? message.platform : undefined,
+            q: typeof message.q === 'string' ? message.q : undefined,
+          });
+          syncHealthStatusFromApiResult(result);
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'BRIDGE_LIST_CONVERSATIONS': {
+          const client = new BridgeClient(bridgeSettings);
+          const result = await client.listConversations({
+            platform: typeof message.platform === 'string' ? message.platform : undefined,
+            scope: typeof message.scope === 'string' ? (message.scope as ConversationScope) : undefined,
+            q: typeof message.q === 'string' ? message.q : undefined,
+            limit: typeof message.limit === 'number' ? message.limit : undefined,
+          });
+          syncHealthStatusFromApiResult(result);
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'BRIDGE_LIST_ROLES': {
+          const client = new BridgeClient(bridgeSettings);
+          const guildId = typeof message.guildId === 'string' ? message.guildId : '';
+          const platform = typeof message.platform === 'string' ? message.platform : undefined;
+          const result = await client.listRoles(guildId, platform);
+          syncHealthStatusFromApiResult(result);
+          sendResponse({ ...result, ...getEnvelope() });
           break;
         }
         default:
@@ -579,3 +661,26 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
   })();
   return true;
 });
+
+function syncHealthStatusFromApiResult<T>(result: BridgeApiResult<T>): void {
+  if (result.ok) {
+    if (bridgeStats.lastHealthStatus !== 'ok') {
+      bridgeStats.lastHealthStatus = 'ok';
+      bridgeStats.lastHealthCheckedAt = new Date().toISOString();
+      bridgeStats.lastError = null;
+      schedulePersistAndBroadcast();
+    }
+    return;
+  }
+  if (result.kind === 'unauthorized' || result.kind === 'missing_token') {
+    bridgeStats.lastHealthStatus = 'unauthorized';
+    bridgeStats.lastHealthCheckedAt = new Date().toISOString();
+    bridgeStats.lastError = result.error;
+    schedulePersistAndBroadcast();
+  } else if (result.kind === 'unreachable' || result.kind === 'invalid_url') {
+    bridgeStats.lastHealthStatus = 'unreachable';
+    bridgeStats.lastHealthCheckedAt = new Date().toISOString();
+    bridgeStats.lastError = result.error;
+    schedulePersistAndBroadcast();
+  }
+}
