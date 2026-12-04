@@ -26,6 +26,25 @@ export class ConfigError extends Error {
   }
 }
 
+export interface GoogleChatWebhookConfig {
+  enabled: boolean;
+  /** ループバックアドレスのみ許可（127.0.0.1 / localhost / ::1） */
+  host: string;
+  port: number;
+  /** 第 1 認証用 URL パスシークレット（有効時は 16 文字以上必須） */
+  pathSecret: string;
+  /** 第 2 認証用 JSON ボディ内トークン（推奨・設定時は必須照合） */
+  bodyToken?: string;
+  /** Sliding Window 未返信待機時間（ms、既定 1,800,000 = 30 分） */
+  debounceMs: number;
+  /** 連続メンション時の最大待機上限（ms、既定 7,200,000 = 2 時間） */
+  maxWaitMs: number;
+  /** Google Chat 専用 Orca Webhook URL（未設定時は ORCA_WEBHOOK_URL にフォールバック） */
+  orcaWebhookUrl?: string;
+  /** Google Chat 専用 Orca Webhook 署名シークレット（未設定時は ORCA_WEBHOOK_SECRET にフォールバック） */
+  orcaWebhookSecret?: string;
+}
+
 export interface BridgeDaemonConfig {
   /** セキュリティ上 127.0.0.1 に固定 */
   host: '127.0.0.1';
@@ -86,6 +105,8 @@ export interface BridgeDaemonConfig {
   attachmentMaxBytes: number;
   attachmentRetentionDays: number;
   attachmentMaxTotalBytes: number;
+  /** Google Chat 外部 Webhook 受信＆未返信待機設定（既定 OFF） */
+  googleChatWebhook?: GoogleChatWebhookConfig;
 }
 
 /**
@@ -149,6 +170,24 @@ function parseMentionGuildMode(value: string | undefined): MentionGuildMode {
   const lower = value?.trim().toLowerCase();
   if (lower === 'allowlist' || lower === 'all') return lower;
   throw new ConfigError(`MENTION_GUILD_MODE は 'allowlist' または 'all' で指定してください: ${value}`);
+}
+
+const GOOGLE_CHAT_LOOPBACK_HOSTS = new Map<string, string>([
+  ['127.0.0.1', '127.0.0.1'],
+  ['localhost', 'localhost'],
+  ['::1', '::1'],
+  ['[::1]', '::1'],
+]);
+
+function parseGoogleChatWebhookHost(value: string | undefined): string {
+  const raw = (value ?? '127.0.0.1').trim();
+  const normalized = GOOGLE_CHAT_LOOPBACK_HOSTS.get(raw.toLowerCase());
+  if (!normalized) {
+    throw new ConfigError(
+      `セキュリティポリシーにより GOOGLE_CHAT_WEBHOOK_HOST はループバックアドレス（127.0.0.1 / localhost / ::1）のみ許可されています（指定値: ${raw}）`,
+    );
+  }
+  return normalized;
 }
 
 function parseReactionCancelScope(value: string | undefined): ReactionCancelScope {
@@ -440,6 +479,75 @@ export function loadBridgeConfig(
     parsedFilters.attachments?.maxTotalBytes ??
     5 * 1024 * 1024 * 1024;
 
+  // Google Chat 外部 Webhook 受信設定（既定 OFF・ループバック限定・ポート完全分離）
+  const googleChatWebhookEnabled = parseBool(merged.GOOGLE_CHAT_WEBHOOK_ENABLED, false);
+  const googleChatWebhookHost = parseGoogleChatWebhookHost(merged.GOOGLE_CHAT_WEBHOOK_HOST);
+  const googleChatWebhookPort = parseNonNegInt(
+    merged.GOOGLE_CHAT_WEBHOOK_PORT,
+    48732,
+    'GOOGLE_CHAT_WEBHOOK_PORT',
+  );
+  if (googleChatWebhookPort > 65535) {
+    throw new ConfigError(`GOOGLE_CHAT_WEBHOOK_PORT の範囲が不正です: ${googleChatWebhookPort}`);
+  }
+  if (googleChatWebhookPort !== 0 && googleChatWebhookPort === port) {
+    throw new ConfigError(
+      `GOOGLE_CHAT_WEBHOOK_PORT (${googleChatWebhookPort}) はメインの PORT (${port}) と重複できません`,
+    );
+  }
+
+  const googleChatWebhookPathSecret = (merged.GOOGLE_CHAT_WEBHOOK_PATH_SECRET ?? '').trim();
+  if (googleChatWebhookEnabled) {
+    if (googleChatWebhookPathSecret.length < 16) {
+      throw new ConfigError(
+        'GOOGLE_CHAT_WEBHOOK_ENABLED=true の場合は GOOGLE_CHAT_WEBHOOK_PATH_SECRET に 16 文字以上のシークレットを設定してください',
+      );
+    }
+    if (/[/\\?#\s]/.test(googleChatWebhookPathSecret)) {
+      throw new ConfigError(
+        'GOOGLE_CHAT_WEBHOOK_PATH_SECRET に空白や URL 区切り文字（/ ? # \\）は使用できません',
+      );
+    }
+  }
+
+  const rawGoogleChatBodyToken = (merged.GOOGLE_CHAT_WEBHOOK_BODY_TOKEN ?? '').trim();
+  const googleChatWebhookBodyToken = rawGoogleChatBodyToken.length > 0 ? rawGoogleChatBodyToken : undefined;
+  const googleChatDebounceMs = parseNonNegInt(
+    merged.GOOGLE_CHAT_DEBOUNCE_MS,
+    1_800_000,
+    'GOOGLE_CHAT_DEBOUNCE_MS',
+  );
+  const googleChatMaxWaitMs = parseNonNegInt(
+    merged.GOOGLE_CHAT_MAX_WAIT_MS,
+    7_200_000,
+    'GOOGLE_CHAT_MAX_WAIT_MS',
+  );
+
+  const rawGoogleChatOrcaUrl = (merged.GOOGLE_CHAT_ORCA_WEBHOOK_URL ?? '').trim();
+  if (rawGoogleChatOrcaUrl) {
+    try {
+      const parsed = new URL(rawGoogleChatOrcaUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('http/https 以外');
+      }
+    } catch {
+      throw new ConfigError('GOOGLE_CHAT_ORCA_WEBHOOK_URL が有効な http(s) URL ではありません');
+    }
+  }
+  const googleChatOrcaWebhookUrl = rawGoogleChatOrcaUrl || orcaWebhookUrl || undefined;
+
+  const rawGoogleChatOrcaSecret = (merged.GOOGLE_CHAT_ORCA_WEBHOOK_SECRET ?? '').trim();
+  if (rawGoogleChatOrcaSecret) {
+    try {
+      decodeWebhookSecret(rawGoogleChatOrcaSecret);
+    } catch {
+      throw new ConfigError(
+        'GOOGLE_CHAT_ORCA_WEBHOOK_SECRET の形式が不正です（whsec_ プレフィックス付きの有効な Base64 文字列を指定してください）',
+      );
+    }
+  }
+  const googleChatOrcaWebhookSecret = rawGoogleChatOrcaSecret || orcaWebhookSecret || undefined;
+
   return {
     host: '127.0.0.1',
     port,
@@ -492,5 +600,16 @@ export function loadBridgeConfig(
     attachmentMaxBytes,
     attachmentRetentionDays,
     attachmentMaxTotalBytes,
+    googleChatWebhook: {
+      enabled: googleChatWebhookEnabled,
+      host: googleChatWebhookHost,
+      port: googleChatWebhookPort,
+      pathSecret: googleChatWebhookPathSecret,
+      ...(googleChatWebhookBodyToken ? { bodyToken: googleChatWebhookBodyToken } : {}),
+      debounceMs: googleChatDebounceMs,
+      maxWaitMs: googleChatMaxWaitMs,
+      ...(googleChatOrcaWebhookUrl ? { orcaWebhookUrl: googleChatOrcaWebhookUrl } : {}),
+      ...(googleChatOrcaWebhookSecret ? { orcaWebhookSecret: googleChatOrcaWebhookSecret } : {}),
+    },
   };
 }

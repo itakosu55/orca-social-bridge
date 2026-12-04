@@ -6,6 +6,7 @@ import {
   SCHEMA_VERSION,
   safeTruncate,
   stripTransientAttachmentUrl,
+  type AnyOrcaWebhookPayload,
   type AttachmentDownloadStatus,
   type OrcaWebhookContextItem,
   type OrcaWebhookMessageItem,
@@ -193,6 +194,12 @@ function parseRetryAfterMs(res: Response): number | undefined {
   return Number.isFinite(sec) && sec >= 0 ? sec * 1000 : undefined;
 }
 
+export interface OrcaWebhookSummaryFields {
+  conversationKey: string;
+  reason: string;
+  messages: readonly unknown[];
+}
+
 /**
  * Orca Webhook へ JSON POST する。
  * - `secret` が設定されている場合は Standard Webhooks 仕様の 3 ヘッダを自動付与する。
@@ -200,8 +207,8 @@ function parseRetryAfterMs(res: Response): number | undefined {
  * - ネットワークエラー / タイムアウト / HTTP 5xx / HTTP 429: 指数バックオフで再試行
  * - その他の HTTP 4xx: 再試行せず破棄（'dropped'）
  */
-export async function postOrcaWebhook(
-  payload: OrcaWebhookPayload,
+export async function postOrcaWebhook<TPayload extends OrcaWebhookSummaryFields = AnyOrcaWebhookPayload>(
+  payload: TPayload,
   deps: WebhookClientDeps,
 ): Promise<WebhookSendResult> {
   const maxAttempts = Math.max(1, deps.maxAttempts ?? 5);
@@ -283,9 +290,11 @@ export async function postOrcaWebhook(
   return 'failed';
 }
 
-export type WebhookDeliverer = (payload: OrcaWebhookPayload) => Promise<WebhookSendResult>;
+export type WebhookDeliverer<TPayload extends OrcaWebhookSummaryFields = OrcaWebhookPayload> = (
+  payload: TPayload,
+) => Promise<WebhookSendResult>;
 
-export function createWebhookDeliverer(opts: {
+export function createWebhookDeliverer<TPayload extends OrcaWebhookSummaryFields = OrcaWebhookPayload>(opts: {
   url: string;
   /** Standard Webhooks 署名シークレット（任意） */
   secret?: string;
@@ -297,7 +306,7 @@ export function createWebhookDeliverer(opts: {
   now?: () => number;
   generateWebhookId?: () => string;
   baseDelayMs?: number;
-}): WebhookDeliverer {
+}): WebhookDeliverer<TPayload> {
   if (opts.url) {
     opts.logger?.registerSecret(opts.url);
   }

@@ -406,6 +406,44 @@ export interface OrcaWebhookPayload {
   timing?: OrcaWebhookTimingMeta;
 }
 
+export interface GoogleChatOrcaWebhookMessageItem {
+  eventId: string;
+  senderName: string;
+  senderEmail: string | null;
+  text: string;
+  sentAt: string;
+  receivedAt: string;
+  jumpUrl: string | null;
+}
+
+export interface GoogleChatOrcaWebhookTimingMeta {
+  firstReceivedAt: string;
+  lastReceivedAt: string;
+  dispatchedAt: string;
+  elapsedMs: number;
+}
+
+/**
+ * Google Chat 外部 Webhook 受信・未返信待機後に Orca `webhook.call` へ配送するトップレベルペイロード。
+ */
+export interface GoogleChatOrcaWebhookPayload {
+  schemaVersion: typeof SCHEMA_VERSION;
+  platform: 'google_chat';
+  scope: string;
+  reason: string;
+  conversationKey: string;
+  space: {
+    id: string;
+    name: string;
+  };
+  threadId: string | null;
+  messages: GoogleChatOrcaWebhookMessageItem[];
+  timing: GoogleChatOrcaWebhookTimingMeta;
+  jumpUrl: string | null;
+}
+
+export type AnyOrcaWebhookPayload = OrcaWebhookPayload | GoogleChatOrcaWebhookPayload;
+
 /**
  * 観測済みサーバー／スペースの集計サマリ（読み取り専用 API・CLI・MCP 用）。
  */

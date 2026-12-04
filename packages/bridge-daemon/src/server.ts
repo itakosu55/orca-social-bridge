@@ -52,6 +52,7 @@ import {
   type FilterConfig,
   type FiltersFileSchema,
   type ForwardReason,
+  type GoogleChatOrcaWebhookPayload,
   type MemberRoleUpdateEvent,
   type NormalizedActivityEvent,
   type NormalizedMessageDeleteEvent,
@@ -74,6 +75,10 @@ import {
 } from '@orca-social-bridge/orca-sink';
 import { AttachmentManager } from './attachment-manager.js';
 import type { BridgeDaemonConfig } from './config.js';
+import {
+  createGoogleChatWebhookServer,
+  type GoogleChatWebhookServerHandle,
+} from './google-chat-webhook-server.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB（REST 50件 + ディレクトリ同期バッチ対応）
 const BRIDGE_VERSION = '0.3.0';
@@ -154,6 +159,9 @@ export interface BridgeServerDeps {
   deliver?: WebhookDeliverer;
   attachmentFetch?: typeof fetch;
   onWebhookPayload?: (payload: OrcaWebhookPayload) => void;
+  googleChatDeliver?: WebhookDeliverer<GoogleChatOrcaWebhookPayload>;
+  googleChatFetch?: typeof fetch;
+  onGoogleChatWebhookPayload?: (payload: GoogleChatOrcaWebhookPayload) => void;
 }
 
 export interface IngestSummary {
@@ -180,6 +188,7 @@ export interface BridgeServerHandle {
   readonly store: SqliteHistoryStore;
   readonly tracker: PendingTracker;
   readonly attachmentManager: AttachmentManager;
+  readonly googleChatWebhook: GoogleChatWebhookServerHandle | null;
   readonly logger: SafeLogger;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
@@ -193,7 +202,14 @@ export interface BridgeServerHandle {
  */
 export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const { config } = deps;
-  const secretRedactions = extractSecretValuesForRedaction(config.orcaWebhookSecret);
+  const gcConfig = config.googleChatWebhook;
+  const secretRedactions = [
+    ...extractSecretValuesForRedaction(config.orcaWebhookSecret),
+    ...(gcConfig?.pathSecret ? [gcConfig.pathSecret] : []),
+    ...(gcConfig?.bodyToken ? [gcConfig.bodyToken] : []),
+    ...(gcConfig?.orcaWebhookUrl ? [gcConfig.orcaWebhookUrl] : []),
+    ...extractSecretValuesForRedaction(gcConfig?.orcaWebhookSecret),
+  ];
   const logger =
     deps.logger ??
     createSafeLogger(
@@ -291,6 +307,26 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       maxAttempts: config.webhookMaxAttempts,
       logger,
     });
+
+  const googleChatWebhook = gcConfig?.enabled
+    ? createGoogleChatWebhookServer({
+        host: gcConfig.host,
+        port: gcConfig.port,
+        pathSecret: gcConfig.pathSecret,
+        bodyToken: gcConfig.bodyToken,
+        debounceMs: gcConfig.debounceMs,
+        maxWaitMs: gcConfig.maxWaitMs,
+        orcaWebhookUrl: gcConfig.orcaWebhookUrl ?? config.orcaWebhookUrl,
+        orcaWebhookSecret: gcConfig.orcaWebhookSecret ?? config.orcaWebhookSecret,
+        dryRun: config.dryRun,
+        webhookMaxAttempts: config.webhookMaxAttempts,
+        clock: deps.clock,
+        logger,
+        deliver: deps.googleChatDeliver,
+        fetch: deps.googleChatFetch,
+        onWebhookPayload: deps.onGoogleChatWebhookPayload,
+      })
+    : null;
 
   let webhookDelivered = 0;
   let webhookFailed = 0;
@@ -1094,6 +1130,14 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         delivered: webhookDelivered,
         failed: webhookFailed,
       },
+      googleChatWebhook: googleChatWebhook
+        ? googleChatWebhook.getStats()
+        : {
+            enabled: false,
+            host: gcConfig?.host ?? '127.0.0.1',
+            port: gcConfig?.port ?? 48732,
+            pendingCount: 0,
+          },
     };
   }
 
@@ -1557,17 +1601,37 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     store,
     tracker,
     attachmentManager,
+    googleChatWebhook,
     logger,
     async start() {
       attachmentManager.start();
       tracker.start();
-      await new Promise<void>((resolveListen, rejectListen) => {
-        server.once('error', rejectListen);
-        server.listen(config.port, '127.0.0.1', () => {
-          server.off('error', rejectListen);
-          resolveListen();
+      try {
+        await new Promise<void>((resolveListen, rejectListen) => {
+          server.once('error', rejectListen);
+          server.listen(config.port, '127.0.0.1', () => {
+            server.off('error', rejectListen);
+            resolveListen();
+          });
         });
-      });
+        if (googleChatWebhook) {
+          await googleChatWebhook.start();
+        }
+      } catch (err) {
+        if (googleChatWebhook) {
+          await googleChatWebhook.stop();
+        }
+        tracker.stop();
+        await tracker.whenIdle();
+        await attachmentManager.stop();
+        server.closeAllConnections?.();
+        if (server.listening) {
+          await new Promise<void>((resolveClose) => {
+            server.close(() => resolveClose());
+          });
+        }
+        throw err;
+      }
       const addr = server.address();
       const boundPort = typeof addr === 'object' && addr ? addr.port : config.port;
       return {
@@ -1577,13 +1641,18 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       };
     },
     async stop() {
+      if (googleChatWebhook) {
+        await googleChatWebhook.stop();
+      }
       tracker.stop();
       await tracker.whenIdle();
       await attachmentManager.stop();
       server.closeAllConnections?.();
-      await new Promise<void>((resolveClose) => {
-        server.close(() => resolveClose());
-      });
+      if (server.listening) {
+        await new Promise<void>((resolveClose) => {
+          server.close(() => resolveClose());
+        });
+      }
       // 終了時に WAL チェックポイントを実施してから SQLite をクリーンに閉じる
       store.close(true);
     },

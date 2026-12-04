@@ -11,6 +11,8 @@ export * from './config.js';
 export * from './server.js';
 export * from './cli-spaces.js';
 export * from './attachment-manager.js';
+export * from './google-chat-pending-queue.js';
+export * from './google-chat-webhook-server.js';
 
 async function main(): Promise<void> {
   const config = loadBridgeConfig();
@@ -36,6 +38,16 @@ async function main(): Promise<void> {
   handle.logger.info(
     `orca-social-bridge ローカルブリッジを起動しました (${info.url}, dryRun=${config.dryRun || !config.orcaWebhookUrl}, webhookSigned=${config.orcaWebhookSecret.length > 0}, unrepliedDelayMs=${config.unrepliedDelayMs}, mentionGuildMode=${config.filter.mentionGuildMode}, allowedGuilds=${config.filter.allowedGuildIds.length}, ignoreBots=${config.filter.ignoreBots})`,
   );
+
+  if (handle.googleChatWebhook && config.googleChatWebhook?.enabled) {
+    const gcStats = handle.googleChatWebhook.getStats();
+    const gcDisplayHost = gcStats.host.includes(':') ? `[${gcStats.host}]` : gcStats.host;
+    const gcUrl = config.googleChatWebhook.orcaWebhookUrl ?? config.orcaWebhookUrl;
+    const gcSecret = config.googleChatWebhook.orcaWebhookSecret ?? config.orcaWebhookSecret;
+    handle.logger.info(
+      `Google Chat 外部 Webhook リスナーを起動しました (http://${gcDisplayHost}:${gcStats.port}, dryRun=${config.dryRun || !gcUrl}, webhookSigned=${gcSecret.length > 0}, bodyTokenConfigured=${Boolean(config.googleChatWebhook.bodyToken)}, debounceMs=${config.googleChatWebhook.debounceMs}, maxWaitMs=${config.googleChatWebhook.maxWaitMs})`,
+    );
+  }
 
   const shutdown = async (signal: string) => {
     handle.logger.info(`${signal} を受信したため安全に停止します...`);
