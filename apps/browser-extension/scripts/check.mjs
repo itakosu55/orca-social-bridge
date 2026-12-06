@@ -85,6 +85,12 @@ const optionsPageLabel = manifest.options_ui?.page ? 'manifest.options_ui.page' 
 const optionsHtmlPath = resolveInsideDist(optionsPageRel, optionsPageLabel);
 verifyHtmlLocalAssets(optionsHtmlPath, 'options HTML');
 
+// Coverage ダッシュボード実在 & ローカルアセット確認
+const coverageHtmlPath = resolveInsideDist('coverage/coverage.html', 'coverage.html');
+verifyHtmlLocalAssets(coverageHtmlPath, 'coverage HTML');
+resolveInsideDist('coverage/coverage.js', 'coverage.js');
+resolveInsideDist('coverage/coverage.css', 'coverage.css');
+
 console.log(
-  `[check:extension] OK: manifest.json (${optionsPageLabel}=${optionsPageRel}, side_panel=${manifest.side_panel.default_path}, sw=${manifest.background.service_worker})`,
+  `[check:extension] OK: manifest.json (${optionsPageLabel}=${optionsPageRel}, side_panel=${manifest.side_panel.default_path}, sw=${manifest.background.service_worker}, coverage=coverage/coverage.html)`,
 );

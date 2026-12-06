@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Orca Social Bridge — Discord 履歴カバレッジ</title>
+  <link rel="stylesheet" href="coverage.css">
+</head>
+<body>
+  <header class="page-header">
+    <div class="header-inner">
+      <div>
+        <h1>Discord 履歴カバレッジ・巡回ダッシュボード</h1>
+        <p id="header-progress-summary" class="header-subtitle">ローカル SQLite に保存された履歴の取得状況</p>
+      </div>
+      <div class="header-actions">
+        <button id="refresh-all-btn" type="button" class="btn btn-primary">更新</button>
+        <button id="open-options-btn" type="button" class="btn btn-secondary">設定を開く</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <div id="coverage-error-banner" class="info-box info-error" role="alert" hidden></div>
+
+    <!-- 全体 KPI カード -->
+    <section class="kpi-grid" aria-label="全体サマリ">
+      <article class="kpi-card">
+        <span class="kpi-label">総サーバー数</span>
+        <strong id="kpi-spaces" class="kpi-value">-</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">対象チャンネル数</span>
+        <strong id="kpi-targets" class="kpi-value">-</strong>
+      </article>
+      <article class="kpi-card kpi-ok">
+        <span class="kpi-label">完了（＋進捗率）</span>
+        <strong id="kpi-complete" class="kpi-value">-</strong>
+      </article>
+      <article class="kpi-card kpi-warn">
+        <span class="kpi-label">遡り中</span>
+        <strong id="kpi-partial" class="kpi-value">-</strong>
+      </article>
+      <article class="kpi-card kpi-danger">
+        <span class="kpi-label">中抜け</span>
+        <strong id="kpi-gapped" class="kpi-value">-</strong>
+      </article>
+      <article class="kpi-card kpi-accent">
+        <span class="kpi-label">未着手</span>
+        <strong id="kpi-unstarted" class="kpi-value">-</strong>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">SQLite 累計メッセージ</span>
+        <strong id="kpi-messages" class="kpi-value">-</strong>
+      </article>
+    </section>
+
+    <!-- 2ペイン構成 -->
+    <section class="workspace-grid" aria-label="サーバー別およびチャンネル別カバレッジ">
+      <!-- 左ペイン: サーバー一覧ボード -->
+      <aside class="pane card" aria-labelledby="spaces-pane-heading">
+        <div class="pane-head">
+          <h2 id="spaces-pane-heading">サーバー一覧</h2>
+          <span id="spaces-count-pill" class="count-pill">0 件</span>
+        </div>
+
+        <div class="toolbar-stack">
+          <label class="sr-only" for="space-search-input">サーバー検索</label>
+          <input id="space-search-input" type="search" class="text-input" placeholder="サーバー名または ID で検索...">
+
+          <div class="toolbar-row">
+            <label class="sr-only" for="space-filter-select">サーバーフィルタ</label>
+            <select id="space-filter-select" class="select-input">
+              <option value="all">すべて（対象外除く）</option>
+              <option value="incomplete">未完了あり</option>
+              <option value="priority">優先のみ</option>
+              <option value="optin">オプトイン許可のみ</option>
+              <option value="include_excluded">対象外も含む</option>
+            </select>
+
+            <label class="sr-only" for="space-sort-select">サーバー並び替え</label>
+            <select id="space-sort-select" class="select-input">
+              <option value="priority_open">優先・未完了多い順</option>
+              <option value="progress">進捗率高い順</option>
+              <option value="messages">メッセージ数順</option>
+              <option value="name">名前順</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="spaces-list" class="spaces-list"></div>
+      </aside>
+
+      <!-- 右ペイン: 選択サーバーのチャンネルツリー -->
+      <section class="pane card" aria-labelledby="channels-pane-heading">
+        <div class="pane-head">
+          <div>
+            <h2 id="channels-pane-heading">チャンネルツリー</h2>
+            <p id="selected-space-subtitle" class="section-desc">左の一覧からサーバーを選択してください</p>
+          </div>
+          <div id="selected-space-progress-badge" class="badge badge-idle">-</div>
+        </div>
+
+        <div class="toolbar-row toolbar-wrap">
+          <label class="sr-only" for="channel-search-input">チャンネル検索</label>
+          <input id="channel-search-input" type="search" class="text-input flex-grow" placeholder="チャンネル名または ID で検索...">
+
+          <label class="sr-only" for="channel-status-filter">ステータスフィルタ</label>
+          <select id="channel-status-filter" class="select-input">
+            <option value="ALL">すべての状態</option>
+            <option value="INCOMPLETE">未完了のみ</option>
+            <option value="complete">完了</option>
+            <option value="gapped">中抜けあり</option>
+            <option value="partial">遡り中</option>
+            <option value="unstarted">未着手</option>
+            <option value="empty">空</option>
+          </select>
+
+          <label class="checkbox-inline">
+            <input id="toggle-non-text" type="checkbox">
+            <span>非テキスト（ボイス等）を表示</span>
+          </label>
+          <label class="checkbox-inline">
+            <input id="toggle-excluded" type="checkbox">
+            <span>対象外を表示</span>
+          </label>
+        </div>
+
+        <div id="channels-tree-container" class="channels-tree-container">
+          <p class="empty-text">サーバーを選択するとチャンネルごとの取得状況が表示されます。</p>
+        </div>
+
+        <details id="inaccessible-section" class="inaccessible-section" hidden>
+          <summary id="inaccessible-summary" class="inaccessible-summary">閲覧不可候補 (0 件)</summary>
+          <div id="inaccessible-list" class="channels-tree-container"></div>
+        </details>
+      </section>
+    </section>
+  </main>
+
+  <script type="module" src="coverage.js"></script>
+</body>
+</html>

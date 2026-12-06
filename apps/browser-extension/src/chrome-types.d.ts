@@ -73,7 +73,7 @@ declare const chrome: {
       url?: string | string[];
     }): Promise<chrome.tabs.Tab[]>;
     create(createProperties: { url?: string; active?: boolean; windowId?: number }): Promise<chrome.tabs.Tab>;
-    update(tabId: number, updateProperties: { active?: boolean }): Promise<chrome.tabs.Tab>;
+    update(tabId: number, updateProperties: { active?: boolean; url?: string }): Promise<chrome.tabs.Tab>;
     onRemoved: { addListener(cb: (tabId: number) => void): void };
     onUpdated: { addListener(cb: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void): void };
   };

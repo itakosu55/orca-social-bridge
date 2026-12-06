@@ -139,6 +139,7 @@ export class AttachmentManager {
     downloaded: 0,
     skippedScope: 0,
     skippedTooLarge: 0,
+    skippedExpired: 0,
     failed: 0,
     pruned: 0,
   };
@@ -254,6 +255,27 @@ export class AttachmentManager {
 
         if (!this.enabled) {
           continue;
+        }
+
+        if (this.retentionDays > 0) {
+          const msgIso = ev.message.timestamp ?? ev.message.capturedAt;
+          const msgMs = msgIso ? Date.parse(msgIso) : Number.NaN;
+          const cutoffMs = this.now() - this.retentionDays * 24 * 60 * 60 * 1000;
+          if (Number.isFinite(msgMs) && msgMs < cutoffMs) {
+            this.store.updateAttachmentDownloadState({
+              platform: ev.platform,
+              conversationKey: ev.conversationKey,
+              messageId: ev.message.id,
+              attachmentId: att.id,
+              filename: att.filename,
+              contentType: att.contentType,
+              declaredSize: att.size,
+              downloadStatus: 'skipped_expired',
+              localPath: null,
+            });
+            this.stats.skippedExpired += 1;
+            continue;
+          }
         }
 
         if (this.maxBytes > 0 && att.size !== null && att.size > this.maxBytes) {

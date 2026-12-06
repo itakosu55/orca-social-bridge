@@ -1,13 +1,29 @@
-// Side Panel UI ロジック（ダッシュボード + ログ・診断 2タブ構成）
+// Side Panel UI ロジック（ダッシュボード + 履歴巡回 + ログ・診断 3タブ構成）
 // 規約: 生の HTML 文字列代入は一切使用せず、document.createElement + textContent のみで安全に描画する。
 
-import type { AttachmentMeta, SafeRoleDirectoryItem } from '@orca-social-bridge/core';
 import type {
-  DiscordCapturedMessage,
-  PassiveCdpSnapshot,
-  SocketMeta,
+  AttachmentMeta,
+  ChannelCoverageReport,
+  ChannelCoverageStatus,
+  CoverageChannelItem,
+  CoverageSummaryResult,
+  CrawlPolicy,
+  SafeRoleDirectoryItem,
+  SpaceCoverageResult,
+} from '@orca-social-bridge/core';
+import {
+  parseDiscordChannelRouteUrl,
+  type DiscordCapturedMessage,
+  type PassiveCdpSnapshot,
+  type SocketMeta,
 } from '@orca-social-bridge/adapter-discord-cdp';
 import type { BridgeDeliveryStats, BridgeHealthStats } from '@orca-social-bridge/extension-core';
+import {
+  computeCoverageTimelineSegments,
+  formatCoverageStatusLabel,
+  formatShortDateTime,
+  sortCrawlQueueChannels,
+} from '../shared/coverage-helpers.js';
 import { openOptionsPageWithFallback } from './open-options.js';
 
 interface SafeBridgeSettingsView {
@@ -65,12 +81,40 @@ export interface SocialAppCardModel {
 }
 
 const statusBadgeEl = document.getElementById('status-badge') as HTMLElement;
+const headerOpenCoverageBtn = document.getElementById('header-open-coverage-btn') as HTMLButtonElement;
 const openOptionsBtn = document.getElementById('open-options-btn') as HTMLButtonElement;
 const sidepanelErrorBannerEl = document.getElementById('sidepanel-error-banner') as HTMLElement;
 const tabBtnDashboard = document.getElementById('tab-btn-dashboard') as HTMLButtonElement;
+const tabBtnCrawl = document.getElementById('tab-btn-crawl') as HTMLButtonElement;
 const tabBtnLogs = document.getElementById('tab-btn-logs') as HTMLButtonElement;
 const panelDashboard = document.getElementById('panel-dashboard') as HTMLElement;
+const panelCrawl = document.getElementById('panel-crawl') as HTMLElement;
 const panelLogs = document.getElementById('panel-logs') as HTMLElement;
+
+const openCoverageBtn = document.getElementById('open-coverage-btn') as HTMLButtonElement;
+const crawlCurrentStatusBadgeEl = document.getElementById('crawl-current-status-badge') as HTMLElement;
+const crawlCurrentChannelNameEl = document.getElementById('crawl-current-channel-name') as HTMLElement;
+const crawlCompleteBannerEl = document.getElementById('crawl-complete-banner') as HTMLElement;
+const crawlCurrentTimelineEl = document.getElementById('crawl-current-timeline') as HTMLElement;
+const crawlAxisStartEl = document.getElementById('crawl-axis-start') as HTMLElement;
+const crawlAxisEndEl = document.getElementById('crawl-axis-end') as HTMLElement;
+const crawlCurrentStatsEl = document.getElementById('crawl-current-stats') as HTMLElement;
+const crawlJumpOldestBtn = document.getElementById('crawl-jump-oldest-btn') as HTMLButtonElement;
+const crawlJumpGapBtn = document.getElementById('crawl-jump-gap-btn') as HTMLButtonElement;
+const crawlToggleExcludeBtn = document.getElementById('crawl-toggle-exclude-btn') as HTMLButtonElement;
+const crawlCacheHintEl = document.getElementById('crawl-cache-hint') as HTMLElement;
+const crawlSpaceRefreshBtn = document.getElementById('crawl-space-refresh-btn') as HTMLButtonElement;
+const crawlSpaceSelectEl = document.getElementById('crawl-space-select') as HTMLSelectElement;
+const crawlSpaceProgressFillEl = document.getElementById('crawl-space-progress-fill') as HTMLElement;
+const crawlSpaceProgressTextEl = document.getElementById('crawl-space-progress-text') as HTMLElement;
+const crawlNextIncompleteBtn = document.getElementById('crawl-next-incomplete-btn') as HTMLButtonElement;
+const crawlQueueListEl = document.getElementById('crawl-queue-list') as HTMLElement;
+const crawlInaccessibleDetailsEl = document.getElementById('crawl-inaccessible-details') as HTMLDetailsElement;
+const crawlInaccessibleSummaryEl = document.getElementById('crawl-inaccessible-summary') as HTMLElement;
+const crawlInaccessibleListEl = document.getElementById('crawl-inaccessible-list') as HTMLElement;
+const crawlExcludedDetailsEl = document.getElementById('crawl-excluded-details') as HTMLDetailsElement;
+const crawlExcludedSummaryEl = document.getElementById('crawl-excluded-summary') as HTMLElement;
+const crawlExcludedListEl = document.getElementById('crawl-excluded-list') as HTMLElement;
 
 const refreshHealthBtn = document.getElementById('refresh-health-btn') as HTMLButtonElement;
 const stageExtBadgeEl = document.getElementById('stage-ext-badge') as HTMLElement;
@@ -98,6 +142,14 @@ let currentBridgeStats: BridgeDeliveryStats | null = null;
 let currentDaemonStats: BridgeHealthStats | null = null;
 let currentTabs: CandidateTab[] = [];
 let selectedTabIdValue = '';
+
+let activeTabName: 'dashboard' | 'crawl' | 'logs' = 'dashboard';
+let currentChannelReport: ChannelCoverageReport | null = null;
+let currentCoverageSummary: CoverageSummaryResult | null = null;
+let currentSpaceCoverage: SpaceCoverageResult | null = null;
+let selectedCrawlSpaceId = '';
+let lastRouteChannelId = '';
+let crawlRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Discord カード DOM 参照（タブ一覧・入力状態を維持しつつ高速更新するため初回構築後に参照保持）
 interface DiscordCardDom {
@@ -143,15 +195,368 @@ async function openOptionsPage(): Promise<void> {
   }
 }
 
-function setActiveTab(tab: 'dashboard' | 'logs'): void {
+function setActiveTab(tab: 'dashboard' | 'crawl' | 'logs'): void {
+  activeTabName = tab;
   const isDashboard = tab === 'dashboard';
+  const isCrawl = tab === 'crawl';
+  const isLogs = tab === 'logs';
+
   tabBtnDashboard.classList.toggle('is-active', isDashboard);
   tabBtnDashboard.setAttribute('aria-selected', isDashboard ? 'true' : 'false');
   panelDashboard.hidden = !isDashboard;
 
-  tabBtnLogs.classList.toggle('is-active', !isDashboard);
-  tabBtnLogs.setAttribute('aria-selected', !isDashboard ? 'true' : 'false');
-  panelLogs.hidden = isDashboard;
+  tabBtnCrawl.classList.toggle('is-active', isCrawl);
+  tabBtnCrawl.setAttribute('aria-selected', isCrawl ? 'true' : 'false');
+  panelCrawl.hidden = !isCrawl;
+
+  tabBtnLogs.classList.toggle('is-active', isLogs);
+  tabBtnLogs.setAttribute('aria-selected', isLogs ? 'true' : 'false');
+  panelLogs.hidden = !isLogs;
+
+  if (isCrawl) {
+    void refreshCrawlData();
+  }
+}
+
+async function openCoveragePage(): Promise<void> {
+  try {
+    const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
+      type: 'OPEN_COVERAGE_PAGE',
+    });
+    if (!res?.ok && res?.error) {
+      showSidepanelError(res.error);
+    } else {
+      clearSidepanelError();
+    }
+  } catch (err) {
+    showSidepanelError(`全体カバレッジ画面を開けませんでした (${err instanceof Error ? err.message : String(err)})`);
+  }
+}
+
+async function navigateAttachedTabTo(url: string | null | undefined): Promise<void> {
+  if (!url) return;
+  const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
+    type: 'NAVIGATE_ATTACHED_TAB',
+    url,
+    allowNewTab: false,
+  });
+  if (!res?.ok && res?.error) {
+    showSidepanelError(res.error);
+  } else {
+    clearSidepanelError();
+  }
+}
+
+function setCoverageStatusBadge(el: HTMLElement, status: ChannelCoverageStatus | undefined): void {
+  el.className = 'badge';
+  el.classList.add(`badge-${status ?? 'unstarted'}`);
+  el.textContent = formatCoverageStatusLabel(status);
+}
+
+function getActiveRouteChannelInfo(): {
+  spaceId: string | null;
+  channelId: string | null;
+} {
+  const attachedUrl = currentState?.attachedTab?.url;
+  if (!attachedUrl) return { spaceId: null, channelId: null };
+  const route = parseDiscordChannelRouteUrl(attachedUrl);
+  if (!route) return { spaceId: null, channelId: null };
+  return {
+    spaceId: route.scope === 'dm' ? '@me' : route.guildId,
+    channelId: route.threadId ?? route.channelId,
+  };
+}
+
+function renderTimelineInto(
+  container: HTMLElement,
+  report: {
+    createdAt?: string | null;
+    earliestMessageAt?: string | null;
+    coverageIntervals: ChannelCoverageReport['coverageIntervals'];
+    possibleGaps: ChannelCoverageReport['possibleGaps'];
+  } | null,
+): void {
+  container.replaceChildren();
+  if (!report) return;
+  const segs = computeCoverageTimelineSegments({
+    createdAt: report.createdAt,
+    earliestMessageAt: report.earliestMessageAt,
+    coverageIntervals: report.coverageIntervals,
+    possibleGaps: report.possibleGaps,
+  });
+  for (const seg of segs) {
+    const bar = document.createElement('div');
+    bar.className = seg.kind === 'captured' ? 'timeline-seg-captured' : 'timeline-seg-gap';
+    bar.style.left = `${seg.leftPct.toFixed(2)}%`;
+    bar.style.width = `${seg.widthPct.toFixed(2)}%`;
+    bar.title = seg.title;
+    container.appendChild(bar);
+  }
+}
+
+function renderCurrentChannelHud(): void {
+  const routeInfo = getActiveRouteChannelInfo();
+  const report = currentChannelReport;
+
+  if (!routeInfo.channelId || !report) {
+    setCoverageStatusBadge(crawlCurrentStatusBadgeEl, 'unstarted');
+    crawlCurrentStatusBadgeEl.textContent = '未選択';
+    crawlCurrentChannelNameEl.textContent = currentState?.status === 'attached'
+      ? 'Discord のチャンネルまたは DM を開いてください'
+      : '監視中の Discord タブが未アタッチです';
+    crawlCompleteBannerEl.hidden = true;
+    crawlCurrentTimelineEl.replaceChildren();
+    crawlAxisStartEl.textContent = '-';
+    crawlAxisEndEl.textContent = '現在';
+    renderStatItems(crawlCurrentStatsEl, []);
+    crawlJumpOldestBtn.disabled = true;
+    crawlJumpGapBtn.disabled = true;
+    crawlToggleExcludeBtn.disabled = true;
+    crawlCacheHintEl.hidden = true;
+    return;
+  }
+
+  const chName = report.channel?.name
+    ? `#${report.channel.name}`
+    : `チャンネル ${report.channel?.id ?? routeInfo.channelId}`;
+  const guildPrefix = report.guild?.name ? `${report.guild.name} / ` : report.scope === 'dm' ? 'DM / ' : '';
+  crawlCurrentChannelNameEl.textContent = `${guildPrefix}${chName}`;
+
+  const status = report.status ?? 'unstarted';
+  setCoverageStatusBadge(crawlCurrentStatusBadgeEl, status);
+  crawlCompleteBannerEl.hidden = status !== 'complete';
+
+  renderTimelineInto(crawlCurrentTimelineEl, report);
+  crawlAxisStartEl.textContent = `作成: ${formatShortDateTime(report.createdAt)}`;
+  crawlAxisEndEl.textContent = '現在';
+
+  renderStatItems(crawlCurrentStatsEl, [
+    { label: '保存メッセージ数', value: String(report.messageCount) },
+    { label: '先頭到達', value: report.reachedBeginning ? '到達済' : '未到達' },
+    { label: '最古取得日時', value: formatShortDateTime(report.earliestMessageAt) },
+    { label: '最新取得日時', value: formatShortDateTime(report.latestMessageAt) },
+  ]);
+
+  crawlJumpOldestBtn.disabled = !report.oldestJumpUrl;
+  crawlJumpGapBtn.disabled = !report.firstGapJumpUrl;
+  crawlToggleExcludeBtn.disabled = false;
+  const isExcluded = report.crawlPolicy === 'excluded';
+  crawlToggleExcludeBtn.textContent = isExcluded ? '対象に戻す' : '対象外にする';
+
+  crawlCacheHintEl.hidden = status !== 'unstarted';
+}
+
+function renderSpaceQueueList(
+  listEl: HTMLElement,
+  items: CoverageChannelItem[],
+  activeChannelId: string | null,
+  emptyText: string,
+): void {
+  listEl.replaceChildren();
+  if (items.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'empty-text';
+    li.textContent = emptyText;
+    listEl.appendChild(li);
+    return;
+  }
+
+  for (const ch of items) {
+    const li = document.createElement('li');
+    li.className = 'crawl-queue-item';
+    if (activeChannelId && ch.channelId === activeChannelId) {
+      li.classList.add('is-current');
+    }
+
+    const linkBtn = document.createElement('button');
+    linkBtn.type = 'button';
+    linkBtn.className = 'crawl-queue-link';
+    linkBtn.disabled = !ch.channelJumpUrl;
+
+    const badge = document.createElement('span');
+    setCoverageStatusBadge(badge, ch.status);
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'crawl-queue-name';
+    nameSpan.textContent = ch.name ? `#${ch.name}` : ch.channelId;
+
+    const metaSpan = document.createElement('span');
+    metaSpan.className = 'crawl-queue-meta';
+    metaSpan.textContent = `${ch.messageCount}件`;
+
+    linkBtn.append(badge, nameSpan, metaSpan);
+    linkBtn.addEventListener('click', () => {
+      void navigateAttachedTabTo(ch.channelJumpUrl);
+    });
+
+    const policyBtn = document.createElement('button');
+    policyBtn.type = 'button';
+    policyBtn.className = 'btn btn-secondary btn-compact';
+    const nextPolicy: CrawlPolicy = ch.crawlPolicy === 'excluded' ? 'default' : 'excluded';
+    policyBtn.textContent = ch.crawlPolicy === 'excluded' ? '戻す' : '除外';
+    policyBtn.addEventListener('click', () => {
+      void updatePolicyAndRefresh('conversation', ch.conversationKey, nextPolicy);
+    });
+
+    li.append(linkBtn, policyBtn);
+    listEl.appendChild(li);
+  }
+}
+
+function renderCrawlSpaceQueue(): void {
+  const spaces = currentCoverageSummary?.spaces ?? [];
+  const prevValue = selectedCrawlSpaceId || crawlSpaceSelectEl.value;
+  crawlSpaceSelectEl.replaceChildren();
+
+  if (spaces.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '観測済みサーバーがありません';
+    crawlSpaceSelectEl.appendChild(opt);
+  } else {
+    for (const sp of spaces) {
+      const opt = document.createElement('option');
+      opt.value = sp.spaceId;
+      const done = sp.completeCount + sp.emptyCount;
+      const pct = sp.targetChannels > 0 ? Math.round(sp.progressRatio * 100) : 0;
+      opt.textContent = `${sp.name ?? sp.spaceId} (${done}/${sp.targetChannels} · ${pct}%)`;
+      crawlSpaceSelectEl.appendChild(opt);
+    }
+    if (prevValue && spaces.some((s) => s.spaceId === prevValue)) {
+      crawlSpaceSelectEl.value = prevValue;
+      selectedCrawlSpaceId = prevValue;
+    } else {
+      selectedCrawlSpaceId = spaces[0]!.spaceId;
+      crawlSpaceSelectEl.value = selectedCrawlSpaceId;
+    }
+  }
+
+  const spCov = currentSpaceCoverage;
+  if (!spCov) {
+    crawlSpaceProgressFillEl.style.width = '0%';
+    crawlSpaceProgressTextEl.textContent = '0 / 0 (0%)';
+    crawlNextIncompleteBtn.disabled = true;
+    renderSpaceQueueList(crawlQueueListEl, [], null, 'サーバーを選択してください。');
+    crawlInaccessibleDetailsEl.hidden = true;
+    crawlExcludedDetailsEl.hidden = true;
+    return;
+  }
+
+  const doneCount = spCov.summary.completeCount + spCov.summary.emptyCount;
+  const pct = spCov.summary.targetChannels > 0 ? Math.round(spCov.summary.progressRatio * 100) : 0;
+  crawlSpaceProgressFillEl.style.width = `${pct}%`;
+  crawlSpaceProgressTextEl.textContent = `${doneCount} / ${spCov.summary.targetChannels} (${pct}%)`;
+
+  const routeInfo = getActiveRouteChannelInfo();
+  const queueItems = sortCrawlQueueChannels(spCov.channels);
+  const nextCandidate =
+    queueItems.find((ch) => ch.channelId !== routeInfo.channelId && Boolean(ch.channelJumpUrl)) ??
+    queueItems.find((ch) => Boolean(ch.channelJumpUrl)) ??
+    null;
+
+  crawlNextIncompleteBtn.disabled = !nextCandidate;
+  crawlNextIncompleteBtn.dataset.jumpUrl = nextCandidate?.channelJumpUrl ?? '';
+
+  renderSpaceQueueList(crawlQueueListEl, queueItems, routeInfo.channelId, '未完了チャンネルはありません！');
+
+  const inaccessibleItems = spCov.channels.filter(
+    (ch) => ch.inferredReadable === false && ch.status !== 'excluded' && !ch.isNonTextChannel,
+  );
+  crawlInaccessibleDetailsEl.hidden = inaccessibleItems.length === 0;
+  crawlInaccessibleSummaryEl.textContent = `閲覧不可候補を表示 (${inaccessibleItems.length})`;
+  renderSpaceQueueList(crawlInaccessibleListEl, inaccessibleItems, routeInfo.channelId, '');
+
+  const excludedItems = spCov.channels.filter((ch) => ch.status === 'excluded' && !ch.isNonTextChannel);
+  crawlExcludedDetailsEl.hidden = excludedItems.length === 0;
+  crawlExcludedSummaryEl.textContent = `対象外を表示 (${excludedItems.length})`;
+  renderSpaceQueueList(crawlExcludedListEl, excludedItems, routeInfo.channelId, '');
+}
+
+async function updatePolicyAndRefresh(
+  targetType: 'space' | 'conversation',
+  id: string,
+  policy: CrawlPolicy,
+): Promise<void> {
+  const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
+    type: 'UPDATE_COVERAGE_POLICY',
+    targetType,
+    id,
+    policy,
+  });
+  if (!res?.ok && res?.error) {
+    showSidepanelError(res.error);
+    return;
+  }
+  await refreshCrawlData();
+}
+
+async function refreshCrawlData(): Promise<void> {
+  if (!currentBridgeSettings?.enabled || !currentBridgeSettings.hasToken) {
+    renderCurrentChannelHud();
+    renderCrawlSpaceQueue();
+    return;
+  }
+
+  const routeInfo = getActiveRouteChannelInfo();
+  if (!selectedCrawlSpaceId && routeInfo.spaceId) {
+    selectedCrawlSpaceId = routeInfo.spaceId;
+  }
+
+  const [summaryRes, channelRes] = await Promise.all([
+    chrome.runtime.sendMessage<{ ok?: boolean } & Partial<CoverageSummaryResult>>({
+      type: 'GET_COVERAGE_SUMMARY',
+    }),
+    routeInfo.channelId
+      ? chrome.runtime.sendMessage<{ ok?: boolean } & Partial<ChannelCoverageReport>>({
+          type: 'GET_CHANNEL_COVERAGE',
+          channelId: routeInfo.channelId,
+        })
+      : Promise.resolve(null),
+  ]);
+
+  if (summaryRes?.ok && Array.isArray(summaryRes.spaces)) {
+    currentCoverageSummary = summaryRes as unknown as CoverageSummaryResult;
+    if (!selectedCrawlSpaceId || !currentCoverageSummary.spaces.some((s) => s.spaceId === selectedCrawlSpaceId)) {
+      if (routeInfo.spaceId && currentCoverageSummary.spaces.some((s) => s.spaceId === routeInfo.spaceId)) {
+        selectedCrawlSpaceId = routeInfo.spaceId;
+      } else if (currentCoverageSummary.spaces.length > 0) {
+        selectedCrawlSpaceId = currentCoverageSummary.spaces[0]!.spaceId;
+      }
+    }
+  }
+
+  if (channelRes?.ok && channelRes.conversationKey) {
+    currentChannelReport = channelRes as unknown as ChannelCoverageReport;
+  } else {
+    currentChannelReport = null;
+  }
+
+  if (selectedCrawlSpaceId) {
+    const spaceRes = await chrome.runtime.sendMessage<{ ok?: boolean } & Partial<SpaceCoverageResult>>({
+      type: 'GET_SPACE_COVERAGE',
+      spaceId: selectedCrawlSpaceId,
+      includeNonText: false,
+    });
+    if (spaceRes?.ok && Array.isArray(spaceRes.channels)) {
+      currentSpaceCoverage = spaceRes as unknown as SpaceCoverageResult;
+    }
+  } else {
+    currentSpaceCoverage = null;
+  }
+
+  renderCurrentChannelHud();
+  renderCrawlSpaceQueue();
+}
+
+function scheduleCrawlRefresh(): void {
+  if (activeTabName !== 'crawl') return;
+  if (crawlRefreshTimer) {
+    clearTimeout(crawlRefreshTimer);
+  }
+  crawlRefreshTimer = setTimeout(() => {
+    crawlRefreshTimer = null;
+    void refreshCrawlData();
+  }, 400);
 }
 
 function formatTime(iso: string | null | undefined): string {
@@ -882,6 +1287,15 @@ function applyEnvelope(envelope: RuntimeEnvelopeResponse): void {
 
   renderPipelineHealth();
   renderAppCards();
+
+  const routeInfo = getActiveRouteChannelInfo();
+  if ((routeInfo.channelId ?? '') !== lastRouteChannelId) {
+    lastRouteChannelId = routeInfo.channelId ?? '';
+    if (routeInfo.spaceId) {
+      selectedCrawlSpaceId = routeInfo.spaceId;
+    }
+    scheduleCrawlRefresh();
+  }
 }
 
 function connectLivePort(): void {
@@ -890,6 +1304,8 @@ function connectLivePort(): void {
     const msg = rawMsg as RuntimeEnvelopeResponse & { type?: string };
     if (msg?.type === 'STATE_UPDATED') {
       applyEnvelope(msg);
+    } else if (msg?.type === 'COVERAGE_UPDATED') {
+      scheduleCrawlRefresh();
     }
   });
   port.onDisconnect.addListener(() => {
@@ -905,6 +1321,12 @@ function connectLivePort(): void {
 
 // --- イベントハンドラ ---
 
+headerOpenCoverageBtn.addEventListener('click', () => {
+  void openCoveragePage();
+});
+openCoverageBtn.addEventListener('click', () => {
+  void openCoveragePage();
+});
 openOptionsBtn.addEventListener('click', () => {
   void openOptionsPage();
 });
@@ -912,7 +1334,31 @@ pipelineOpenOptionsBtn.addEventListener('click', () => {
   void openOptionsPage();
 });
 tabBtnDashboard.addEventListener('click', () => setActiveTab('dashboard'));
+tabBtnCrawl.addEventListener('click', () => setActiveTab('crawl'));
 tabBtnLogs.addEventListener('click', () => setActiveTab('logs'));
+
+crawlSpaceRefreshBtn.addEventListener('click', () => {
+  void refreshCrawlData();
+});
+crawlSpaceSelectEl.addEventListener('change', () => {
+  selectedCrawlSpaceId = crawlSpaceSelectEl.value;
+  void refreshCrawlData();
+});
+crawlJumpOldestBtn.addEventListener('click', () => {
+  void navigateAttachedTabTo(currentChannelReport?.oldestJumpUrl);
+});
+crawlJumpGapBtn.addEventListener('click', () => {
+  void navigateAttachedTabTo(currentChannelReport?.firstGapJumpUrl);
+});
+crawlToggleExcludeBtn.addEventListener('click', () => {
+  if (!currentChannelReport) return;
+  const nextPolicy: CrawlPolicy = currentChannelReport.crawlPolicy === 'excluded' ? 'default' : 'excluded';
+  void updatePolicyAndRefresh('conversation', currentChannelReport.conversationKey, nextPolicy);
+});
+crawlNextIncompleteBtn.addEventListener('click', () => {
+  const url = crawlNextIncompleteBtn.dataset.jumpUrl;
+  void navigateAttachedTabTo(url);
+});
 refreshHealthBtn.addEventListener('click', () => {
   void refreshBridgeHealth();
 });

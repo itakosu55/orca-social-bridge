@@ -581,9 +581,14 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
       headers: { Authorization: `Bearer ${bridgeToken}` },
     });
     expect(covRes.status).toBe(200);
-    const covJson = (await covRes.json()) as { reachedBeginning: boolean; coverageIntervals: unknown[] };
+    const covJson = (await covRes.json()) as {
+      reachedBeginning: boolean;
+      coverageIntervals: unknown[];
+      status?: string;
+    };
     expect(covJson.reachedBeginning).toBe(true);
     expect(covJson.coverageIntervals).toHaveLength(1);
+    expect(covJson.status).toBe('complete');
 
     // 4) SQLite 生ファイル・WAL にトークンやシークレットが 1 バイトも混入していないこと
     const dbBytes = readFileSync(dbFile).toString('latin1');
@@ -593,5 +598,149 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
     expect(combined).not.toContain(bridgeToken);
     expect(combined).not.toContain(webhookSecret);
     expect(combined).not.toContain('secret-hook-path');
+  });
+
+  it('/v1/coverage/summary, /v1/coverage/space, PATCH /v1/coverage/policy の認証・正常系・異常系を検証すること', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osb-cov-api-'));
+    tempDirs.push(dir);
+
+    const token = 'cov-api-token-123';
+    const config = loadBridgeConfig(
+      {
+        HOST: '127.0.0.1',
+        PORT: '0',
+        BRIDGE_TOKEN: token,
+        DRY_RUN: '1',
+        DB_FILE: join(dir, 'bridge.sqlite'),
+      },
+      { envFile: '__nonexistent__.env' },
+    );
+
+    const bridge = createBridgeServer({ config });
+    handles.push(bridge);
+    const { url } = await bridge.start();
+
+    // 事前データ投入
+    const guildId = '100000000000000077';
+    const chId = '200000000000000077';
+    const dmId = '200000000000000078';
+    const ingestRes = await fetch(`${url}/v1/events`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        directory: {
+          platform: 'discord',
+          source: 'browser-cdp',
+          spaces: [{ id: guildId, name: 'API 検証サーバー' }],
+          channels: [
+            {
+              id: chId,
+              guildId,
+              scope: 'guild',
+              name: 'api-ch',
+              parentId: null,
+              channelType: 0,
+              position: 1,
+              lastMessageId: '1310000000000000701',
+              inferredReadable: true,
+            },
+            {
+              id: dmId,
+              guildId: null,
+              scope: 'dm',
+              name: 'Bob DM',
+              parentId: null,
+              channelType: 1,
+              lastMessageId: null,
+              inferredReadable: true,
+            },
+          ],
+        },
+      }),
+    });
+    expect(ingestRes.status).toBe(202);
+
+    // 認証なしは 401
+    expect((await fetch(`${url}/v1/coverage/summary`)).status).toBe(401);
+    expect((await fetch(`${url}/v1/coverage/space?spaceId=${guildId}`)).status).toBe(401);
+    expect((await fetch(`${url}/v1/coverage/policy`, { method: 'PATCH' })).status).toBe(401);
+
+    // 正常系: summary
+    const sumRes = await fetch(`${url}/v1/coverage/summary`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(sumRes.status).toBe(200);
+    const sumJson = (await sumRes.json()) as {
+      ok: boolean;
+      totals: { spaceCount: number; unstartedCount: number; emptyCount: number };
+      spaces: Array<{ spaceId: string; isDmSpace: boolean }>;
+    };
+    expect(sumJson.ok).toBe(true);
+    expect(sumJson.totals.spaceCount).toBe(2);
+    expect(sumJson.totals.unstartedCount).toBe(1);
+    expect(sumJson.totals.emptyCount).toBe(1);
+    expect(sumJson.spaces.some((s) => s.spaceId === '@me' && s.isDmSpace)).toBe(true);
+
+    // 異常系: spaceId 欠落 / 不正 status
+    expect(
+      (await fetch(`${url}/v1/coverage/space`, { headers: { Authorization: `Bearer ${token}` } })).status,
+    ).toBe(400);
+    expect(
+      (
+        await fetch(`${url}/v1/coverage/space?spaceId=${guildId}&status=bogus`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+      ).status,
+    ).toBe(400);
+
+    // 正常系: space (@me & guild)
+    const spaceRes = await fetch(`${url}/v1/coverage/space?spaceId=${guildId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(spaceRes.status).toBe(200);
+    const spaceJson = (await spaceRes.json()) as {
+      ok: boolean;
+      channels: Array<{ channelId: string; status: string }>;
+    };
+    expect(spaceJson.ok).toBe(true);
+    expect(spaceJson.channels[0]).toMatchObject({ channelId: chId, status: 'unstarted' });
+
+    // 異常系: PATCH /v1/coverage/policy バリデーション & 404
+    const badPatch = await fetch(`${url}/v1/coverage/policy`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ targetType: 'invalid', id: guildId, policy: 'priority' }),
+    });
+    expect(badPatch.status).toBe(400);
+
+    const notFoundPatch = await fetch(`${url}/v1/coverage/policy`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ targetType: 'conversation', id: 'discord:channel:missing', policy: 'excluded' }),
+    });
+    expect(notFoundPatch.status).toBe(404);
+
+    // 正常系: PATCH /v1/coverage/policy (space + conversation)
+    const patchSpace = await fetch(`${url}/v1/coverage/policy`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ targetType: 'space', id: guildId, policy: 'priority' }),
+    });
+    expect(patchSpace.status).toBe(200);
+
+    const patchConv = await fetch(`${url}/v1/coverage/policy`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ targetType: 'conversation', id: chId, policy: 'excluded' }),
+    });
+    expect(patchConv.status).toBe(200);
+
+    const afterSpace = (await (
+      await fetch(`${url}/v1/coverage/space?spaceId=${guildId}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { crawlPolicy: string; channels: Array<{ channelId: string; status: string }> };
+    expect(afterSpace.crawlPolicy).toBe('priority');
+    expect(afterSpace.channels[0]?.status).toBe('excluded');
   });
 });

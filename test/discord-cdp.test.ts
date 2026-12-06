@@ -4,6 +4,7 @@ import { constants as zlibConstants, createDeflate, deflateSync, zstdCompressSyn
 import { describe, expect, it, vi } from 'vitest';
 import type { IngestBatchPayload, NormalizedMessageEvent } from '@orca-social-bridge/core';
 import {
+  extractChannelMetadataFromRestBody,
   extractFromGatewayPayload,
   extractMessagesFromRestBody,
   hasZlibHeader,
@@ -624,5 +625,328 @@ describe('discord-cdp: READY selfUserId・mentionsSelf・転送・添付メタ�
     expect(JSON.stringify(batches)).not.toContain('DISCORD_SECRET_SESSION_DO_NOT_STORE');
 
     producer.close();
+  });
+});
+
+describe('discord-cdp: チャンネルメタ拡充・閲覧権限非 PII 推定・403 ヒント', () => {
+  it('READY / THREAD_CREATE / REST メタから channelType, position, lastMessageId(明示null vs 省略), isArchived を抽出すること', () => {
+    const extracted = extractFromGatewayPayload({
+      op: 0,
+      t: 'READY',
+      s: 1,
+      d: {
+        user: { id: 'self-1' },
+        guilds: [
+          {
+            id: '100000000000000001',
+            properties: { name: 'メタ検証サーバー', owner_id: 'self-1' },
+            channels: [
+              { id: '200000000000000001', type: 4, name: 'カテゴリ', position: 0 },
+              {
+                id: '200000000000000002',
+                type: 0,
+                name: 'general',
+                parent_id: '200000000000000001',
+                position: 1,
+                last_message_id: '300000000000000001',
+              },
+              {
+                id: '200000000000000003',
+                type: 0,
+                name: 'empty-ch',
+                position: 2,
+                last_message_id: null,
+              },
+            ],
+            threads: [
+              {
+                id: '200000000000000004',
+                type: 11,
+                name: 'old-thread',
+                parent_id: '200000000000000002',
+                thread_metadata: { archived: true },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const cat = extracted.channels.find((c) => c.id === '200000000000000001');
+    const gen = extracted.channels.find((c) => c.id === '200000000000000002');
+    const emp = extracted.channels.find((c) => c.id === '200000000000000003');
+    const th = extracted.channels.find((c) => c.id === '200000000000000004');
+
+    expect(cat?.channelType).toBe(4);
+    expect('lastMessageId' in (cat ?? {})).toBe(false);
+    expect(gen).toMatchObject({
+      channelType: 0,
+      position: 1,
+      lastMessageId: '300000000000000001',
+      inferredReadable: true,
+    });
+    expect(emp).toMatchObject({
+      channelType: 0,
+      position: 2,
+      lastMessageId: null,
+      inferredReadable: true,
+    });
+    expect('lastMessageId' in (emp ?? {})).toBe(true);
+    expect(th).toMatchObject({
+      channelType: 11,
+      isArchived: true,
+      parentId: '200000000000000002',
+      inferredReadable: true,
+    });
+
+    const restMeta = extractChannelMetadataFromRestBody(
+      JSON.stringify([
+        { id: '200000000000000005', type: 2, name: 'Voice', position: 3, last_message_id: null },
+      ]),
+      { kind: 'guild_channels', guildIdFromUrl: '100000000000000001' },
+    );
+    expect(restMeta.channels[0]).toMatchObject({
+      id: '200000000000000005',
+      channelType: 2,
+      position: 3,
+      lastMessageId: null,
+    });
+  });
+
+  it('権限オーバーライト計算（owner / admin / @everyone deny + role allow / self overwrite / 不明時 null）と第三者 PII 非保持を検証すること', () => {
+    const guildId = '100000000000000010';
+    const selfId = '900000000000000001';
+    const thirdPartyUserId = '999999999999999999';
+    const roleMember = '800000000000000001';
+    const roleAdmin = '800000000000000002';
+
+    const VIEW_AND_HIST = (1n << 10n) | (1n << 16n);
+    const VIEW_ONLY = 1n << 10n;
+    const ADMIN = 1n << 3n;
+
+    // 1) 非オーナー: @everyone で VIEW+HIST 付与、ch-denied は @everyone deny だが自ロール無しで false、ch-role-allow は自ロールで true、ch-no-hist は READ_MESSAGE_HISTORY 欠落で false
+    const extracted = extractFromGatewayPayload({
+      op: 0,
+      t: 'READY',
+      s: 1,
+      d: {
+        user: { id: selfId },
+        guilds: [
+          {
+            id: guildId,
+            owner_id: '777777777777777777',
+            roles: [
+              { id: guildId, name: '@everyone', permissions: VIEW_AND_HIST.toString() },
+              { id: roleMember, name: 'Member', permissions: '0' },
+              { id: roleAdmin, name: 'Admin', permissions: ADMIN.toString() },
+            ],
+            channels: [
+              {
+                id: '300000000000000001',
+                type: 0,
+                name: 'public',
+                permission_overwrites: [
+                  { id: thirdPartyUserId, type: 1, allow: VIEW_AND_HIST.toString(), deny: '0' },
+                ],
+              },
+              {
+                id: '300000000000000002',
+                type: 0,
+                name: 'secret-no-role',
+                permission_overwrites: [
+                  { id: guildId, type: 0, allow: '0', deny: VIEW_AND_HIST.toString() },
+                  { id: roleAdmin, type: 0, allow: VIEW_AND_HIST.toString(), deny: '0' },
+                ],
+              },
+              {
+                id: '300000000000000003',
+                type: 0,
+                name: 'member-only',
+                permission_overwrites: [
+                  { id: guildId, type: 0, allow: '0', deny: VIEW_AND_HIST.toString() },
+                  { id: roleMember, type: 0, allow: VIEW_AND_HIST.toString(), deny: '0' },
+                ],
+              },
+              {
+                id: '300000000000000004',
+                type: 0,
+                name: 'view-no-history',
+                permission_overwrites: [
+                  { id: guildId, type: 0, allow: '0', deny: VIEW_AND_HIST.toString() },
+                  { id: roleMember, type: 0, allow: VIEW_ONLY.toString(), deny: '0' },
+                ],
+              },
+              {
+                id: '300000000000000005',
+                type: 0,
+                name: 'self-override-allow',
+                permission_overwrites: [
+                  { id: guildId, type: 0, allow: '0', deny: VIEW_AND_HIST.toString() },
+                  { id: selfId, type: 1, allow: VIEW_AND_HIST.toString(), deny: '0' },
+                ],
+              },
+            ],
+          },
+        ],
+        merged_members: [[{ user_id: selfId, roles: [roleMember] }]],
+      },
+    });
+
+    expect(extracted.channels.find((c) => c.id === '300000000000000001')?.inferredReadable).toBe(true);
+    expect(extracted.channels.find((c) => c.id === '300000000000000002')?.inferredReadable).toBe(false);
+    expect(extracted.channels.find((c) => c.id === '300000000000000003')?.inferredReadable).toBe(true);
+    expect(extracted.channels.find((c) => c.id === '300000000000000004')?.inferredReadable).toBe(false);
+    expect(extracted.channels.find((c) => c.id === '300000000000000005')?.inferredReadable).toBe(true);
+
+    // 第三者の permission_overwrites (userId) や overwrite 生データが絶対に結果に含まれないこと
+    const dumped = JSON.stringify(extracted);
+    expect(dumped).not.toContain(thirdPartyUserId);
+    expect(dumped).not.toContain('permission_overwrites');
+
+    // 2) selfRoles 未確定・roles 欠如時はフェイルセーフで undefined/null（false に誤判定しない）
+    const unknownExt = extractFromGatewayPayload({
+      op: 0,
+      t: 'READY',
+      s: 2,
+      d: {
+        user: { id: selfId },
+        guilds: [
+          {
+            id: guildId,
+            owner_id: '777777777777777777',
+            roles: [{ id: guildId, name: '@everyone', permissions: '0' }],
+            channels: [{ id: '300000000000000009', type: 0, name: 'pending-supp' }],
+          },
+        ],
+      },
+    });
+    expect(unknownExt.channels[0]?.inferredReadable ?? null).toBeNull();
+
+    // 3) ADMINISTRATOR ロール保持時は @everyone deny があっても true
+    const adminExt = extractFromGatewayPayload({
+      op: 0,
+      t: 'READY',
+      s: 3,
+      d: {
+        user: { id: selfId },
+        guilds: [
+          {
+            id: guildId,
+            owner_id: '777777777777777777',
+            roles: [
+              { id: guildId, name: '@everyone', permissions: '0' },
+              { id: roleAdmin, name: 'Admin', permissions: ADMIN.toString() },
+            ],
+            channels: [
+              {
+                id: '300000000000000010',
+                type: 0,
+                name: 'admin-ch',
+                permission_overwrites: [{ id: guildId, type: 0, allow: '0', deny: VIEW_AND_HIST.toString() }],
+              },
+            ],
+          },
+        ],
+        merged_members: [[{ user_id: selfId, roles: [roleAdmin] }]],
+      },
+    });
+    expect(adminExt.channels[0]?.inferredReadable).toBe(true);
+  });
+
+  it('PassiveCdpSession が READY_SUPPLEMENTAL 遅延解決と REST 403 ヒントを DirectoryUpdatePayload で送出すること', async () => {
+    const batches: IngestBatchPayload[] = [];
+    const session = new PassiveCdpSession({
+      getResponseBody: async () => ({ body: '' }),
+      onIngestBatch: (b) => batches.push(b),
+    });
+    session.setStatus('attached', { tab: { id: 1, title: 'Discord', url: 'https://discord.com/channels/100000000000000020/400000000000000001' } });
+
+    const guildId = '100000000000000020';
+    const selfId = '900000000000000002';
+    const roleVip = '800000000000000010';
+    const VIEW_AND_HIST = ((1n << 10n) | (1n << 16n)).toString();
+
+    await session.handleCdpEvent(1, 'Network.webSocketCreated', {
+      requestId: 'ws-perm',
+      url: 'wss://gateway.discord.gg/?encoding=json&v=9',
+    });
+
+    // 1) READY（merged_members なし → まだ不明）
+    await session.handleCdpEvent(1, 'Network.webSocketFrameReceived', {
+      requestId: 'ws-perm',
+      response: {
+        opcode: 1,
+        payloadData: JSON.stringify({
+          op: 0,
+          t: 'READY',
+          s: 1,
+          d: {
+            user: { id: selfId },
+            guilds: [
+              {
+                id: guildId,
+                owner_id: '777777777777777777',
+                roles: [
+                  { id: guildId, name: '@everyone', permissions: '0' },
+                  { id: roleVip, name: 'VIP', permissions: '0' },
+                ],
+                channels: [
+                  {
+                    id: '400000000000000001',
+                    type: 0,
+                    name: 'vip-room',
+                    permission_overwrites: [
+                      { id: roleVip, type: 0, allow: VIEW_AND_HIST, deny: '0' },
+                      { id: '999000000000000001', type: 1, allow: VIEW_AND_HIST, deny: '0' },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      },
+    });
+    expect(session.state.channels['400000000000000001']?.inferredReadable).toBeUndefined();
+
+    // 2) READY_SUPPLEMENTAL で selfRoles が確定 → 再計算されて inferredReadable=true が送出される
+    await session.handleCdpEvent(1, 'Network.webSocketFrameReceived', {
+      requestId: 'ws-perm',
+      response: {
+        opcode: 1,
+        payloadData: JSON.stringify({
+          op: 0,
+          t: 'READY_SUPPLEMENTAL',
+          s: 2,
+          d: {
+            guilds: [],
+            merged_members: [[{ user_id: selfId, roles: [roleVip] }]],
+          },
+        }),
+      },
+    });
+
+    expect(session.state.channels['400000000000000001']?.inferredReadable).toBe(true);
+    const snapDump = JSON.stringify(session.getSnapshot());
+    expect(snapDump).not.toContain('999000000000000001');
+    expect(snapDump).not.toContain('permission_overwrites');
+
+    // 3) GET /channels/{id}/messages の HTTP 403 検知で inferredReadable = false を送出
+    await session.handleCdpEvent(1, 'Network.requestWillBeSent', {
+      requestId: 'req-403',
+      request: { url: 'https://discord.com/api/v9/channels/400000000000000002/messages?limit=50', method: 'GET' },
+    });
+    await session.handleCdpEvent(1, 'Network.responseReceived', {
+      requestId: 'req-403',
+      response: {
+        url: 'https://discord.com/api/v9/channels/400000000000000002/messages?limit=50',
+        status: 403,
+        requestHeaders: { Referer: `https://discord.com/channels/${guildId}/400000000000000002` },
+      },
+    });
+
+    expect(session.state.channels['400000000000000002']?.inferredReadable).toBe(false);
+    const lastDirChannels = batches.flatMap((b) => b.directory?.channels ?? []);
+    expect(lastDirChannels.some((c) => c.id === '400000000000000002' && c.inferredReadable === false)).toBe(true);
   });
 });

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { BridgeClient } from '@orca-social-bridge/extension-core';
 import {
   addIdToList,
   buildFullDraftFromRaw,
@@ -10,6 +11,11 @@ import {
   removeIdFromList,
   toggleIdInList,
 } from '../apps/browser-extension/src/options/filters-state.js';
+import {
+  computeCoverageTimelineSegments,
+  sortCrawlQueueChannels,
+  validateSafeDiscordChannelNavigationUrl,
+} from '../apps/browser-extension/src/shared/coverage-helpers.js';
 import {
   isMatchingOptionsUrl,
   openOptionsPageWithFallback,
@@ -76,6 +82,8 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
       'src/sidepanel/open-options.ts',
       'src/options/options.ts',
       'src/options/filters-state.ts',
+      'src/coverage/coverage.ts',
+      'src/shared/coverage-helpers.ts',
     ];
     for (const rel of files) {
       const code = readFileSync(resolve(extRoot, rel), 'utf8');
@@ -85,13 +93,17 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     }
   });
 
-  it('sidepanel.html と options.html に必要な UI 要素が存在し、Pending キュー UI が含まれないこと', () => {
+  it('sidepanel.html / options.html / coverage.html に必要な UI 要素が存在し、Pending キュー UI が含まれないこと', () => {
     const sidepanelHtml = readFileSync(resolve(extRoot, 'src/sidepanel/sidepanel.html'), 'utf8');
     expect(sidepanelHtml).toContain('id="open-options-btn"');
     expect(sidepanelHtml).toContain('id="pipeline-open-options-btn"');
     expect(sidepanelHtml).toContain('id="sidepanel-error-banner"');
     expect(sidepanelHtml).toContain('id="tab-btn-dashboard"');
+    expect(sidepanelHtml).toContain('id="tab-btn-crawl"');
     expect(sidepanelHtml).toContain('id="tab-btn-logs"');
+    expect(sidepanelHtml).toContain('id="open-coverage-btn"');
+    expect(sidepanelHtml).toContain('id="crawl-complete-banner"');
+    expect(sidepanelHtml).toContain('id="crawl-next-incomplete-btn"');
     expect(sidepanelHtml).toContain('id="stage-ext-badge"');
     expect(sidepanelHtml).toContain('id="stage-daemon-badge"');
     expect(sidepanelHtml).toContain('id="stage-webhook-badge"');
@@ -103,6 +115,7 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(sidepanelTs).not.toContain('void chrome.runtime.openOptionsPage()');
 
     const optionsHtml = readFileSync(resolve(extRoot, 'src/options/options.html'), 'utf8');
+    expect(optionsHtml).toContain('id="open-coverage-link-btn"');
     expect(optionsHtml).toContain('id="bridge-url"');
     expect(optionsHtml).toContain('id="bridge-token"');
     expect(optionsHtml).toContain('id="webhook-badge"');
@@ -113,7 +126,14 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(optionsHtml).toContain('id="save-filters-btn"');
     expect(optionsHtml).toContain('id="json-tools-details"');
 
-    // ビルド済み dist も存在すれば options 出力および dist/manifest.json 整合性を確認
+    const coverageHtml = readFileSync(resolve(extRoot, 'src/coverage/coverage.html'), 'utf8');
+    expect(coverageHtml).toContain('id="spaces-list"');
+    expect(coverageHtml).toContain('id="channels-tree-container"');
+    expect(coverageHtml).toContain('id="inaccessible-section"');
+    expect(coverageHtml).toContain('id="kpi-complete"');
+    expect(coverageHtml).not.toMatch(/\son[a-z]+\s*=/i);
+
+    // ビルド済み dist も存在すれば options / coverage 出力および dist/manifest.json 整合性を確認
     const distManifestPath = resolve(extRoot, 'dist/manifest.json');
     if (existsSync(distManifestPath)) {
       const distManifest = JSON.parse(readFileSync(distManifestPath, 'utf8')) as {
@@ -123,10 +143,15 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
       const optionsPagePath = distManifest.options_ui?.page ?? distManifest.options_page;
       expect(optionsPagePath).toBe('options/options.html');
       expect(existsSync(resolve(extRoot, 'dist', optionsPagePath!))).toBe(true);
+      expect(existsSync(resolve(extRoot, 'dist/coverage/coverage.html'))).toBe(true);
     }
     const distOptionsJs = resolve(extRoot, 'dist/options/options.js');
     if (existsSync(distOptionsJs)) {
       expect(readFileSync(distOptionsJs, 'utf8').length).toBeGreaterThan(0);
+    }
+    const distCoverageJs = resolve(extRoot, 'dist/coverage/coverage.js');
+    if (existsSync(distCoverageJs)) {
+      expect(readFileSync(distCoverageJs, 'utf8').length).toBeGreaterThan(0);
     }
   });
 });
@@ -270,5 +295,176 @@ describe('browser-extension: 設定画面オープン（openOptionsPageWithFallb
     expect(isMatchingOptionsUrl(`${OPTIONS_URL}#section-filters`, OPTIONS_URL)).toBe(true);
     expect(isMatchingOptionsUrl(`${OPTIONS_URL}?tab=1`, OPTIONS_URL)).toBe(true);
     expect(isMatchingOptionsUrl(`${OPTIONS_URL}.bak`, OPTIONS_URL)).toBe(false);
+  });
+});
+
+describe('browser-extension: カバレッジ補助関数・URL 厳格検証・BridgeClient カバレッジ API', () => {
+  it('validateSafeDiscordChannelNavigationUrl が安全な Discord URL のみ許可し、危険 URL を拒否すること', () => {
+    expect(validateSafeDiscordChannelNavigationUrl('https://discord.com/channels/100/200')).toBe(
+      'https://discord.com/channels/100/200',
+    );
+    expect(validateSafeDiscordChannelNavigationUrl('https://ptb.discord.com/channels/@me/300/400')).toBe(
+      'https://ptb.discord.com/channels/@me/300/400',
+    );
+    expect(validateSafeDiscordChannelNavigationUrl('https://canary.discord.com/channels/100/200/threads/500')).toBe(
+      'https://canary.discord.com/channels/100/200/threads/500',
+    );
+
+    expect(validateSafeDiscordChannelNavigationUrl('javascript:alert(1)')).toBeNull();
+    expect(validateSafeDiscordChannelNavigationUrl('http://discord.com/channels/100/200')).toBeNull();
+    expect(validateSafeDiscordChannelNavigationUrl('https://evil.example.com/channels/100/200')).toBeNull();
+    expect(validateSafeDiscordChannelNavigationUrl('https://discord.com/channels/100/200?redirect=evil')).toBeNull();
+    expect(validateSafeDiscordChannelNavigationUrl('https://discord.com/channels/../../etc')).toBeNull();
+    expect(validateSafeDiscordChannelNavigationUrl('https://discord.com/login')).toBeNull();
+  });
+
+  it('computeCoverageTimelineSegments と sortCrawlQueueChannels が正しく計算・優先順位付けすること', () => {
+    const segs = computeCoverageTimelineSegments({
+      createdAt: '2026-11-01T00:00:00.000Z',
+      earliestMessageAt: '2026-11-10T00:00:00.000Z',
+      coverageIntervals: [
+        {
+          startSortKey: 'sf:1',
+          endSortKey: 'sf:2',
+          startMessageId: '1',
+          endMessageId: '2',
+          startTimestamp: '2026-11-10T00:00:00.000Z',
+          endTimestamp: '2026-11-20T00:00:00.000Z',
+          includesBeginning: false,
+          sourceKind: 'rest_latest',
+          observedAt: '2026-11-20T00:00:00.000Z',
+        },
+      ],
+      possibleGaps: [
+        { from: '2026-11-05T00:00:00.000Z', to: '2026-11-10T00:00:00.000Z', reason: 'between_intervals' },
+      ],
+      nowMs: Date.parse('2026-11-20T00:00:00.000Z'),
+    });
+    expect(segs.some((s) => s.kind === 'captured')).toBe(true);
+    expect(segs.some((s) => s.kind === 'gap')).toBe(true);
+
+    const sorted = sortCrawlQueueChannels([
+      {
+        conversationKey: 'discord:channel:1',
+        platform: 'discord',
+        scope: 'guild',
+        channelId: '1',
+        name: 'unstarted',
+        parentId: null,
+        channelType: 0,
+        position: 1,
+        isArchived: false,
+        inferredReadable: true,
+        crawlPolicy: 'default',
+        effectivePolicy: 'default',
+        isNonTextChannel: false,
+        status: 'unstarted',
+        reachedBeginning: false,
+        messageCount: 0,
+        createdAt: null,
+        earliestMessageAt: null,
+        latestMessageAt: null,
+        remoteLastMessageId: null,
+        coverageIntervals: [],
+        possibleGaps: [],
+        channelJumpUrl: null,
+        oldestJumpUrl: null,
+        firstGapJumpUrl: null,
+      },
+      {
+        conversationKey: 'discord:channel:2',
+        platform: 'discord',
+        scope: 'guild',
+        channelId: '2',
+        name: 'gapped',
+        parentId: null,
+        channelType: 0,
+        position: 2,
+        isArchived: false,
+        inferredReadable: true,
+        crawlPolicy: 'default',
+        effectivePolicy: 'default',
+        isNonTextChannel: false,
+        status: 'gapped',
+        reachedBeginning: false,
+        messageCount: 10,
+        createdAt: null,
+        earliestMessageAt: null,
+        latestMessageAt: null,
+        remoteLastMessageId: null,
+        coverageIntervals: [],
+        possibleGaps: [],
+        channelJumpUrl: null,
+        oldestJumpUrl: null,
+        firstGapJumpUrl: null,
+      },
+      {
+        conversationKey: 'discord:channel:3',
+        platform: 'discord',
+        scope: 'guild',
+        channelId: '3',
+        name: 'inaccessible',
+        parentId: null,
+        channelType: 0,
+        position: 0,
+        isArchived: false,
+        inferredReadable: false,
+        crawlPolicy: 'default',
+        effectivePolicy: 'default',
+        isNonTextChannel: false,
+        status: 'unstarted',
+        reachedBeginning: false,
+        messageCount: 0,
+        createdAt: null,
+        earliestMessageAt: null,
+        latestMessageAt: null,
+        remoteLastMessageId: null,
+        coverageIntervals: [],
+        possibleGaps: [],
+        channelJumpUrl: null,
+        oldestJumpUrl: null,
+        firstGapJumpUrl: null,
+      },
+    ]);
+    expect(sorted.map((c) => c.channelId)).toEqual(['2', '1']);
+  });
+
+  it('BridgeClient の getCoverageSummary / getSpaceCoverage / getChannelCoverage / updateCoveragePolicy が正しいリクエストを送ること', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      });
+      return new Response(JSON.stringify({ ok: true, spaces: [], channels: [], totals: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new BridgeClient(
+      { enabled: true, bridgeUrl: 'http://127.0.0.1:48731', token: 'tok-123' },
+      { fetch: mockFetch },
+    );
+
+    expect((await client.getCoverageSummary({ q: 'dev' })).ok).toBe(true);
+    expect((await client.getSpaceCoverage({ spaceId: '@me', includeNonText: false })).ok).toBe(true);
+    expect((await client.getChannelCoverage({ channelId: 'ch-1' })).ok).toBe(true);
+    expect(
+      (await client.updateCoveragePolicy({ targetType: 'space', id: 'g-1', policy: 'priority' })).ok,
+    ).toBe(true);
+
+    expect(calls[0]).toMatchObject({ url: 'http://127.0.0.1:48731/v1/coverage/summary?q=dev', method: 'GET' });
+    expect(calls[1]).toMatchObject({
+      url: 'http://127.0.0.1:48731/v1/coverage/space?spaceId=%40me&includeNonText=false',
+      method: 'GET',
+    });
+    expect(calls[2]).toMatchObject({ url: 'http://127.0.0.1:48731/v1/coverage?channelId=ch-1', method: 'GET' });
+    expect(calls[3]).toMatchObject({
+      url: 'http://127.0.0.1:48731/v1/coverage/policy',
+      method: 'PATCH',
+      body: JSON.stringify({ targetType: 'space', id: 'g-1', policy: 'priority' }),
+    });
   });
 });

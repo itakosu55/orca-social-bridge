@@ -70,6 +70,43 @@ export interface SafeChannelInfo {
   scope: 'guild' | 'dm' | 'group';
   name: string | null;
   parentId: string | null;
+  channelType?: number | null;
+  position?: number | null;
+  lastMessageId?: string | null;
+  isArchived?: boolean | null;
+  inferredReadable?: boolean | null;
+}
+
+/**
+ * メモリ上でのみ利用する非 PII ギルド権限キャッシュ（永続化・ログ出力・スナップショット出力は禁止）。
+ */
+export interface GuildPermissionMemoryEntry {
+  isOwner: boolean;
+  rolePermissions: Record<string, string>;
+}
+
+/**
+ * READY -> READY_SUPPLEMENTAL 遅延解決用の最小限メモリキャッシュ（第三者ユーザー overwrite は一切保持しない）。
+ */
+export interface PendingChannelOverwriteEntry {
+  channelId: string;
+  guildId: string;
+  parentId: string | null;
+  channelType: number | null;
+  /** @everyone (type=0, id===guildId)、サーバーロール (type=0)、または自分 (type=1, id===selfUserId) のみ */
+  overwrites: Array<{ id: string; kind: 'everyone' | 'role' | 'self'; allow: string; deny: string }>;
+}
+
+export interface PermissionEvaluationMemory {
+  guilds: Map<string, GuildPermissionMemoryEntry>;
+  pendingChannelsByGuild: Map<string, Map<string, PendingChannelOverwriteEntry>>;
+}
+
+export function createPermissionEvaluationMemory(): PermissionEvaluationMemory {
+  return {
+    guilds: new Map(),
+    pendingChannelsByGuild: new Map(),
+  };
 }
 
 export interface ParsedDiscordRoute {
@@ -424,9 +461,183 @@ function extractSafeGuildInfo(rawGuild: unknown): SafeGuildInfo | null {
   };
 }
 
+const DISCORD_PERM_ADMINISTRATOR = 1n << 3n;
+const DISCORD_PERM_VIEW_CHANNEL = 1n << 10n;
+const DISCORD_PERM_READ_MESSAGE_HISTORY = 1n << 16n;
+const DISCORD_THREAD_TYPES = new Set([10, 11, 12]);
+const DISCORD_NON_TEXT_CONTAINER_TYPES = new Set([4, 14]);
+
+function parsePermissionBits(raw: unknown): bigint | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (/^\d{1,25}$/.test(trimmed)) {
+      try {
+        return BigInt(trimmed);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+    return BigInt(raw);
+  }
+  return null;
+}
+
+function extractGuildPermissionMemoryEntry(
+  rawGuild: Record<string, unknown>,
+  selfUserId: string | null,
+): { guildId: string; entry: GuildPermissionMemoryEntry } | null {
+  const props =
+    rawGuild.properties && typeof rawGuild.properties === 'object'
+      ? (rawGuild.properties as Record<string, unknown>)
+      : null;
+  const guildId = nonEmptyString(rawGuild.id) ?? nonEmptyString(props?.id);
+  if (!guildId) return null;
+
+  const ownerId = nonEmptyString(rawGuild.owner_id) ?? nonEmptyString(props?.owner_id);
+  const rawRoles = Array.isArray(rawGuild.roles)
+    ? rawGuild.roles
+    : Array.isArray(props?.roles)
+      ? (props.roles as unknown[])
+      : null;
+  if (!rawRoles && !ownerId) return null;
+
+  const rolePermissions: Record<string, string> = {};
+  if (rawRoles) {
+    for (const r of rawRoles) {
+      if (!r || typeof r !== 'object') continue;
+      const ro = r as Record<string, unknown>;
+      const rid = nonEmptyString(ro.id);
+      const bits = parsePermissionBits(ro.permissions);
+      if (rid && bits !== null) {
+        rolePermissions[rid] = bits.toString(10);
+      }
+    }
+  }
+
+  return {
+    guildId,
+    entry: {
+      isOwner: Boolean(selfUserId && ownerId && ownerId === selfUserId),
+      rolePermissions,
+    },
+  };
+}
+
+function extractSelfSafeOverwrites(
+  rawOverwrites: unknown,
+  guildId: string,
+  selfUserId: string | null,
+): PendingChannelOverwriteEntry['overwrites'] {
+  if (!Array.isArray(rawOverwrites)) return [];
+  const out: PendingChannelOverwriteEntry['overwrites'] = [];
+  for (const item of rawOverwrites) {
+    if (!item || typeof item !== 'object') continue;
+    const ow = item as Record<string, unknown>;
+    const id = nonEmptyString(ow.id);
+    if (!id) continue;
+    const owType = ow.type === 0 || ow.type === '0' || ow.type === 'role' ? 0 : ow.type === 1 || ow.type === '1' || ow.type === 'member' ? 1 : null;
+    const allowBits = parsePermissionBits(ow.allow ?? ow.allow_new);
+    const denyBits = parsePermissionBits(ow.deny ?? ow.deny_new);
+    if (allowBits === null && denyBits === null) continue;
+    const allow = (allowBits ?? 0n).toString(10);
+    const deny = (denyBits ?? 0n).toString(10);
+
+    if (id === guildId) {
+      out.push({ id, kind: 'everyone', allow, deny });
+    } else if (owType === 0) {
+      out.push({ id, kind: 'role', allow, deny });
+    } else if (owType === 1 && selfUserId && id === selfUserId) {
+      out.push({ id, kind: 'self', allow, deny });
+    }
+    // 第三者の user overwrite（owType === 1 && id !== selfUserId）は一切読み取らず破棄する
+  }
+  return out;
+}
+
+export function evaluateOverwritesReadability(opts: {
+  guildId: string;
+  selfUserId: string | null;
+  guildPerm: GuildPermissionMemoryEntry | undefined;
+  selfRoles: readonly string[] | null | undefined;
+  overwrites: PendingChannelOverwriteEntry['overwrites'];
+  channelType: number | null;
+  parentReadable?: boolean | null;
+}): boolean | null {
+  if (opts.channelType !== null && DISCORD_NON_TEXT_CONTAINER_TYPES.has(opts.channelType)) {
+    return null;
+  }
+  if (!opts.selfUserId) return null;
+  if (opts.guildPerm?.isOwner) return true;
+  if (opts.channelType !== null && DISCORD_THREAD_TYPES.has(opts.channelType) && opts.overwrites.length === 0) {
+    return opts.parentReadable ?? null;
+  }
+  if (!opts.guildPerm || Object.keys(opts.guildPerm.rolePermissions).length === 0) {
+    return null;
+  }
+  if (!opts.selfRoles) {
+    return null;
+  }
+
+  let perms = parsePermissionBits(opts.guildPerm.rolePermissions[opts.guildId]) ?? 0n;
+  for (const rid of opts.selfRoles) {
+    const rBits = parsePermissionBits(opts.guildPerm.rolePermissions[rid]);
+    if (rBits !== null) {
+      perms |= rBits;
+    }
+  }
+
+  if ((perms & DISCORD_PERM_ADMINISTRATOR) === DISCORD_PERM_ADMINISTRATOR) {
+    return true;
+  }
+
+  // 1) @everyone overwrite
+  for (const ow of opts.overwrites) {
+    if (ow.kind === 'everyone') {
+      const deny = BigInt(ow.deny);
+      const allow = BigInt(ow.allow);
+      perms = (perms & ~deny) | allow;
+    }
+  }
+
+  // 2) 自ロール合算 overwrite
+  const selfRoleSet = new Set(opts.selfRoles);
+  let roleAllow = 0n;
+  let roleDeny = 0n;
+  for (const ow of opts.overwrites) {
+    if (ow.kind === 'role' && selfRoleSet.has(ow.id)) {
+      roleAllow |= BigInt(ow.allow);
+      roleDeny |= BigInt(ow.deny);
+    }
+  }
+  perms = (perms & ~roleDeny) | roleAllow;
+
+  // 3) 自分ユーザー overwrite
+  for (const ow of opts.overwrites) {
+    if (ow.kind === 'self' && ow.id === opts.selfUserId) {
+      const deny = BigInt(ow.deny);
+      const allow = BigInt(ow.allow);
+      perms = (perms & ~deny) | allow;
+    }
+  }
+
+  const required = DISCORD_PERM_VIEW_CHANNEL | DISCORD_PERM_READ_MESSAGE_HISTORY;
+  return (perms & required) === required;
+}
+
 function extractSafeChannelInfo(
   rawChannel: unknown,
-  options: { fallbackGuildId?: string | null; forcedScope?: 'guild' | 'dm' | 'group' | null } = {},
+  options: {
+    fallbackGuildId?: string | null;
+    forcedScope?: 'guild' | 'dm' | 'group' | null;
+    selfUserId?: string | null;
+    guildPerm?: GuildPermissionMemoryEntry;
+    selfRoles?: readonly string[] | null;
+    parentReadableMap?: Map<string, boolean | null>;
+    pendingOverwritesMap?: Map<string, PendingChannelOverwriteEntry>;
+  } = {},
 ): SafeChannelInfo | null {
   if (!rawChannel || typeof rawChannel !== 'object') return null;
   const obj = rawChannel as Record<string, unknown>;
@@ -435,7 +646,7 @@ function extractSafeChannelInfo(
 
   const guildId = nonEmptyString(obj.guild_id) ?? options.fallbackGuildId ?? null;
   const parentId = nonEmptyString(obj.parent_id);
-  const type = typeof obj.type === 'number' ? obj.type : null;
+  const type = typeof obj.type === 'number' && Number.isInteger(obj.type) ? obj.type : null;
   const rawName = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : null;
   const name = rawName ? safeTruncate(rawName, 80) : null;
 
@@ -450,13 +661,72 @@ function extractSafeChannelInfo(
 
   if (!scope) return null;
 
-  return {
+  const info: SafeChannelInfo = {
     id,
     guildId: scope === 'guild' ? guildId : null,
     scope,
     name,
     parentId,
   };
+
+  if (type !== null) {
+    info.channelType = type;
+  }
+
+  if (typeof obj.position === 'number' && Number.isInteger(obj.position)) {
+    info.position = obj.position;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(obj, 'last_message_id')) {
+    if (obj.last_message_id === null) {
+      info.lastMessageId = null;
+    } else if (typeof obj.last_message_id === 'string') {
+      const lm = obj.last_message_id.trim();
+      if (isSnowflakeId(lm)) {
+        info.lastMessageId = lm;
+      }
+    }
+  }
+
+  const threadMeta =
+    obj.thread_metadata && typeof obj.thread_metadata === 'object'
+      ? (obj.thread_metadata as Record<string, unknown>)
+      : null;
+  if (threadMeta && typeof threadMeta.archived === 'boolean') {
+    info.isArchived = threadMeta.archived;
+  }
+
+  if (scope === 'dm' || scope === 'group') {
+    info.inferredReadable = true;
+  } else if (scope === 'guild' && guildId) {
+    const safeOverwrites = extractSelfSafeOverwrites(obj.permission_overwrites, guildId, options.selfUserId ?? null);
+    const parentReadable = parentId ? options.parentReadableMap?.get(parentId) ?? null : null;
+    const readable = evaluateOverwritesReadability({
+      guildId,
+      selfUserId: options.selfUserId ?? null,
+      guildPerm: options.guildPerm,
+      selfRoles: options.selfRoles,
+      overwrites: safeOverwrites,
+      channelType: type,
+      parentReadable,
+    });
+    if (readable !== null) {
+      info.inferredReadable = readable;
+      if (!DISCORD_THREAD_TYPES.has(type ?? -1)) {
+        options.parentReadableMap?.set(id, readable);
+      }
+    } else if (options.pendingOverwritesMap && (Array.isArray(obj.permission_overwrites) || DISCORD_THREAD_TYPES.has(type ?? -1))) {
+      options.pendingOverwritesMap.set(id, {
+        channelId: id,
+        guildId,
+        parentId,
+        channelType: type,
+        overwrites: safeOverwrites,
+      });
+    }
+  }
+
+  return info;
 }
 
 function extractSafeRoleCatalog(
@@ -518,21 +788,71 @@ function collectGuildAndNestedChannels(
   guildsOut: SafeGuildInfo[],
   channelsOut: SafeChannelInfo[],
   rolesOut?: SafeRoleDirectoryItem[],
+  permCtx?: {
+    selfUserId: string | null;
+    selfRolesOverride?: readonly string[] | null;
+    selfRolesByGuild?: Record<string, string[]>;
+    permMemory?: PermissionEvaluationMemory;
+    parentReadableMap?: Map<string, boolean | null>;
+  },
 ): void {
   const guildInfo = extractSafeGuildInfo(rawGuild);
   if (!guildInfo) return;
   guildsOut.push(guildInfo);
 
   const obj = rawGuild as Record<string, unknown>;
+  let guildPerm = permCtx?.permMemory?.guilds.get(guildInfo.id);
+  const extractedPerm = extractGuildPermissionMemoryEntry(obj, permCtx?.selfUserId ?? null);
+  if (extractedPerm) {
+    const mergedRolePerms = {
+      ...(guildPerm?.rolePermissions ?? {}),
+      ...extractedPerm.entry.rolePermissions,
+    };
+    guildPerm = {
+      isOwner: Boolean(extractedPerm.entry.isOwner || guildPerm?.isOwner),
+      rolePermissions: mergedRolePerms,
+    };
+    permCtx?.permMemory?.guilds.set(guildInfo.id, guildPerm);
+  }
+
+  const selfRoles =
+    permCtx?.selfRolesOverride !== undefined
+      ? permCtx.selfRolesOverride
+      : permCtx?.selfRolesByGuild?.[guildInfo.id] ?? null;
+
+  const parentReadableMap = permCtx?.parentReadableMap ?? new Map<string, boolean | null>();
+  let pendingOverwritesMap: Map<string, PendingChannelOverwriteEntry> | undefined;
+  if (permCtx?.permMemory && selfRoles === null && !guildPerm?.isOwner) {
+    pendingOverwritesMap = permCtx.permMemory.pendingChannelsByGuild.get(guildInfo.id);
+    if (!pendingOverwritesMap) {
+      pendingOverwritesMap = new Map();
+      permCtx.permMemory.pendingChannelsByGuild.set(guildInfo.id, pendingOverwritesMap);
+    }
+  }
+
   if (Array.isArray(obj.channels)) {
     for (const ch of obj.channels) {
-      const info = extractSafeChannelInfo(ch, { fallbackGuildId: guildInfo.id });
+      const info = extractSafeChannelInfo(ch, {
+        fallbackGuildId: guildInfo.id,
+        selfUserId: permCtx?.selfUserId,
+        guildPerm,
+        selfRoles,
+        parentReadableMap,
+        pendingOverwritesMap,
+      });
       if (info) channelsOut.push(info);
     }
   }
   if (Array.isArray(obj.threads)) {
     for (const th of obj.threads) {
-      const info = extractSafeChannelInfo(th, { fallbackGuildId: guildInfo.id });
+      const info = extractSafeChannelInfo(th, {
+        fallbackGuildId: guildInfo.id,
+        selfUserId: permCtx?.selfUserId,
+        guildPerm,
+        selfRoles,
+        parentReadableMap,
+        pendingOverwritesMap,
+      });
       if (info) channelsOut.push(info);
     }
   }
@@ -942,13 +1262,84 @@ function extractEmbeddedReferencedMessage(
   });
 }
 
+export function recomputePendingGuildChannelsReadability(opts: {
+  guildId: string;
+  selfUserId: string | null;
+  selfRoles: readonly string[] | null;
+  permMemory: PermissionEvaluationMemory;
+  existingChannels?: Record<string, SafeChannelInfo>;
+}): SafeChannelInfo[] {
+  const pendingMap = opts.permMemory.pendingChannelsByGuild.get(opts.guildId);
+  if (!pendingMap || pendingMap.size === 0) return [];
+  const guildPerm = opts.permMemory.guilds.get(opts.guildId);
+  if (!opts.selfUserId || (!guildPerm?.isOwner && (!guildPerm || !opts.selfRoles))) {
+    return [];
+  }
+
+  const parentReadableMap = new Map<string, boolean | null>();
+  if (opts.existingChannels) {
+    for (const ch of Object.values(opts.existingChannels)) {
+      if (ch.guildId === opts.guildId && ch.inferredReadable !== undefined && ch.inferredReadable !== null) {
+        parentReadableMap.set(ch.id, ch.inferredReadable);
+      }
+    }
+  }
+
+  const nonThreads: PendingChannelOverwriteEntry[] = [];
+  const threads: PendingChannelOverwriteEntry[] = [];
+  for (const entry of pendingMap.values()) {
+    if (entry.channelType !== null && DISCORD_THREAD_TYPES.has(entry.channelType)) {
+      threads.push(entry);
+    } else {
+      nonThreads.push(entry);
+    }
+  }
+
+  const updates: SafeChannelInfo[] = [];
+  for (const entry of [...nonThreads, ...threads]) {
+    const parentReadable = entry.parentId ? parentReadableMap.get(entry.parentId) ?? null : null;
+    const readable = evaluateOverwritesReadability({
+      guildId: opts.guildId,
+      selfUserId: opts.selfUserId,
+      guildPerm,
+      selfRoles: opts.selfRoles,
+      overwrites: entry.overwrites,
+      channelType: entry.channelType,
+      parentReadable,
+    });
+    if (readable !== null) {
+      if (entry.channelType === null || !DISCORD_THREAD_TYPES.has(entry.channelType)) {
+        parentReadableMap.set(entry.channelId, readable);
+      }
+      const existing = opts.existingChannels?.[entry.channelId];
+      updates.push({
+        id: entry.channelId,
+        guildId: opts.guildId,
+        scope: 'guild',
+        name: existing?.name ?? null,
+        parentId: existing?.parentId ?? entry.parentId,
+        inferredReadable: readable,
+      });
+    }
+  }
+
+  opts.permMemory.pendingChannelsByGuild.delete(opts.guildId);
+  return updates;
+}
+
 /**
  * Discord Gateway JSON ペイロードからメッセージ・削除・セッションシグナル・ディレクトリ・selfUserId を安全に抽出する。
  * READY イベントの session_id / token / email / phone 等の機密項目は絶対に読み取らない。
  */
 export function extractFromGatewayPayload(
   payload: unknown,
-  meta: { capturedAt?: string; selfUserId?: string | null } = {},
+  meta: {
+    capturedAt?: string;
+    selfUserId?: string | null;
+    selfRolesByGuild?: Record<string, string[]>;
+    permMemory?: PermissionEvaluationMemory;
+    existingChannelReadability?: Record<string, boolean | null | undefined>;
+  } = {},
 ): GatewayExtractionResult {
   const capturedAt = meta.capturedAt ?? new Date().toISOString();
   const guilds: SafeGuildInfo[] = [];
@@ -1164,12 +1555,19 @@ export function extractFromGatewayPayload(
     const rawPrivateChannels = Array.isArray(readyData.private_channels) ? readyData.private_channels : [];
     const readyGuildOrder: string[] = [];
 
+    const parentReadableMap = new Map<string, boolean | null>();
+    if (meta.existingChannelReadability) {
+      for (const [cid, r] of Object.entries(meta.existingChannelReadability)) {
+        if (r === true || r === false) parentReadableMap.set(cid, r);
+      }
+    }
+
     for (let i = 0; i < rawGuilds.length; i += 1) {
       const g = rawGuilds[i];
-      collectGuildAndNestedChannels(g, guilds, channels, roles);
       const gInfo = extractSafeGuildInfo(g);
       readyGuildOrder.push(gInfo?.id ?? '');
 
+      let resolvedSelfRoles: string[] | null = gInfo?.id ? meta.selfRolesByGuild?.[gInfo.id] ?? null : null;
       if (effectiveSelfId && gInfo?.id) {
         const gObj = g && typeof g === 'object' ? (g as Record<string, unknown>) : null;
         const fromMerged =
@@ -1181,6 +1579,7 @@ export function extractFromGatewayPayload(
             ? fromMerged
             : findSelfRolesInMemberArray(gObj?.members, effectiveSelfId, gInfo.id);
         if (fromMembers !== null) {
+          resolvedSelfRoles = fromMembers;
           selfRoleUpdates.push({
             guildId: gInfo.id,
             roleIds: fromMembers,
@@ -1188,6 +1587,14 @@ export function extractFromGatewayPayload(
           });
         }
       }
+
+      collectGuildAndNestedChannels(g, guilds, channels, roles, {
+        selfUserId: effectiveSelfId,
+        selfRolesOverride: resolvedSelfRoles,
+        selfRolesByGuild: meta.selfRolesByGuild,
+        permMemory: meta.permMemory,
+        parentReadableMap,
+      });
     }
     for (const pc of rawPrivateChannels) {
       const info = extractSafeChannelInfo(pc, { forcedScope: 'dm' });
@@ -1215,16 +1622,21 @@ export function extractFromGatewayPayload(
     const rawMergedMembers = Array.isArray(suppData.merged_members) ? suppData.merged_members : [];
     const effectiveSelfId = meta.selfUserId ?? null;
 
-    for (let i = 0; i < rawGuilds.length; i += 1) {
-      collectGuildAndNestedChannels(rawGuilds[i], guilds, channels, roles);
+    const parentReadableMap = new Map<string, boolean | null>();
+    if (meta.existingChannelReadability) {
+      for (const [cid, r] of Object.entries(meta.existingChannelReadability)) {
+        if (r === true || r === false) parentReadableMap.set(cid, r);
+      }
     }
 
+    const inlineSelfRolesByGuild: Record<string, string[]> = { ...(meta.selfRolesByGuild ?? {}) };
     if (effectiveSelfId && rawMergedMembers.length > 0) {
       for (let i = 0; i < rawMergedMembers.length; i += 1) {
         const inlineGuild = i < rawGuilds.length ? extractSafeGuildInfo(rawGuilds[i]) : null;
         if (inlineGuild?.id) {
           const found = findSelfRolesInMergedMemberEntry(rawMergedMembers[i], effectiveSelfId, inlineGuild.id);
           if (found !== null) {
+            inlineSelfRolesByGuild[inlineGuild.id] = found;
             selfRoleUpdates.push({
               guildId: inlineGuild.id,
               roleIds: found,
@@ -1243,26 +1655,47 @@ export function extractFromGatewayPayload(
         }
       }
     }
+
+    for (let i = 0; i < rawGuilds.length; i += 1) {
+      collectGuildAndNestedChannels(rawGuilds[i], guilds, channels, roles, {
+        selfUserId: effectiveSelfId,
+        selfRolesByGuild: inlineSelfRolesByGuild,
+        permMemory: meta.permMemory,
+        parentReadableMap,
+      });
+    }
     return buildResult();
   }
 
   if (op === 0 && (eventType === 'GUILD_CREATE' || eventType === 'GUILD_UPDATE') && data && typeof data === 'object') {
-    collectGuildAndNestedChannels(data, guilds, channels, roles);
     const effectiveSelfId = meta.selfUserId ?? null;
-    if (eventType === 'GUILD_CREATE' && effectiveSelfId) {
-      const gInfo = extractSafeGuildInfo(data);
-      const gObj = data as Record<string, unknown>;
-      if (gInfo?.id) {
-        const found = findSelfRolesInMemberArray(gObj.members, effectiveSelfId, gInfo.id);
-        if (found !== null) {
-          selfRoleUpdates.push({
-            guildId: gInfo.id,
-            roleIds: found,
-            updatedAt: capturedAt,
-          });
-        }
+    const gInfo = extractSafeGuildInfo(data);
+    const gObj = data as Record<string, unknown>;
+    let resolvedSelfRoles: string[] | null = gInfo?.id ? meta.selfRolesByGuild?.[gInfo.id] ?? null : null;
+    if (eventType === 'GUILD_CREATE' && effectiveSelfId && gInfo?.id) {
+      const found = findSelfRolesInMemberArray(gObj.members, effectiveSelfId, gInfo.id);
+      if (found !== null) {
+        resolvedSelfRoles = found;
+        selfRoleUpdates.push({
+          guildId: gInfo.id,
+          roleIds: found,
+          updatedAt: capturedAt,
+        });
       }
     }
+    const parentReadableMap = new Map<string, boolean | null>();
+    if (meta.existingChannelReadability) {
+      for (const [cid, r] of Object.entries(meta.existingChannelReadability)) {
+        if (r === true || r === false) parentReadableMap.set(cid, r);
+      }
+    }
+    collectGuildAndNestedChannels(data, guilds, channels, roles, {
+      selfUserId: effectiveSelfId,
+      selfRolesOverride: resolvedSelfRoles,
+      selfRolesByGuild: meta.selfRolesByGuild,
+      permMemory: meta.permMemory,
+      parentReadableMap,
+    });
     return buildResult();
   }
 
@@ -1304,6 +1737,16 @@ export function extractFromGatewayPayload(
     const guildId = nonEmptyString(grData.guild_id);
     if (guildId && grData.role && typeof grData.role === 'object') {
       extractSafeRoleCatalog([grData.role], guildId, roles);
+      if (meta.permMemory) {
+        const ro = grData.role as Record<string, unknown>;
+        const rid = nonEmptyString(ro.id);
+        const bits = parsePermissionBits(ro.permissions);
+        if (rid && bits !== null) {
+          const entry = meta.permMemory.guilds.get(guildId) ?? { isOwner: false, rolePermissions: {} };
+          entry.rolePermissions[rid] = bits.toString(10);
+          meta.permMemory.guilds.set(guildId, entry);
+        }
+      }
     }
     return buildResult();
   }
@@ -1314,6 +1757,10 @@ export function extractFromGatewayPayload(
     const roleId = nonEmptyString(grData.role_id);
     if (guildId && roleId && isSnowflakeId(guildId) && isSnowflakeId(roleId)) {
       deletedRoles.push({ guildId, roleId });
+      const entry = meta.permMemory?.guilds.get(guildId);
+      if (entry) {
+        delete entry.rolePermissions[roleId];
+      }
     }
     return buildResult();
   }
@@ -1327,8 +1774,20 @@ export function extractFromGatewayPayload(
     data &&
     typeof data === 'object'
   ) {
-    const info = extractSafeChannelInfo(data);
     const objData = data as Record<string, unknown>;
+    const rawGuildId = nonEmptyString(objData.guild_id);
+    const parentReadableMap = new Map<string, boolean | null>();
+    if (meta.existingChannelReadability) {
+      for (const [cid, r] of Object.entries(meta.existingChannelReadability)) {
+        if (r === true || r === false) parentReadableMap.set(cid, r);
+      }
+    }
+    const info = extractSafeChannelInfo(data, {
+      selfUserId: meta.selfUserId ?? null,
+      guildPerm: rawGuildId ? meta.permMemory?.guilds.get(rawGuildId) : undefined,
+      selfRoles: rawGuildId ? meta.selfRolesByGuild?.[rawGuildId] ?? null : null,
+      parentReadableMap,
+    });
     if (info) {
       channels.push(info);
     } else {
@@ -1377,9 +1836,23 @@ export function extractFromGatewayPayload(
     const syncData = data as Record<string, unknown>;
     const guildId = nonEmptyString(syncData.guild_id);
     if (guildId) {
+      const parentReadableMap = new Map<string, boolean | null>();
+      if (meta.existingChannelReadability) {
+        for (const [cid, r] of Object.entries(meta.existingChannelReadability)) {
+          if (r === true || r === false) parentReadableMap.set(cid, r);
+        }
+      }
+      const guildPerm = meta.permMemory?.guilds.get(guildId);
+      const selfRoles = meta.selfRolesByGuild?.[guildId] ?? null;
       if (Array.isArray(syncData.threads)) {
         for (const th of syncData.threads) {
-          const info = extractSafeChannelInfo(th, { fallbackGuildId: guildId });
+          const info = extractSafeChannelInfo(th, {
+            fallbackGuildId: guildId,
+            selfUserId: meta.selfUserId ?? null,
+            guildPerm,
+            selfRoles,
+            parentReadableMap,
+          });
           if (info) channels.push(info);
         }
       }
@@ -1543,6 +2016,10 @@ export function extractChannelMetadataFromRestBody(
     kind?: string | null;
     guildIdFromUrl?: string | null;
     channelIdFromUrl?: string | null;
+    selfUserId?: string | null;
+    selfRolesByGuild?: Record<string, string[]>;
+    permMemory?: PermissionEvaluationMemory;
+    existingChannelReadability?: Record<string, boolean | null | undefined>;
   } = {},
 ): { channels: SafeChannelInfo[] } {
   const channels: SafeChannelInfo[] = [];
@@ -1559,11 +2036,23 @@ export function extractChannelMetadataFromRestBody(
 
   const fallbackGuildId = meta.guildIdFromUrl ?? null;
   const forcedScope = meta.kind === 'dm_channels' ? 'dm' : null;
+  const parentReadableMap = new Map<string, boolean | null>();
+  if (meta.existingChannelReadability) {
+    for (const [cid, r] of Object.entries(meta.existingChannelReadability)) {
+      if (r === true || r === false) parentReadableMap.set(cid, r);
+    }
+  }
 
   const pushChannel = (raw: unknown, extraGuildId = fallbackGuildId): void => {
+    const rawObj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    const rawGid = nonEmptyString(rawObj?.guild_id) ?? extraGuildId;
     const info = extractSafeChannelInfo(raw, {
       fallbackGuildId: extraGuildId,
       forcedScope,
+      selfUserId: meta.selfUserId ?? null,
+      guildPerm: rawGid ? meta.permMemory?.guilds.get(rawGid) : undefined,
+      selfRoles: rawGid ? meta.selfRolesByGuild?.[rawGid] ?? null : null,
+      parentReadableMap,
     });
     if (info) channels.push(info);
   };

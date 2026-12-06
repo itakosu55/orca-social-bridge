@@ -14,6 +14,7 @@ const distDir = resolve(appRoot, 'dist');
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(resolve(distDir, 'sidepanel'), { recursive: true });
 mkdirSync(resolve(distDir, 'options'), { recursive: true });
+mkdirSync(resolve(distDir, 'coverage'), { recursive: true });
 
 // ワークスペース内の TypeScript ソースへ直接解決することで、単体ビルドでも最新実装を取り込む
 const workspaceAlias = {
@@ -53,6 +54,16 @@ await Promise.all([
     alias: workspaceAlias,
     sourcemap: false,
   }),
+  build({
+    entryPoints: [resolve(appRoot, 'src/coverage/coverage.ts')],
+    outfile: resolve(distDir, 'coverage/coverage.js'),
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: ['chrome120'],
+    alias: workspaceAlias,
+    sourcemap: false,
+  }),
 ]);
 
 copyFileSync(resolve(appRoot, 'manifest.json'), resolve(distDir, 'manifest.json'));
@@ -60,5 +71,7 @@ copyFileSync(resolve(appRoot, 'src/sidepanel/sidepanel.html'), resolve(distDir, 
 copyFileSync(resolve(appRoot, 'src/sidepanel/sidepanel.css'), resolve(distDir, 'sidepanel/sidepanel.css'));
 copyFileSync(resolve(appRoot, 'src/options/options.html'), resolve(distDir, 'options/options.html'));
 copyFileSync(resolve(appRoot, 'src/options/options.css'), resolve(distDir, 'options/options.css'));
+copyFileSync(resolve(appRoot, 'src/coverage/coverage.html'), resolve(distDir, 'coverage/coverage.html'));
+copyFileSync(resolve(appRoot, 'src/coverage/coverage.css'), resolve(distDir, 'coverage/coverage.css'));
 
 console.log(`[browser-extension] ビルド完了: ${distDir}`);

@@ -135,6 +135,7 @@ const jsonFileInputEl = document.getElementById('json-file-input') as HTMLInputE
 const jsonImportTextEl = document.getElementById('json-import-text') as HTMLTextAreaElement;
 const jsonImportApplyBtn = document.getElementById('json-import-apply-btn') as HTMLButtonElement;
 const jsonFeedbackEl = document.getElementById('json-feedback') as HTMLElement;
+const openCoverageLinkBtn = document.getElementById('open-coverage-link-btn') as HTMLAnchorElement | null;
 
 // --- アプリケーション状態 ---
 let draftConfig: FiltersFileSchema = buildFullDraftFromRaw(null);
@@ -1297,6 +1298,11 @@ jsonImportApplyBtn.addEventListener('click', () => {
       'error',
     );
   }
+});
+
+openCoverageLinkBtn?.addEventListener('click', (ev) => {
+  ev.preventDefault();
+  void chrome.runtime.sendMessage({ type: 'OPEN_COVERAGE_PAGE' });
 });
 
 // 初期化

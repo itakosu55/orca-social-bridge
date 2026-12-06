@@ -27,12 +27,14 @@ import {
 import { WsConnectionDecoder, base64ToBytes } from './decoder.js';
 import {
   computeSelfFlags,
+  createPermissionEvaluationMemory,
   extractChannelMetadataFromRestBody,
   extractFromGatewayPayload,
   extractMessagesFromRestBodyDetailed,
   matchDiscordMessageRestUrl,
   matchDiscordMetaRestUrl,
   parseDiscordChannelRouteUrl,
+  recomputePendingGuildChannelsReadability,
   type DiscordCapturedActivity,
   type DiscordCapturedMessage,
   type DiscordMessagesQueryParams,
@@ -223,6 +225,8 @@ export class PassiveCdpSession {
   private peerThreadActivityWindow = { windowStartMs: 0, count: 0 };
   /** 直近 READY.d.guilds の順序配列（READY_SUPPLEMENTAL.merged_members 解決用） */
   private readyGuildOrder: string[] = [];
+  /** メモリ限定（非永続・非スナップショット）権限推定キャッシュ */
+  private readonly permMemory = createPermissionEvaluationMemory();
 
   constructor(deps: PassiveCdpSessionDeps) {
     this.getResponseBody = deps.getResponseBody;
@@ -265,13 +269,37 @@ export class PassiveCdpSession {
               ? 'dm'
               : null;
         if (!id || !scope) continue;
-        channels[id] = {
+        const sanitizedChannel: SafeChannelInfo = {
           id,
           guildId,
           scope,
           name: typeof entry.name === 'string' && entry.name.length > 0 ? safeTruncate(entry.name, 80) : null,
           parentId: typeof entry.parentId === 'string' && entry.parentId.length > 0 ? entry.parentId : null,
         };
+        if (typeof entry.channelType === 'number' && Number.isInteger(entry.channelType)) {
+          sanitizedChannel.channelType = entry.channelType;
+        } else if (entry.channelType === null) {
+          sanitizedChannel.channelType = null;
+        }
+        if (typeof entry.position === 'number' && Number.isInteger(entry.position)) {
+          sanitizedChannel.position = entry.position;
+        } else if (entry.position === null) {
+          sanitizedChannel.position = null;
+        }
+        if ('lastMessageId' in entry) {
+          if (entry.lastMessageId === null) {
+            sanitizedChannel.lastMessageId = null;
+          } else if (typeof entry.lastMessageId === 'string' && isSnowflakeId(entry.lastMessageId)) {
+            sanitizedChannel.lastMessageId = entry.lastMessageId;
+          }
+        }
+        if (typeof entry.isArchived === 'boolean' || entry.isArchived === null) {
+          sanitizedChannel.isArchived = entry.isArchived;
+        }
+        if (typeof entry.inferredReadable === 'boolean' || entry.inferredReadable === null) {
+          sanitizedChannel.inferredReadable = entry.inferredReadable;
+        }
+        channels[id] = sanitizedChannel;
         if (Object.keys(channels).length >= MAX_CHANNELS) break;
       }
     }
@@ -376,7 +404,7 @@ export class PassiveCdpSession {
       }),
       diagnostics: this.state.diagnostics.map((d) => ({ ...d })),
       guilds: { ...this.state.guilds },
-      channels: { ...this.state.channels },
+      channels: Object.fromEntries(Object.entries(this.state.channels).map(([k, v]) => [k, { ...v }])),
       selfRolesByGuild: clonedSelfRoles,
       roles: clonedRoles,
       updatedAt: this.state.updatedAt,
@@ -433,6 +461,8 @@ export class PassiveCdpSession {
     this.pendingMetaRestRequests.clear();
     this.pendingRequestRoutes.clear();
     this.pendingRequestMethods.clear();
+    this.permMemory.guilds.clear();
+    this.permMemory.pendingChannelsByGuild.clear();
     for (const sock of this.state.sockets) {
       if (sock.state === 'open') sock.state = 'closed';
     }
@@ -696,6 +726,9 @@ export class PassiveCdpSession {
     const extracted = extractFromGatewayPayload(decoded.payload, {
       capturedAt,
       selfUserId: this.state.selfUserId,
+      selfRolesByGuild: this.state.selfRolesByGuild,
+      permMemory: this.permMemory,
+      existingChannelReadability: this.getExistingChannelReadability(),
     });
     if (extracted.eventType) {
       entry.meta.lastEvent = extracted.eventType;
@@ -755,6 +788,7 @@ export class PassiveCdpSession {
     }
 
     const batchSelfRoles: SelfRoleUpdateEvent[] = [];
+    const recomputedChannels: SafeChannelInfo[] = [];
     let selfRolesChanged = false;
     for (const sr of resolvedSelfRoleUpdates) {
       if (!isSnowflakeId(sr.guildId)) continue;
@@ -771,7 +805,20 @@ export class PassiveCdpSession {
         source: DISCORD_CDP_SOURCE,
         updatedAt: sr.updatedAt,
       });
+
+      const updates = recomputePendingGuildChannelsReadability({
+        guildId: sr.guildId,
+        selfUserId: this.state.selfUserId,
+        selfRoles: cleanRoles,
+        permMemory: this.permMemory,
+        existingChannels: this.state.channels,
+      });
+      if (updates.length > 0) {
+        recomputedChannels.push(...updates);
+      }
     }
+    const recomputedDirChanged =
+      recomputedChannels.length > 0 ? this.applyExtractedDirectory([], recomputedChannels, []) : false;
     const selfRoleGuildKeys = Object.keys(this.state.selfRolesByGuild);
     if (selfRoleGuildKeys.length > MAX_GUILDS) {
       const overflow = selfRoleGuildKeys.length - MAX_GUILDS;
@@ -854,10 +901,12 @@ export class PassiveCdpSession {
     // 反応イベント（selfUserId 確定時は本人のみ通過させ、未確定時はレート制限付きで daemon 照合へ送出）
     const batchActivities = this.filterAndNormalizeActivities(extracted.activities, capturedAt);
 
-    // ディレクトリ更新（Guild/Channel/Role 名および自己 ID の同期）
+    // ディレクトリ更新（Guild/Channel/Role 名・メタ・自己 ID の同期）
+    const directoryChannels =
+      recomputedChannels.length > 0 ? [...extracted.channels, ...recomputedChannels] : extracted.channels;
     const directoryPayload = this.buildDirectoryUpdatePayload(
       extracted.guilds,
-      extracted.channels,
+      directoryChannels,
       extracted.roles,
       selfChanged ? this.state.selfUserId : undefined,
     );
@@ -884,6 +933,7 @@ export class PassiveCdpSession {
 
     if (
       dirChanged ||
+      recomputedDirChanged ||
       selfChanged ||
       selfRolesChanged ||
       rolesChanged ||
@@ -947,7 +997,42 @@ export class PassiveCdpSession {
     this.pendingRequestMethods.delete(requestId);
 
     if (status < 200 || status >= 300) {
+      const savedRouteFor403 = this.pendingRequestRoutes.get(requestId) ?? null;
       this.pendingRequestRoutes.delete(requestId);
+      if (status === 403 && savedMethod === 'GET') {
+        const forbiddenMatch = matchDiscordMessageRestUrl(rawUrl);
+        if (forbiddenMatch.matched && forbiddenMatch.kind === 'channel_messages' && forbiddenMatch.channelIdFromUrl) {
+          const chId = forbiddenMatch.channelIdFromUrl;
+          const existingCh = this.state.channels[chId];
+          const refererFor403 = pickRefererHeader(response.requestHeaders);
+          const routeFor403 = (refererFor403 ? parseDiscordChannelRouteUrl(refererFor403) : null) ?? savedRouteFor403;
+          const guildId =
+            existingCh?.guildId ??
+            (routeFor403?.scope === 'guild' &&
+            (routeFor403.channelId === chId || routeFor403.threadId === chId)
+              ? routeFor403.guildId
+              : null);
+          const scope = existingCh?.scope ?? (guildId ? 'guild' : routeFor403?.scope === 'dm' ? 'dm' : null);
+          if (scope) {
+            const forbiddenCh: SafeChannelInfo = {
+              id: chId,
+              guildId,
+              scope,
+              name: existingCh?.name ?? null,
+              parentId: existingCh?.parentId ?? null,
+              inferredReadable: false,
+            };
+            const changed = this.applyExtractedDirectory([], [forbiddenCh], []);
+            const directory = this.buildDirectoryUpdatePayload([], [forbiddenCh]);
+            if (directory) {
+              this.emitIngestBatch({ directory });
+            }
+            if (changed) {
+              this.touch();
+            }
+          }
+        }
+      }
       return;
     }
 
@@ -1034,6 +1119,10 @@ export class PassiveCdpSession {
         kind: tracked.kind,
         guildIdFromUrl: tracked.guildIdFromUrl,
         channelIdFromUrl: tracked.channelIdFromUrl,
+        selfUserId: this.state.selfUserId,
+        selfRolesByGuild: this.state.selfRolesByGuild,
+        permMemory: this.permMemory,
+        existingChannelReadability: this.getExistingChannelReadability(),
       });
       if (embeddedMeta.channels.length > 0) {
         this.applyExtractedDirectory([], embeddedMeta.channels, []);
@@ -1165,6 +1254,10 @@ export class PassiveCdpSession {
         kind: tracked.kind,
         guildIdFromUrl: tracked.guildIdFromUrl,
         channelIdFromUrl: tracked.channelIdFromUrl,
+        selfUserId: this.state.selfUserId,
+        selfRolesByGuild: this.state.selfRolesByGuild,
+        permMemory: this.permMemory,
+        existingChannelReadability: this.getExistingChannelReadability(),
       });
 
       if (meta.channels.length > 0) {
@@ -1220,6 +1313,16 @@ export class PassiveCdpSession {
     return this.applyExtractedDirectory([], channels, []);
   }
 
+  private getExistingChannelReadability(): Record<string, boolean | null | undefined> {
+    const map: Record<string, boolean | null | undefined> = {};
+    for (const [id, ch] of Object.entries(this.state.channels)) {
+      if (ch.inferredReadable !== undefined) {
+        map[id] = ch.inferredReadable;
+      }
+    }
+    return map;
+  }
+
   private buildDirectoryUpdatePayload(
     guilds: SafeGuildInfo[],
     channels: SafeChannelInfo[],
@@ -1231,12 +1334,22 @@ export class PassiveCdpSession {
       .filter((ch) => Boolean(ch?.id))
       .map((ch) => {
         const stored = this.state.channels[ch.id];
+        const channelType = ch.channelType !== undefined ? ch.channelType : stored?.channelType;
+        const position = ch.position !== undefined ? ch.position : stored?.position;
+        const isArchived = ch.isArchived !== undefined ? ch.isArchived : stored?.isArchived;
+        const inferredReadable =
+          ch.inferredReadable !== undefined ? ch.inferredReadable : stored?.inferredReadable;
         return {
           id: ch.id,
           guildId: stored?.guildId ?? ch.guildId,
           scope: stored?.scope ?? ch.scope,
           name: stored?.name ?? ch.name,
           parentId: stored?.parentId ?? ch.parentId,
+          ...(channelType !== undefined ? { channelType } : {}),
+          ...(position !== undefined ? { position } : {}),
+          ...('lastMessageId' in ch ? { lastMessageId: ch.lastMessageId } : {}),
+          ...(isArchived !== undefined ? { isArchived } : {}),
+          ...(inferredReadable !== undefined ? { inferredReadable } : {}),
         };
       });
     const safeRoles = roles
@@ -1302,13 +1415,41 @@ export class PassiveCdpSession {
 
       const nextGuildId = nextScope === 'guild' ? candidateGuildId : null;
       const nextName = ch.name ?? existing?.name ?? null;
+      const nextChannelType = ch.channelType !== undefined ? ch.channelType : existing?.channelType;
+      const nextPosition = ch.position !== undefined ? ch.position : existing?.position;
+      const nextIsArchived = ch.isArchived !== undefined ? ch.isArchived : existing?.isArchived;
+      const nextInferredReadable =
+        ch.inferredReadable !== undefined ? ch.inferredReadable : existing?.inferredReadable;
+
+      let nextLastMessageId = existing?.lastMessageId;
+      if ('lastMessageId' in ch) {
+        if (ch.lastMessageId === null) {
+          nextLastMessageId = existing?.lastMessageId && isSnowflakeId(existing.lastMessageId)
+            ? existing.lastMessageId
+            : null;
+        } else if (typeof ch.lastMessageId === 'string' && isSnowflakeId(ch.lastMessageId)) {
+          if (existing?.lastMessageId && isSnowflakeId(existing.lastMessageId)) {
+            nextLastMessageId =
+              snowflakeToSortKey(ch.lastMessageId) >= snowflakeToSortKey(existing.lastMessageId)
+                ? ch.lastMessageId
+                : existing.lastMessageId;
+          } else {
+            nextLastMessageId = ch.lastMessageId;
+          }
+        }
+      }
 
       if (
         !existing ||
         existing.guildId !== nextGuildId ||
         existing.scope !== nextScope ||
         existing.name !== nextName ||
-        existing.parentId !== parentId
+        existing.parentId !== parentId ||
+        existing.channelType !== nextChannelType ||
+        existing.position !== nextPosition ||
+        existing.lastMessageId !== nextLastMessageId ||
+        existing.isArchived !== nextIsArchived ||
+        existing.inferredReadable !== nextInferredReadable
       ) {
         this.state.channels[ch.id] = {
           id: ch.id,
@@ -1316,6 +1457,11 @@ export class PassiveCdpSession {
           scope: nextScope,
           name: nextName,
           parentId,
+          ...(nextChannelType !== undefined ? { channelType: nextChannelType } : {}),
+          ...(nextPosition !== undefined ? { position: nextPosition } : {}),
+          ...(nextLastMessageId !== undefined ? { lastMessageId: nextLastMessageId } : {}),
+          ...(nextIsArchived !== undefined ? { isArchived: nextIsArchived } : {}),
+          ...(nextInferredReadable !== undefined ? { inferredReadable: nextInferredReadable } : {}),
         };
         dirChanged = true;
       }

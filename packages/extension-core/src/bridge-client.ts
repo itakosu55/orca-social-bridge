@@ -3,12 +3,17 @@
 import {
   isLoopbackUrl,
   maskSecretsInText,
+  type ChannelCoverageReport,
+  type ChannelCoverageStatus,
   type ConversationScope,
   type ConversationSummary,
+  type CoverageSummaryResult,
+  type CrawlPolicy,
   type FilterConfig,
   type FiltersFileSchema,
   type IngestBatchPayload,
   type NormalizedMessageEvent,
+  type SpaceCoverageResult,
   type SpaceSummary,
   type TimingConfig,
 } from '@orca-social-bridge/core';
@@ -129,6 +134,18 @@ export interface BridgeRolesResponse {
   roles: BridgeRoleItem[];
 }
 
+export type BridgeCoverageSummaryResponse = { ok: true } & CoverageSummaryResult;
+export type BridgeSpaceCoverageResponse = { ok: true } & SpaceCoverageResult;
+export type BridgeChannelCoverageResponse = { ok: true } & ChannelCoverageReport;
+
+export interface BridgeUpdateCoveragePolicyResponse {
+  ok: true;
+  targetType: 'space' | 'conversation';
+  id: string;
+  platform: string;
+  policy: CrawlPolicy;
+}
+
 export type BridgeApiErrorKind =
   | 'invalid_url'
   | 'missing_token'
@@ -154,7 +171,7 @@ function sanitizeBridgeError(message: string, token: string): string {
 async function requestBridgeJson<T>(
   settings: BridgeClientSettings,
   path: string,
-  init: { method: 'GET' | 'PUT'; body?: unknown } = { method: 'GET' },
+  init: { method: 'GET' | 'PUT' | 'PATCH'; body?: unknown } = { method: 'GET' },
   deps: BridgeClientDeps = {},
 ): Promise<BridgeApiResult<T>> {
   if (!isLoopbackUrl(settings.bridgeUrl)) {
@@ -405,6 +422,124 @@ export function listBridgeRoles(
 }
 
 /**
+ * サーバー別カバレッジ全体サマリ（GET /v1/coverage/summary）を取得する。
+ */
+export function getBridgeCoverageSummary(
+  settings: BridgeClientSettings,
+  params: {
+    platform?: string;
+    includeExcluded?: boolean;
+    includeInaccessible?: boolean;
+    includeNonText?: boolean;
+    q?: string;
+  } = {},
+  deps: BridgeClientDeps = {},
+): Promise<BridgeApiResult<BridgeCoverageSummaryResponse>> {
+  const qs = new URLSearchParams();
+  if (params.platform) qs.set('platform', params.platform);
+  if (params.includeExcluded !== undefined) qs.set('includeExcluded', String(params.includeExcluded));
+  if (params.includeInaccessible !== undefined) qs.set('includeInaccessible', String(params.includeInaccessible));
+  if (params.includeNonText !== undefined) qs.set('includeNonText', String(params.includeNonText));
+  if (params.q) qs.set('q', params.q);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestBridgeJson<BridgeCoverageSummaryResponse>(
+    settings,
+    `/v1/coverage/summary${suffix}`,
+    { method: 'GET' },
+    deps,
+  );
+}
+
+/**
+ * 指定サーバーのチャンネルツリー・カバレッジ詳細（GET /v1/coverage/space）を取得する。
+ */
+export function getBridgeSpaceCoverage(
+  settings: BridgeClientSettings,
+  params: {
+    spaceId: string;
+    platform?: string;
+    status?: ChannelCoverageStatus;
+    q?: string;
+    includeExcluded?: boolean;
+    includeInaccessible?: boolean;
+    includeNonText?: boolean;
+  },
+  deps: BridgeClientDeps = {},
+): Promise<BridgeApiResult<BridgeSpaceCoverageResponse>> {
+  const spaceId = params.spaceId.trim();
+  if (!spaceId) {
+    return Promise.resolve({
+      ok: false,
+      kind: 'validation',
+      error: 'サーバー ID（spaceId）を指定してください。',
+    });
+  }
+  const qs = new URLSearchParams({ spaceId });
+  if (params.platform) qs.set('platform', params.platform);
+  if (params.status) qs.set('status', params.status);
+  if (params.q) qs.set('q', params.q);
+  if (params.includeExcluded !== undefined) qs.set('includeExcluded', String(params.includeExcluded));
+  if (params.includeInaccessible !== undefined) qs.set('includeInaccessible', String(params.includeInaccessible));
+  if (params.includeNonText !== undefined) qs.set('includeNonText', String(params.includeNonText));
+  return requestBridgeJson<BridgeSpaceCoverageResponse>(
+    settings,
+    `/v1/coverage/space?${qs.toString()}`,
+    { method: 'GET' },
+    deps,
+  );
+}
+
+/**
+ * 単一チャンネルのカバレッジ詳細（GET /v1/coverage）を取得する。
+ */
+export function getBridgeChannelCoverage(
+  settings: BridgeClientSettings,
+  params: { conversationKey?: string; channelId?: string; platform?: string; after?: string; before?: string },
+  deps: BridgeClientDeps = {},
+): Promise<BridgeApiResult<BridgeChannelCoverageResponse>> {
+  const qs = new URLSearchParams();
+  if (params.conversationKey) qs.set('conversationKey', params.conversationKey);
+  if (params.channelId) qs.set('channelId', params.channelId);
+  if (params.platform) qs.set('platform', params.platform);
+  if (params.after) qs.set('after', params.after);
+  if (params.before) qs.set('before', params.before);
+  if (!params.conversationKey && !params.channelId) {
+    return Promise.resolve({
+      ok: false,
+      kind: 'validation',
+      error: 'conversationKey または channelId を指定してください。',
+    });
+  }
+  return requestBridgeJson<BridgeChannelCoverageResponse>(
+    settings,
+    `/v1/coverage?${qs.toString()}`,
+    { method: 'GET' },
+    deps,
+  );
+}
+
+/**
+ * サーバー／チャンネルの巡回ポリシーを更新する（PATCH /v1/coverage/policy）。
+ */
+export function updateBridgeCoveragePolicy(
+  settings: BridgeClientSettings,
+  body: {
+    targetType: 'space' | 'conversation';
+    id: string;
+    platform?: string;
+    policy: CrawlPolicy;
+  },
+  deps: BridgeClientDeps = {},
+): Promise<BridgeApiResult<BridgeUpdateCoveragePolicyResponse>> {
+  return requestBridgeJson<BridgeUpdateCoveragePolicyResponse>(
+    settings,
+    '/v1/coverage/policy',
+    { method: 'PATCH', body },
+    deps,
+  );
+}
+
+/**
  * ローカルブリッジ API を扱う型付きクライアントクラス。
  */
 export class BridgeClient {
@@ -448,6 +583,47 @@ export class BridgeClient {
 
   listRoles(guildId: string, platform?: string): Promise<BridgeApiResult<BridgeRolesResponse>> {
     return listBridgeRoles(this.settings, { guildId, platform }, this.deps);
+  }
+
+  getCoverageSummary(params?: {
+    platform?: string;
+    includeExcluded?: boolean;
+    includeInaccessible?: boolean;
+    includeNonText?: boolean;
+    q?: string;
+  }): Promise<BridgeApiResult<BridgeCoverageSummaryResponse>> {
+    return getBridgeCoverageSummary(this.settings, params, this.deps);
+  }
+
+  getSpaceCoverage(params: {
+    spaceId: string;
+    platform?: string;
+    status?: ChannelCoverageStatus;
+    q?: string;
+    includeExcluded?: boolean;
+    includeInaccessible?: boolean;
+    includeNonText?: boolean;
+  }): Promise<BridgeApiResult<BridgeSpaceCoverageResponse>> {
+    return getBridgeSpaceCoverage(this.settings, params, this.deps);
+  }
+
+  getChannelCoverage(params: {
+    conversationKey?: string;
+    channelId?: string;
+    platform?: string;
+    after?: string;
+    before?: string;
+  }): Promise<BridgeApiResult<BridgeChannelCoverageResponse>> {
+    return getBridgeChannelCoverage(this.settings, params, this.deps);
+  }
+
+  updateCoveragePolicy(body: {
+    targetType: 'space' | 'conversation';
+    id: string;
+    platform?: string;
+    policy: CrawlPolicy;
+  }): Promise<BridgeApiResult<BridgeUpdateCoveragePolicyResponse>> {
+    return updateBridgeCoveragePolicy(this.settings, body, this.deps);
   }
 }
 

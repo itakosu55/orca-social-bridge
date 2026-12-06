@@ -8,7 +8,9 @@
 
 import {
   sanitizeUrl,
+  type ChannelCoverageStatus,
   type ConversationScope,
+  type CrawlPolicy,
   type FiltersFileSchema,
   type IngestBatchPayload,
 } from '@orca-social-bridge/core';
@@ -29,6 +31,8 @@ import {
   type BridgeDeliveryStats,
   type BridgeHealthStats,
 } from '@orca-social-bridge/extension-core';
+import { validateSafeDiscordChannelNavigationUrl } from './shared/coverage-helpers.js';
+import { isMatchingOptionsUrl } from './sidepanel/open-options.js';
 
 const SESSION_STORAGE_KEY = 'orcaSocialBridgeSessionState';
 const BRIDGE_SETTINGS_KEY = 'orcaSocialBridgeSettings';
@@ -91,6 +95,21 @@ function broadcastUpdate(): void {
   }
 }
 
+function broadcastCoverageUpdated(reason: string): void {
+  const at = new Date().toISOString();
+  for (const port of uiPorts) {
+    try {
+      port.postMessage({
+        type: 'COVERAGE_UPDATED',
+        reason,
+        at,
+      });
+    } catch {
+      uiPorts.delete(port);
+    }
+  }
+}
+
 function schedulePersistAndBroadcast(): void {
   broadcastUpdate();
 
@@ -143,6 +162,13 @@ function enqueueBridgeBatch(batch: IngestBatchPayload): void {
         bridgeStats.lastError = null;
         if (bridgeStats.lastHealthStatus !== 'ok') {
           bridgeStats.lastHealthStatus = 'ok';
+        }
+        if (
+          (batch.coverageObservations?.length ?? 0) > 0 ||
+          (batch.events?.length ?? 0) > 0 ||
+          (batch.directory?.channels?.length ?? 0) > 0
+        ) {
+          broadcastCoverageUpdated('ingest');
         }
       } else {
         bridgeStats.sentErrors += 1;
@@ -479,7 +505,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== 'sidepanel-live') return;
+  if (port.name !== 'sidepanel-live' && port.name !== 'coverage-live') return;
   uiPorts.add(port);
   port.onDisconnect.addListener(() => {
     uiPorts.delete(port);
@@ -647,6 +673,110 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
           const result = await client.listRoles(guildId, platform);
           syncHealthStatusFromApiResult(result);
           sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'GET_COVERAGE_SUMMARY': {
+          const client = new BridgeClient(bridgeSettings);
+          const result = await client.getCoverageSummary({
+            platform: typeof message.platform === 'string' ? message.platform : undefined,
+            includeExcluded: typeof message.includeExcluded === 'boolean' ? message.includeExcluded : undefined,
+            includeInaccessible:
+              typeof message.includeInaccessible === 'boolean' ? message.includeInaccessible : undefined,
+            includeNonText: typeof message.includeNonText === 'boolean' ? message.includeNonText : undefined,
+            q: typeof message.q === 'string' ? message.q : undefined,
+          });
+          syncHealthStatusFromApiResult(result);
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'GET_SPACE_COVERAGE': {
+          const client = new BridgeClient(bridgeSettings);
+          const spaceId = typeof message.spaceId === 'string' ? message.spaceId : '';
+          const result = await client.getSpaceCoverage({
+            spaceId,
+            platform: typeof message.platform === 'string' ? message.platform : undefined,
+            status: typeof message.status === 'string' ? (message.status as ChannelCoverageStatus) : undefined,
+            q: typeof message.q === 'string' ? message.q : undefined,
+            includeExcluded: typeof message.includeExcluded === 'boolean' ? message.includeExcluded : undefined,
+            includeInaccessible:
+              typeof message.includeInaccessible === 'boolean' ? message.includeInaccessible : undefined,
+            includeNonText: typeof message.includeNonText === 'boolean' ? message.includeNonText : undefined,
+          });
+          syncHealthStatusFromApiResult(result);
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'GET_CHANNEL_COVERAGE': {
+          const client = new BridgeClient(bridgeSettings);
+          const result = await client.getChannelCoverage({
+            conversationKey: typeof message.conversationKey === 'string' ? message.conversationKey : undefined,
+            channelId: typeof message.channelId === 'string' ? message.channelId : undefined,
+            platform: typeof message.platform === 'string' ? message.platform : undefined,
+          });
+          syncHealthStatusFromApiResult(result);
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'UPDATE_COVERAGE_POLICY': {
+          const client = new BridgeClient(bridgeSettings);
+          const targetType = message.targetType === 'space' ? 'space' : 'conversation';
+          const id = typeof message.id === 'string' ? message.id : '';
+          const policy = message.policy as CrawlPolicy;
+          const platform = typeof message.platform === 'string' ? message.platform : undefined;
+          const result = await client.updateCoveragePolicy({ targetType, id, platform, policy });
+          syncHealthStatusFromApiResult(result);
+          if (result.ok) {
+            broadcastCoverageUpdated('policy');
+          }
+          sendResponse({ ...result, ...getEnvelope() });
+          break;
+        }
+        case 'NAVIGATE_ATTACHED_TAB': {
+          const safeUrl = validateSafeDiscordChannelNavigationUrl(message.url);
+          if (!safeUrl) {
+            sendResponse({
+              ok: false,
+              error: '安全でない遷移先 URL です（https://discord.com/channels/... のみ許可されています）。',
+            });
+            break;
+          }
+          const attachedTabId =
+            session.state.status === 'attached' ? session.state.attachedTab?.id : undefined;
+          if (typeof attachedTabId === 'number') {
+            const updatedTab = await chrome.tabs.update(attachedTabId, { url: safeUrl, active: true });
+            if (typeof updatedTab?.windowId === 'number') {
+              await chrome.windows?.update(updatedTab.windowId, { focused: true }).catch(() => undefined);
+            }
+            sendResponse({ ok: true, method: 'tabs.update', tabId: attachedTabId, url: safeUrl });
+            break;
+          }
+          if (message.allowNewTab === true) {
+            const createdTab = await chrome.tabs.create({ url: safeUrl, active: true });
+            sendResponse({ ok: true, method: 'tabs.create', tabId: createdTab?.id ?? null, url: safeUrl });
+            break;
+          }
+          sendResponse({
+            ok: false,
+            error: '監視中の Discord タブがアタッチされていません。ダッシュボードから監視を開始してください。',
+          });
+          break;
+        }
+        case 'OPEN_COVERAGE_PAGE': {
+          const coverageUrl = chrome.runtime.getURL('coverage/coverage.html');
+          const existingTabs = await chrome.tabs.query({ url: `${coverageUrl}*` }).catch(() => []);
+          const existing = existingTabs.find(
+            (t) => typeof t.id === 'number' && isMatchingOptionsUrl(t.url ?? '', coverageUrl),
+          );
+          if (existing && typeof existing.id === 'number') {
+            await chrome.tabs.update(existing.id, { active: true });
+            if (typeof existing.windowId === 'number') {
+              await chrome.windows?.update(existing.windowId, { focused: true }).catch(() => undefined);
+            }
+            sendResponse({ ok: true, method: 'tabs.update', tabId: existing.id });
+            break;
+          }
+          const created = await chrome.tabs.create({ url: coverageUrl, active: true });
+          sendResponse({ ok: true, method: 'tabs.create', tabId: created?.id ?? null });
           break;
         }
         default:

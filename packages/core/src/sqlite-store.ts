@@ -6,11 +6,14 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import {
+  buildCoverageJumpUrls,
+  classifyChannelCoverage,
   deriveIntervalFromObservation,
   evaluateEffectiveCoverage,
   extractIntervalBounds,
   findIntervalContainingSortKey,
   mergeCoverageIntervals,
+  onlineSessionsToCoverageIntervals,
   toCoverageIntervalRecord,
   type RawCoverageInterval,
 } from './coverage.js';
@@ -32,9 +35,15 @@ import {
   type AttachmentDownloadStatus,
   type AttachmentMeta,
   type ChannelCoverageReport,
+  type ChannelCoverageStatus,
   type ConversationScope,
   type ConversationSummary,
+  type CoverageCategoryItem,
+  type CoverageChannelItem,
   type CoverageObservation,
+  type CoverageSpaceSummaryItem,
+  type CoverageSummaryResult,
+  type CrawlPolicy,
   type DirectoryUpdatePayload,
   type ForwardEmbedSummary,
   type ForwardSnapshot,
@@ -60,6 +69,7 @@ import {
   type SearchMessagesOptions,
   type SearchMessagesResult,
   type SelfRoleUpdateEvent,
+  type SpaceCoverageResult,
   type SpaceSummary,
 } from './schema.js';
 import {
@@ -67,6 +77,8 @@ import {
   buildMessageSortKey,
   isSnowflakeId,
   snowflakeToSortKey,
+  snowflakeToTimestampIso,
+  sortKeyToSnowflake,
 } from './snowflake.js';
 
 export interface SqliteHistoryStoreOptions {
@@ -115,6 +127,7 @@ CREATE TABLE IF NOT EXISTS spaces (
   platform TEXT NOT NULL,
   space_id TEXT NOT NULL,
   name TEXT,
+  crawl_policy TEXT NOT NULL DEFAULT 'default',
   updated_at TEXT NOT NULL,
   PRIMARY KEY (platform, space_id)
 );
@@ -129,6 +142,12 @@ CREATE TABLE IF NOT EXISTS conversations (
   channel_id TEXT NOT NULL,
   channel_name TEXT,
   parent_channel_id TEXT,
+  channel_type INTEGER,
+  position INTEGER,
+  remote_last_message_id TEXT,
+  is_archived INTEGER NOT NULL DEFAULT 0,
+  inferred_readable INTEGER,
+  crawl_policy TEXT NOT NULL DEFAULT 'default',
   id_ordering TEXT NOT NULL DEFAULT 'snowflake',
   reached_beginning INTEGER NOT NULL DEFAULT 0,
   earliest_message_id TEXT,
@@ -383,6 +402,25 @@ function safeJsonParseArray<T>(raw: string | null | undefined): T[] {
   } catch {
     return [];
   }
+}
+
+function normalizeCrawlPolicy(raw: unknown): CrawlPolicy {
+  return raw === 'priority' || raw === 'excluded' ? raw : 'default';
+}
+
+function decodeTriStateBool(raw: unknown): boolean | null {
+  if (raw === 1 || raw === true) return true;
+  if (raw === 0 || raw === false) return false;
+  return null;
+}
+
+function pickNewerSnowflake(a: string | null | undefined, b: string | null | undefined): string | null {
+  const validA = isSnowflakeId(a) ? a : null;
+  const validB = isSnowflakeId(b) ? b : null;
+  if (validA && validB) {
+    return snowflakeToSortKey(validA) >= snowflakeToSortKey(validB) ? validA : validB;
+  }
+  return validA ?? validB ?? null;
 }
 
 function flattenForwardsText(forwards: readonly ForwardSnapshot[]): string {
@@ -649,6 +687,7 @@ export class SqliteHistoryStore {
     db.exec('PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     db.exec(SCHEMA_SQL);
     this.db = db;
+    this.ensureSchemaColumns(db);
     this.runSchemaMigrations(db);
 
     // 起動時に保持期間指定があれば古データ整理を実施
@@ -656,6 +695,41 @@ export class SqliteHistoryStore {
       this.pruneOlderThanDays(this.retentionDays);
     }
     return db;
+  }
+
+  /**
+   * 既存 DB を開いた際に不足カラムを冪等に ALTER TABLE 追加する（読み取り専用モードでは実行しない）。
+   */
+  private ensureSchemaColumns(db: DatabaseSync): void {
+    const addMissingColumns = (
+      table: string,
+      columns: Array<{ name: string; definition: string }>,
+    ): void => {
+      const infoRows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      const existing = new Set(infoRows.map((r) => r.name));
+      for (const col of columns) {
+        if (!existing.has(col.name)) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.definition}`);
+        }
+      }
+    };
+
+    addMissingColumns('spaces', [
+      { name: 'crawl_policy', definition: "TEXT NOT NULL DEFAULT 'default'" },
+    ]);
+
+    addMissingColumns('conversations', [
+      { name: 'channel_type', definition: 'INTEGER' },
+      { name: 'position', definition: 'INTEGER' },
+      { name: 'remote_last_message_id', definition: 'TEXT' },
+      { name: 'is_archived', definition: 'INTEGER NOT NULL DEFAULT 0' },
+      { name: 'inferred_readable', definition: 'INTEGER' },
+      { name: 'crawl_policy', definition: "TEXT NOT NULL DEFAULT 'default'" },
+    ]);
+
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_conversations_space_pos ON conversations(platform, space_id, position)',
+    );
   }
 
   private runSchemaMigrations(db: DatabaseSync): void {
@@ -883,28 +957,60 @@ export class SqliteHistoryStore {
     }
 
     if (Array.isArray(dir.channels)) {
+      const spaceNameStmt = db.prepare('SELECT name FROM spaces WHERE platform = ? AND space_id = ?');
+      const convUpsertStmt = db.prepare(
+        `INSERT INTO conversations(
+           conversation_key, platform, source, scope, space_id, space_name,
+           channel_id, channel_name, parent_channel_id,
+           channel_type, position, remote_last_message_id, is_archived, inferred_readable,
+           id_ordering, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(conversation_key) DO UPDATE SET
+           scope = CASE WHEN conversations.scope = 'unknown' AND excluded.scope != 'unknown' THEN excluded.scope ELSE conversations.scope END,
+           space_id = COALESCE(excluded.space_id, conversations.space_id),
+           space_name = COALESCE(excluded.space_name, conversations.space_name),
+           channel_name = COALESCE(excluded.channel_name, conversations.channel_name),
+           parent_channel_id = COALESCE(excluded.parent_channel_id, conversations.parent_channel_id),
+           channel_type = CASE WHEN ? = 1 THEN excluded.channel_type ELSE conversations.channel_type END,
+           position = CASE WHEN ? = 1 THEN excluded.position ELSE conversations.position END,
+           remote_last_message_id = CASE
+             WHEN ? = 1 AND excluded.remote_last_message_id IS NOT NULL THEN (
+               CASE
+                 WHEN conversations.remote_last_message_id IS NULL THEN excluded.remote_last_message_id
+                 WHEN length(excluded.remote_last_message_id) > length(conversations.remote_last_message_id)
+                   OR (length(excluded.remote_last_message_id) = length(conversations.remote_last_message_id)
+                       AND excluded.remote_last_message_id > conversations.remote_last_message_id)
+                 THEN excluded.remote_last_message_id
+                 ELSE conversations.remote_last_message_id
+               END
+             )
+             ELSE conversations.remote_last_message_id
+           END,
+           is_archived = CASE WHEN ? = 1 THEN excluded.is_archived ELSE conversations.is_archived END,
+           inferred_readable = CASE WHEN ? = 1 THEN excluded.inferred_readable ELSE conversations.inferred_readable END,
+           updated_at = excluded.updated_at`,
+      );
+
       for (const ch of dir.channels) {
         const conversationKey = `${dir.platform}:channel:${ch.id}`;
         let spaceName: string | null = null;
         if (ch.guildId) {
-          const sp = db
-            .prepare('SELECT name FROM spaces WHERE platform = ? AND space_id = ?')
-            .get(dir.platform, ch.guildId) as { name?: string | null } | undefined;
+          const sp = spaceNameStmt.get(dir.platform, ch.guildId) as { name?: string | null } | undefined;
           spaceName = sp?.name ?? null;
         }
-        db.prepare(
-          `INSERT INTO conversations(
-             conversation_key, platform, source, scope, space_id, space_name,
-             channel_id, channel_name, parent_channel_id, id_ordering, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(conversation_key) DO UPDATE SET
-             scope = CASE WHEN conversations.scope = 'unknown' AND excluded.scope != 'unknown' THEN excluded.scope ELSE conversations.scope END,
-             space_id = COALESCE(excluded.space_id, conversations.space_id),
-             space_name = COALESCE(excluded.space_name, conversations.space_name),
-             channel_name = COALESCE(excluded.channel_name, conversations.channel_name),
-             parent_channel_id = COALESCE(excluded.parent_channel_id, conversations.parent_channel_id),
-             updated_at = excluded.updated_at`,
-        ).run(
+        const hasChannelType = ch.channelType !== undefined ? 1 : 0;
+        const channelTypeVal = ch.channelType ?? null;
+        const hasPosition = ch.position !== undefined ? 1 : 0;
+        const positionVal = ch.position ?? null;
+        const hasLastMessageId = 'lastMessageId' in ch ? 1 : 0;
+        const lastMessageIdVal = isSnowflakeId(ch.lastMessageId) ? ch.lastMessageId : null;
+        const hasIsArchived = ch.isArchived !== undefined && ch.isArchived !== null ? 1 : 0;
+        const isArchivedVal = ch.isArchived ? 1 : 0;
+        const hasInferredReadable = ch.inferredReadable !== undefined ? 1 : 0;
+        const inferredReadableVal =
+          ch.inferredReadable === true ? 1 : ch.inferredReadable === false ? 0 : null;
+
+        convUpsertStmt.run(
           conversationKey,
           dir.platform,
           dir.source,
@@ -914,8 +1020,18 @@ export class SqliteHistoryStore {
           ch.id,
           ch.name,
           ch.parentId,
+          channelTypeVal,
+          positionVal,
+          lastMessageIdVal,
+          isArchivedVal,
+          inferredReadableVal,
           dir.platform === 'discord' ? 'snowflake' : 'timestamp',
           nowIso,
+          hasChannelType,
+          hasPosition,
+          hasLastMessageId,
+          hasIsArchived,
+          hasInferredReadable,
         );
         count += 1;
       }
@@ -1051,18 +1167,30 @@ export class SqliteHistoryStore {
       resolvedSpaceName = sp?.name ?? null;
     }
 
+    const candidateRemoteLastId = !m.isDeleted && isSnowflake && captureOrigin !== 'ws_delete' ? m.id : null;
+
     db.prepare(
       `INSERT INTO conversations(
          conversation_key, platform, source, scope, space_id, space_name,
          channel_id, channel_name, parent_channel_id, id_ordering,
+         remote_last_message_id,
          earliest_message_id, latest_message_id, last_message_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(conversation_key) DO UPDATE SET
          scope = CASE WHEN conversations.scope = 'unknown' AND excluded.scope != 'unknown' THEN excluded.scope ELSE conversations.scope END,
          space_id = COALESCE(excluded.space_id, conversations.space_id),
          space_name = COALESCE(excluded.space_name, conversations.space_name),
          channel_name = COALESCE(excluded.channel_name, conversations.channel_name),
          parent_channel_id = COALESCE(excluded.parent_channel_id, conversations.parent_channel_id),
+         remote_last_message_id = CASE
+           WHEN excluded.remote_last_message_id IS NULL THEN conversations.remote_last_message_id
+           WHEN conversations.remote_last_message_id IS NULL THEN excluded.remote_last_message_id
+           WHEN length(excluded.remote_last_message_id) > length(conversations.remote_last_message_id)
+             OR (length(excluded.remote_last_message_id) = length(conversations.remote_last_message_id)
+                 AND excluded.remote_last_message_id > conversations.remote_last_message_id)
+           THEN excluded.remote_last_message_id
+           ELSE conversations.remote_last_message_id
+         END,
          last_message_at = CASE
            WHEN conversations.last_message_at IS NULL OR excluded.last_message_at >= conversations.last_message_at
            THEN excluded.last_message_at
@@ -1080,6 +1208,7 @@ export class SqliteHistoryStore {
       event.channel.name,
       event.channel.parentId ?? null,
       isSnowflake ? 'snowflake' : 'timestamp',
+      candidateRemoteLastId,
       m.id,
       m.id,
       msgTs,
@@ -1971,6 +2100,7 @@ export class SqliteHistoryStore {
     const inferredChannelId = parts.length >= 3 ? parts.slice(2).join(':') : conversationKey;
 
     if (!db) {
+      const createdAt = isSnowflakeId(inferredChannelId) ? snowflakeToTimestampIso(inferredChannelId) : null;
       return {
         conversationKey,
         platform: inferredPlatform,
@@ -1985,6 +2115,17 @@ export class SqliteHistoryStore {
         onlineSessions: [],
         possibleGaps: [{ from: null, to: new Date().toISOString(), reason: 'no_coverage' }],
         channelJumpUrl: null,
+        status: 'unstarted',
+        channelType: null,
+        position: null,
+        isArchived: false,
+        inferredReadable: null,
+        crawlPolicy: 'default',
+        remoteLastMessageId: null,
+        createdAt,
+        oldestJumpUrl: null,
+        firstGapJumpUrl: null,
+        hasActiveOnlineSession: false,
       };
     }
 
@@ -2000,16 +2141,57 @@ export class SqliteHistoryStore {
     const channelName = (conv?.channel_name as string | null) ?? null;
     const parentChannelId = (conv?.parent_channel_id as string | null) ?? null;
     const reachedBeginning = Number(conv?.reached_beginning ?? 0) === 1;
+    const channelType = typeof conv?.channel_type === 'number' ? conv.channel_type : null;
+    const position = typeof conv?.position === 'number' ? conv.position : null;
+    const isArchived = Number(conv?.is_archived ?? 0) === 1;
+    const inferredReadable = decodeTriStateBool(conv?.inferred_readable);
+    const channelPolicy = normalizeCrawlPolicy(conv?.crawl_policy);
+    const remoteLastMessageId =
+      typeof conv?.remote_last_message_id === 'string' && isSnowflakeId(conv.remote_last_message_id)
+        ? conv.remote_last_message_id
+        : null;
+
+    let spacePolicy: CrawlPolicy = 'default';
+    const effectiveSpaceKey = spaceId ?? (scope === 'dm' || scope === 'group' ? '@me' : null);
+    if (effectiveSpaceKey) {
+      try {
+        const spRow = db
+          .prepare('SELECT * FROM spaces WHERE platform = ? AND space_id = ?')
+          .get(platform, effectiveSpaceKey) as Record<string, unknown> | undefined;
+        spacePolicy = normalizeCrawlPolicy(spRow?.crawl_policy);
+      } catch {
+        // 古い読み取り専用 DB（spaces テーブル未生成）互換
+      }
+    }
 
     const msgStats = db
       .prepare(
         `SELECT COUNT(*) AS cnt,
                 MIN(COALESCE(timestamp, captured_at)) AS earliest_at,
-                MAX(COALESCE(timestamp, captured_at)) AS latest_at
+                MAX(COALESCE(timestamp, captured_at)) AS latest_at,
+                MIN(sort_key) AS min_sort_key,
+                MAX(sort_key) AS max_sort_key
          FROM messages
          WHERE conversation_key = ? AND is_deleted = 0`,
       )
-      .get(conversationKey) as { cnt?: number; earliest_at?: string | null; latest_at?: string | null } | undefined;
+      .get(conversationKey) as
+      | {
+          cnt?: number;
+          earliest_at?: string | null;
+          latest_at?: string | null;
+          min_sort_key?: string | null;
+          max_sort_key?: string | null;
+        }
+      | undefined;
+
+    const earliestMsgId =
+      msgStats?.min_sort_key && msgStats.min_sort_key.startsWith('sf:')
+        ? sortKeyToSnowflake(msgStats.min_sort_key)
+        : null;
+    const latestMsgId =
+      msgStats?.max_sort_key && msgStats.max_sort_key.startsWith('sf:')
+        ? sortKeyToSnowflake(msgStats.max_sort_key)
+        : null;
 
     const intervalRows = db
       .prepare(
@@ -2083,12 +2265,36 @@ export class SqliteHistoryStore {
       channelIntervals,
       onlineSessions,
       reachedBeginning,
+      remoteLastMessageId,
     });
 
-    const channelJumpUrl =
-      platform === 'discord'
-        ? buildDiscordJumpUrl({ guildId: spaceId, scope, channelId, messageId: null })
-        : null;
+    const messageCount = Number(msgStats?.cnt ?? 0);
+    const classified = classifyChannelCoverage({
+      channelType,
+      channelPolicy,
+      spacePolicy,
+      reachedBeginning,
+      messageCount,
+      channelIntervals,
+      possibleGaps: evaluated.possibleGaps,
+      remoteLastMessageId,
+    });
+
+    const jumpUrls = buildCoverageJumpUrls({
+      platform,
+      guildId: spaceId,
+      scope,
+      channelId,
+      earliestMessageId: earliestMsgId,
+      latestMessageId: latestMsgId,
+      channelIntervals,
+      effectiveIntervals: evaluated.effectiveIntervals,
+      possibleGaps: evaluated.possibleGaps,
+    });
+
+    const createdAt = isSnowflakeId(channelId)
+      ? snowflakeToTimestampIso(channelId)
+      : (msgStats?.earliest_at ?? null);
 
     return {
       conversationKey,
@@ -2096,14 +2302,25 @@ export class SqliteHistoryStore {
       scope,
       guild: spaceId ? { id: spaceId, name: spaceName } : null,
       channel: { id: channelId, name: channelName, parentId: parentChannelId },
-      reachedBeginning,
-      messageCount: Number(msgStats?.cnt ?? 0),
+      reachedBeginning: classified.reachedBeginning,
+      messageCount,
       earliestMessageAt: msgStats?.earliest_at ?? null,
       latestMessageAt: msgStats?.latest_at ?? null,
       coverageIntervals: channelIntervals.map(toCoverageIntervalRecord),
       onlineSessions,
       possibleGaps: evaluated.possibleGaps,
-      channelJumpUrl,
+      channelJumpUrl: jumpUrls.channelJumpUrl,
+      status: classified.status,
+      channelType,
+      position,
+      isArchived,
+      inferredReadable,
+      crawlPolicy: classified.effectivePolicy,
+      remoteLastMessageId,
+      createdAt,
+      oldestJumpUrl: jumpUrls.oldestJumpUrl,
+      firstGapJumpUrl: jumpUrls.firstGapJumpUrl,
+      hasActiveOnlineSession: evaluated.hasActiveOnlineSession,
     };
   }
 
@@ -3882,6 +4099,820 @@ export class SqliteHistoryStore {
       nextAfterMessageId,
       coverage,
     };
+  }
+
+  getCoverageSummary(
+    opts: {
+      platform?: string;
+      includeExcluded?: boolean;
+      includeInaccessible?: boolean;
+      includeNonText?: boolean;
+      q?: string;
+      allowedGuildIds?: readonly string[];
+      mentionGuildMode?: MentionGuildMode;
+      nowIso?: string;
+    } = {},
+  ): CoverageSummaryResult {
+    const platform = (opts.platform ?? 'discord').trim() || 'discord';
+    const nowIso = opts.nowIso ?? new Date().toISOString();
+    const db = this.getReadableDb();
+    if (!db) {
+      return {
+        platform,
+        generatedAt: nowIso,
+        totals: {
+          spaceCount: 0,
+          targetChannels: 0,
+          completeCount: 0,
+          emptyCount: 0,
+          gappedCount: 0,
+          partialCount: 0,
+          unstartedCount: 0,
+          excludedCount: 0,
+          inaccessibleCount: 0,
+          nonTextCount: 0,
+          progressRatio: 0,
+          totalMessages: 0,
+        },
+        spaces: [],
+      };
+    }
+
+    const spacesMap = new Map<string, { name: string | null; crawlPolicy: CrawlPolicy }>();
+    try {
+      const spaceRows = db
+        .prepare('SELECT * FROM spaces WHERE platform = ?')
+        .all(platform) as Array<Record<string, unknown>>;
+      for (const r of spaceRows) {
+        const sid = String(r.space_id);
+        spacesMap.set(sid, {
+          name: (r.name as string | null) ?? null,
+          crawlPolicy: normalizeCrawlPolicy(r.crawl_policy),
+        });
+      }
+    } catch {
+      // 古い読み取り専用 DB（spaces テーブル未生成）互換
+    }
+
+    const convRows = db
+      .prepare('SELECT * FROM conversations WHERE platform = ?')
+      .all(platform) as Array<Record<string, unknown>>;
+
+    const msgAggMap = new Map<
+      string,
+      { cnt: number; earliestAt: string | null; latestAt: string | null; minSortKey: string | null; maxSortKey: string | null }
+    >();
+    const msgAggRows = db
+      .prepare(
+        `SELECT conversation_key, COUNT(*) AS cnt,
+                MIN(COALESCE(timestamp, captured_at)) AS earliest_at,
+                MAX(COALESCE(timestamp, captured_at)) AS latest_at,
+                MIN(sort_key) AS min_sort_key,
+                MAX(sort_key) AS max_sort_key
+         FROM messages
+         WHERE platform = ? AND is_deleted = 0
+         GROUP BY conversation_key`,
+      )
+      .all(platform) as Array<{
+      conversation_key: string;
+      cnt: number;
+      earliest_at: string | null;
+      latest_at: string | null;
+      min_sort_key: string | null;
+      max_sort_key: string | null;
+    }>;
+    for (const r of msgAggRows) {
+      msgAggMap.set(r.conversation_key, {
+        cnt: Number(r.cnt ?? 0),
+        earliestAt: r.earliest_at ?? null,
+        latestAt: r.latest_at ?? null,
+        minSortKey: r.min_sort_key ?? null,
+        maxSortKey: r.max_sort_key ?? null,
+      });
+    }
+
+    const intervalsByConv = new Map<string, RawCoverageInterval[]>();
+    const intervalRows = db
+      .prepare(
+        `SELECT ci.conversation_key, ci.start_sort_key, ci.end_sort_key, ci.start_message_id,
+                ci.end_message_id, ci.includes_beginning, ci.source_kind, ci.observed_at
+         FROM coverage_intervals ci
+         JOIN conversations c ON c.conversation_key = ci.conversation_key
+         WHERE c.platform = ?
+         ORDER BY ci.conversation_key ASC, ci.start_sort_key ASC`,
+      )
+      .all(platform) as Array<{
+      conversation_key: string;
+      start_sort_key: string;
+      end_sort_key: string;
+      start_message_id: string | null;
+      end_message_id: string | null;
+      includes_beginning: number;
+      source_kind: string;
+      observed_at: string;
+    }>;
+    for (const r of intervalRows) {
+      let arr = intervalsByConv.get(r.conversation_key);
+      if (!arr) {
+        arr = [];
+        intervalsByConv.set(r.conversation_key, arr);
+      }
+      arr.push({
+        startSortKey: r.start_sort_key,
+        endSortKey: r.end_sort_key,
+        startMessageId: r.start_message_id,
+        endMessageId: r.end_message_id,
+        includesBeginning: r.includes_beginning === 1,
+        sourceKind: r.source_kind,
+        observedAt: r.observed_at,
+      });
+    }
+
+    const sessionRows = db
+      .prepare(
+        `SELECT session_id, platform, started_at, last_seen_at, ended_at, start_reason, end_reason, had_decode_gap
+         FROM online_sessions
+         WHERE platform = ?
+         ORDER BY started_at ASC`,
+      )
+      .all(platform) as Array<{
+      session_id: string;
+      platform: string;
+      started_at: string;
+      last_seen_at: string;
+      ended_at: string | null;
+      start_reason: string;
+      end_reason: string | null;
+      had_decode_gap: number;
+    }>;
+    const onlineSessions: OnlineSessionRecord[] = sessionRows.map((s) => ({
+      sessionId: s.session_id,
+      platform: s.platform,
+      startedAt: s.started_at,
+      lastSeenAt: s.last_seen_at,
+      endedAt: s.ended_at,
+      startReason: s.start_reason,
+      endReason: s.end_reason,
+      hadDecodeGap: s.had_decode_gap === 1,
+    }));
+    const precomputedWsIntervals = onlineSessionsToCoverageIntervals(onlineSessions);
+    const precomputedHasActiveOnlineSession = onlineSessions.some((s) => s.endedAt === null && !s.hadDecodeGap);
+
+    const selfRoleCountMap = new Map<string, number>();
+    try {
+      const srRows = db
+        .prepare('SELECT space_id, role_ids_json FROM self_guild_roles WHERE platform = ?')
+        .all(platform) as Array<{ space_id: string; role_ids_json: string }>;
+      for (const sr of srRows) {
+        selfRoleCountMap.set(sr.space_id, safeJsonParseArray<string>(sr.role_ids_json).length);
+      }
+    } catch {
+      // 古い読み取り専用 DB 互換
+    }
+
+    const allowedSet = new Set(opts.allowedGuildIds ?? []);
+    const mode = opts.mentionGuildMode ?? 'allowlist';
+
+    interface SpaceAcc {
+      spaceId: string;
+      name: string | null;
+      isDmSpace: boolean;
+      crawlPolicy: CrawlPolicy;
+      totalChannels: number;
+      targetChannels: number;
+      completeCount: number;
+      emptyCount: number;
+      gappedCount: number;
+      partialCount: number;
+      unstartedCount: number;
+      excludedCount: number;
+      inaccessibleCount: number;
+      nonTextCount: number;
+      messageCount: number;
+      lastMessageAt: string | null;
+    }
+
+    const accMap = new Map<string, SpaceAcc>();
+    const ensureSpaceAcc = (sid: string, fallbackName: string | null, isDm: boolean): SpaceAcc => {
+      let acc = accMap.get(sid);
+      if (!acc) {
+        const spInfo = spacesMap.get(sid);
+        acc = {
+          spaceId: sid,
+          name: spInfo?.name ?? fallbackName ?? (isDm ? 'DM / グループ DM' : null),
+          isDmSpace: isDm,
+          crawlPolicy: spInfo?.crawlPolicy ?? 'default',
+          totalChannels: 0,
+          targetChannels: 0,
+          completeCount: 0,
+          emptyCount: 0,
+          gappedCount: 0,
+          partialCount: 0,
+          unstartedCount: 0,
+          excludedCount: 0,
+          inaccessibleCount: 0,
+          nonTextCount: 0,
+          messageCount: 0,
+          lastMessageAt: null,
+        };
+        accMap.set(sid, acc);
+      } else if (!acc.name && fallbackName) {
+        acc.name = fallbackName;
+      }
+      return acc;
+    };
+
+    for (const [sid, info] of spacesMap.entries()) {
+      ensureSpaceAcc(sid, info.name, sid === '@me');
+    }
+
+    const includeInaccessible = opts.includeInaccessible === true;
+
+    for (const conv of convRows) {
+      const convKey = String(conv.conversation_key);
+      const scope = String(conv.scope) as ConversationScope;
+      const rawSpaceId = (conv.space_id as string | null) ?? null;
+      const isDm = rawSpaceId === '@me' || (!rawSpaceId && (scope === 'dm' || scope === 'group'));
+      const spaceKey = isDm ? '@me' : rawSpaceId;
+      if (!spaceKey) continue;
+
+      const acc = ensureSpaceAcc(spaceKey, (conv.space_name as string | null) ?? null, isDm);
+      const msgAgg = msgAggMap.get(convKey);
+      const msgCount = msgAgg?.cnt ?? 0;
+      acc.totalChannels += 1;
+      acc.messageCount += msgCount;
+
+      const convLastAt = (msgAgg?.latestAt ?? (conv.last_message_at as string | null) ?? null);
+      if (convLastAt && (!acc.lastMessageAt || convLastAt > acc.lastMessageAt)) {
+        acc.lastMessageAt = convLastAt;
+      }
+
+      const channelType = typeof conv.channel_type === 'number' ? conv.channel_type : null;
+      const channelPolicy = normalizeCrawlPolicy(conv.crawl_policy);
+      const inferredReadable = decodeTriStateBool(conv.inferred_readable);
+      const reachedBeginning = Number(conv.reached_beginning ?? 0) === 1;
+      const remoteLastMessageId =
+        typeof conv.remote_last_message_id === 'string' && isSnowflakeId(conv.remote_last_message_id)
+          ? conv.remote_last_message_id
+          : null;
+      const channelIntervals = intervalsByConv.get(convKey) ?? [];
+
+      const evaluated = evaluateEffectiveCoverage({
+        channelIntervals,
+        onlineSessions,
+        reachedBeginning,
+        remoteLastMessageId,
+        nowIso,
+        precomputedWsIntervals,
+        precomputedHasActiveOnlineSession,
+      });
+
+      const classified = classifyChannelCoverage({
+        channelType,
+        channelPolicy,
+        spacePolicy: acc.crawlPolicy,
+        reachedBeginning,
+        messageCount: msgCount,
+        channelIntervals,
+        possibleGaps: evaluated.possibleGaps,
+        remoteLastMessageId,
+      });
+
+      if (classified.status === 'excluded') {
+        if (classified.isNonTextChannel) {
+          acc.nonTextCount += 1;
+        } else {
+          acc.excludedCount += 1;
+        }
+        continue;
+      }
+
+      if (!includeInaccessible && inferredReadable === false) {
+        acc.inaccessibleCount += 1;
+        continue;
+      }
+
+      acc.targetChannels += 1;
+      if (classified.status === 'complete') acc.completeCount += 1;
+      else if (classified.status === 'empty') acc.emptyCount += 1;
+      else if (classified.status === 'gapped') acc.gappedCount += 1;
+      else if (classified.status === 'partial') acc.partialCount += 1;
+      else acc.unstartedCount += 1;
+    }
+
+    const q = opts.q?.trim().toLowerCase() ?? '';
+    const includeExcludedSpaces = opts.includeExcluded !== false;
+
+    const spaces: CoverageSpaceSummaryItem[] = [];
+    for (const acc of accMap.values()) {
+      if (!includeExcludedSpaces && acc.crawlPolicy === 'excluded') {
+        continue;
+      }
+      if (q) {
+        const hayName = (acc.name ?? '').toLowerCase();
+        const hayId = acc.spaceId.toLowerCase();
+        if (!hayName.includes(q) && !hayId.includes(q)) {
+          continue;
+        }
+      }
+      const doneCount = acc.completeCount + acc.emptyCount;
+      const progressRatio = acc.targetChannels > 0 ? doneCount / acc.targetChannels : 0;
+      spaces.push({
+        platform,
+        spaceId: acc.spaceId,
+        name: acc.name,
+        isDmSpace: acc.isDmSpace,
+        crawlPolicy: acc.crawlPolicy,
+        mentionOptedIn: acc.isDmSpace ? true : mode === 'all' || allowedSet.has(acc.spaceId),
+        totalChannels: acc.totalChannels,
+        targetChannels: acc.targetChannels,
+        completeCount: acc.completeCount,
+        emptyCount: acc.emptyCount,
+        gappedCount: acc.gappedCount,
+        partialCount: acc.partialCount,
+        unstartedCount: acc.unstartedCount,
+        excludedCount: acc.excludedCount,
+        inaccessibleCount: acc.inaccessibleCount,
+        nonTextCount: acc.nonTextCount,
+        progressRatio,
+        messageCount: acc.messageCount,
+        lastMessageAt: acc.lastMessageAt,
+        selfRoleCount: selfRoleCountMap.get(acc.spaceId) ?? 0,
+      });
+    }
+
+    spaces.sort((a, b) => {
+      const policyRank = (p: CrawlPolicy): number => (p === 'priority' ? 0 : p === 'default' ? 1 : 2);
+      const pr = policyRank(a.crawlPolicy) - policyRank(b.crawlPolicy);
+      if (pr !== 0) return pr;
+      if (a.isDmSpace !== b.isDmSpace) return a.isDmSpace ? -1 : 1;
+      const aOpen = a.gappedCount + a.partialCount + a.unstartedCount;
+      const bOpen = b.gappedCount + b.partialCount + b.unstartedCount;
+      if (aOpen !== bOpen) return bOpen - aOpen;
+      return (a.name ?? a.spaceId).localeCompare(b.name ?? b.spaceId, 'ja');
+    });
+
+    const totals = {
+      spaceCount: spaces.length,
+      targetChannels: 0,
+      completeCount: 0,
+      emptyCount: 0,
+      gappedCount: 0,
+      partialCount: 0,
+      unstartedCount: 0,
+      excludedCount: 0,
+      inaccessibleCount: 0,
+      nonTextCount: 0,
+      progressRatio: 0,
+      totalMessages: 0,
+    };
+    for (const s of spaces) {
+      totals.targetChannels += s.targetChannels;
+      totals.completeCount += s.completeCount;
+      totals.emptyCount += s.emptyCount;
+      totals.gappedCount += s.gappedCount;
+      totals.partialCount += s.partialCount;
+      totals.unstartedCount += s.unstartedCount;
+      totals.excludedCount += s.excludedCount;
+      totals.inaccessibleCount += s.inaccessibleCount;
+      totals.nonTextCount += s.nonTextCount;
+      totals.totalMessages += s.messageCount;
+    }
+    totals.progressRatio =
+      totals.targetChannels > 0 ? (totals.completeCount + totals.emptyCount) / totals.targetChannels : 0;
+
+    return {
+      platform,
+      generatedAt: nowIso,
+      totals,
+      spaces,
+    };
+  }
+
+  getSpaceCoverage(opts: {
+    spaceId: string;
+    platform?: string;
+    status?: ChannelCoverageStatus;
+    q?: string;
+    includeExcluded?: boolean;
+    includeInaccessible?: boolean;
+    includeNonText?: boolean;
+    allowedGuildIds?: readonly string[];
+    mentionGuildMode?: MentionGuildMode;
+    nowIso?: string;
+  }): SpaceCoverageResult {
+    const platform = (opts.platform ?? 'discord').trim() || 'discord';
+    const spaceId = opts.spaceId.trim();
+    const isDmSpace = spaceId === '@me';
+    const nowIso = opts.nowIso ?? new Date().toISOString();
+    const db = this.getReadableDb();
+
+    const allowedSet = new Set(opts.allowedGuildIds ?? []);
+    const mode = opts.mentionGuildMode ?? 'allowlist';
+    const mentionOptedIn = isDmSpace ? true : mode === 'all' || allowedSet.has(spaceId);
+
+    if (!db || !spaceId) {
+      return {
+        platform,
+        spaceId,
+        name: isDmSpace ? 'DM / グループ DM' : null,
+        isDmSpace,
+        crawlPolicy: 'default',
+        mentionOptedIn,
+        generatedAt: nowIso,
+        summary: {
+          targetChannels: 0,
+          completeCount: 0,
+          emptyCount: 0,
+          gappedCount: 0,
+          partialCount: 0,
+          unstartedCount: 0,
+          excludedCount: 0,
+          inaccessibleCount: 0,
+          nonTextCount: 0,
+          progressRatio: 0,
+          totalMessages: 0,
+        },
+        categories: [],
+        channels: [],
+      };
+    }
+
+    let spRow: Record<string, unknown> | undefined;
+    try {
+      spRow = db
+        .prepare('SELECT * FROM spaces WHERE platform = ? AND space_id = ?')
+        .get(platform, spaceId) as Record<string, unknown> | undefined;
+    } catch {
+      // 古い読み取り専用 DB（spaces テーブル未生成）互換
+    }
+    const spacePolicy = normalizeCrawlPolicy(spRow?.crawl_policy);
+    let spaceName = (spRow?.name as string | null) ?? (isDmSpace ? 'DM / グループ DM' : null);
+
+    const convRows = isDmSpace
+      ? (db
+          .prepare(
+            "SELECT * FROM conversations WHERE platform = ? AND (space_id = '@me' OR (space_id IS NULL AND scope IN ('dm', 'group')))",
+          )
+          .all(platform) as Array<Record<string, unknown>>)
+      : (db
+          .prepare('SELECT * FROM conversations WHERE platform = ? AND space_id = ?')
+          .all(platform, spaceId) as Array<Record<string, unknown>>);
+
+    if (!spaceName) {
+      for (const r of convRows) {
+        if (typeof r.space_name === 'string' && r.space_name.trim()) {
+          spaceName = r.space_name;
+          break;
+        }
+      }
+    }
+
+    const msgAggMap = new Map<
+      string,
+      { cnt: number; earliestAt: string | null; latestAt: string | null; minSortKey: string | null; maxSortKey: string | null }
+    >();
+    const msgAggRows = (
+      isDmSpace
+        ? db
+            .prepare(
+              `SELECT m.conversation_key, COUNT(*) AS cnt,
+                      MIN(COALESCE(m.timestamp, m.captured_at)) AS earliest_at,
+                      MAX(COALESCE(m.timestamp, m.captured_at)) AS latest_at,
+                      MIN(m.sort_key) AS min_sort_key,
+                      MAX(m.sort_key) AS max_sort_key
+               FROM messages m
+               JOIN conversations c ON c.conversation_key = m.conversation_key
+               WHERE c.platform = ? AND (c.space_id = '@me' OR (c.space_id IS NULL AND c.scope IN ('dm', 'group')))
+                 AND m.is_deleted = 0
+               GROUP BY m.conversation_key`,
+            )
+            .all(platform)
+        : db
+            .prepare(
+              `SELECT m.conversation_key, COUNT(*) AS cnt,
+                      MIN(COALESCE(m.timestamp, m.captured_at)) AS earliest_at,
+                      MAX(COALESCE(m.timestamp, m.captured_at)) AS latest_at,
+                      MIN(m.sort_key) AS min_sort_key,
+                      MAX(m.sort_key) AS max_sort_key
+               FROM messages m
+               JOIN conversations c ON c.conversation_key = m.conversation_key
+               WHERE c.platform = ? AND c.space_id = ? AND m.is_deleted = 0
+               GROUP BY m.conversation_key`,
+            )
+            .all(platform, spaceId)
+    ) as Array<{
+      conversation_key: string;
+      cnt: number;
+      earliest_at: string | null;
+      latest_at: string | null;
+      min_sort_key: string | null;
+      max_sort_key: string | null;
+    }>;
+    for (const r of msgAggRows) {
+      msgAggMap.set(r.conversation_key, {
+        cnt: Number(r.cnt ?? 0),
+        earliestAt: r.earliest_at ?? null,
+        latestAt: r.latest_at ?? null,
+        minSortKey: r.min_sort_key ?? null,
+        maxSortKey: r.max_sort_key ?? null,
+      });
+    }
+
+    const intervalsByConv = new Map<string, RawCoverageInterval[]>();
+    const intervalRows = (
+      isDmSpace
+        ? db
+            .prepare(
+              `SELECT ci.conversation_key, ci.start_sort_key, ci.end_sort_key, ci.start_message_id,
+                      ci.end_message_id, ci.includes_beginning, ci.source_kind, ci.observed_at
+               FROM coverage_intervals ci
+               JOIN conversations c ON c.conversation_key = ci.conversation_key
+               WHERE c.platform = ? AND (c.space_id = '@me' OR (c.space_id IS NULL AND c.scope IN ('dm', 'group')))
+               ORDER BY ci.conversation_key ASC, ci.start_sort_key ASC`,
+            )
+            .all(platform)
+        : db
+            .prepare(
+              `SELECT ci.conversation_key, ci.start_sort_key, ci.end_sort_key, ci.start_message_id,
+                      ci.end_message_id, ci.includes_beginning, ci.source_kind, ci.observed_at
+               FROM coverage_intervals ci
+               JOIN conversations c ON c.conversation_key = ci.conversation_key
+               WHERE c.platform = ? AND c.space_id = ?
+               ORDER BY ci.conversation_key ASC, ci.start_sort_key ASC`,
+            )
+            .all(platform, spaceId)
+    ) as Array<{
+      conversation_key: string;
+      start_sort_key: string;
+      end_sort_key: string;
+      start_message_id: string | null;
+      end_message_id: string | null;
+      includes_beginning: number;
+      source_kind: string;
+      observed_at: string;
+    }>;
+    for (const r of intervalRows) {
+      let arr = intervalsByConv.get(r.conversation_key);
+      if (!arr) {
+        arr = [];
+        intervalsByConv.set(r.conversation_key, arr);
+      }
+      arr.push({
+        startSortKey: r.start_sort_key,
+        endSortKey: r.end_sort_key,
+        startMessageId: r.start_message_id,
+        endMessageId: r.end_message_id,
+        includesBeginning: r.includes_beginning === 1,
+        sourceKind: r.source_kind,
+        observedAt: r.observed_at,
+      });
+    }
+
+    const sessionRows = db
+      .prepare(
+        `SELECT session_id, platform, started_at, last_seen_at, ended_at, start_reason, end_reason, had_decode_gap
+         FROM online_sessions
+         WHERE platform = ?
+         ORDER BY started_at ASC`,
+      )
+      .all(platform) as Array<{
+      session_id: string;
+      platform: string;
+      started_at: string;
+      last_seen_at: string;
+      ended_at: string | null;
+      start_reason: string;
+      end_reason: string | null;
+      had_decode_gap: number;
+    }>;
+    const onlineSessions: OnlineSessionRecord[] = sessionRows.map((s) => ({
+      sessionId: s.session_id,
+      platform: s.platform,
+      startedAt: s.started_at,
+      lastSeenAt: s.last_seen_at,
+      endedAt: s.ended_at,
+      startReason: s.start_reason,
+      endReason: s.end_reason,
+      hadDecodeGap: s.had_decode_gap === 1,
+    }));
+    const precomputedWsIntervals = onlineSessionsToCoverageIntervals(onlineSessions);
+    const precomputedHasActiveOnlineSession = onlineSessions.some((s) => s.endedAt === null && !s.hadDecodeGap);
+
+    const categories: CoverageCategoryItem[] = [];
+    const allChannels: CoverageChannelItem[] = [];
+    const summary = {
+      targetChannels: 0,
+      completeCount: 0,
+      emptyCount: 0,
+      gappedCount: 0,
+      partialCount: 0,
+      unstartedCount: 0,
+      excludedCount: 0,
+      inaccessibleCount: 0,
+      nonTextCount: 0,
+      progressRatio: 0,
+      totalMessages: 0,
+    };
+
+    const countInaccessibleAsTarget = opts.includeInaccessible === true;
+
+    for (const conv of convRows) {
+      const convKey = String(conv.conversation_key);
+      const scope = String(conv.scope) as ConversationScope;
+      const channelId = String(conv.channel_id);
+      const channelName = (conv.channel_name as string | null) ?? null;
+      const parentId = (conv.parent_channel_id as string | null) ?? null;
+      const channelType = typeof conv.channel_type === 'number' ? conv.channel_type : null;
+      const position = typeof conv.position === 'number' ? conv.position : null;
+      const isArchived = Number(conv.is_archived ?? 0) === 1;
+      const inferredReadable = decodeTriStateBool(conv.inferred_readable);
+      const channelPolicy = normalizeCrawlPolicy(conv.crawl_policy);
+      const reachedBeginning = Number(conv.reached_beginning ?? 0) === 1;
+      const remoteLastMessageId =
+        typeof conv.remote_last_message_id === 'string' && isSnowflakeId(conv.remote_last_message_id)
+          ? conv.remote_last_message_id
+          : null;
+
+      if (channelType === 4) {
+        categories.push({ channelId, name: channelName, position });
+      }
+
+      const msgAgg = msgAggMap.get(convKey);
+      const msgCount = msgAgg?.cnt ?? 0;
+      summary.totalMessages += msgCount;
+
+      const earliestMsgId =
+        msgAgg?.minSortKey && msgAgg.minSortKey.startsWith('sf:')
+          ? sortKeyToSnowflake(msgAgg.minSortKey)
+          : null;
+      const latestMsgId =
+        msgAgg?.maxSortKey && msgAgg.maxSortKey.startsWith('sf:')
+          ? sortKeyToSnowflake(msgAgg.maxSortKey)
+          : null;
+      const channelIntervals = intervalsByConv.get(convKey) ?? [];
+
+      const evaluated = evaluateEffectiveCoverage({
+        channelIntervals,
+        onlineSessions,
+        reachedBeginning,
+        remoteLastMessageId,
+        nowIso,
+        precomputedWsIntervals,
+        precomputedHasActiveOnlineSession,
+      });
+
+      const classified = classifyChannelCoverage({
+        channelType,
+        channelPolicy,
+        spacePolicy,
+        reachedBeginning,
+        messageCount: msgCount,
+        channelIntervals,
+        possibleGaps: evaluated.possibleGaps,
+        remoteLastMessageId,
+      });
+
+      if (classified.status === 'excluded') {
+        if (classified.isNonTextChannel) {
+          summary.nonTextCount += 1;
+        } else {
+          summary.excludedCount += 1;
+        }
+      } else if (!countInaccessibleAsTarget && inferredReadable === false) {
+        summary.inaccessibleCount += 1;
+      } else {
+        summary.targetChannels += 1;
+        if (classified.status === 'complete') summary.completeCount += 1;
+        else if (classified.status === 'empty') summary.emptyCount += 1;
+        else if (classified.status === 'gapped') summary.gappedCount += 1;
+        else if (classified.status === 'partial') summary.partialCount += 1;
+        else summary.unstartedCount += 1;
+      }
+
+      const jumpUrls = buildCoverageJumpUrls({
+        platform,
+        guildId: isDmSpace ? null : spaceId,
+        scope,
+        channelId,
+        earliestMessageId: earliestMsgId,
+        latestMessageId: latestMsgId,
+        channelIntervals,
+        effectiveIntervals: evaluated.effectiveIntervals,
+        possibleGaps: evaluated.possibleGaps,
+      });
+
+      const createdAt = isSnowflakeId(channelId)
+        ? snowflakeToTimestampIso(channelId)
+        : (msgAgg?.earliestAt ?? null);
+
+      allChannels.push({
+        conversationKey: convKey,
+        platform,
+        scope,
+        channelId,
+        name: channelName,
+        parentId,
+        channelType,
+        position,
+        isArchived,
+        inferredReadable,
+        crawlPolicy: channelPolicy,
+        effectivePolicy: classified.effectivePolicy,
+        isNonTextChannel: classified.isNonTextChannel,
+        status: classified.status,
+        reachedBeginning: classified.reachedBeginning,
+        messageCount: msgCount,
+        createdAt,
+        earliestMessageAt: msgAgg?.earliestAt ?? null,
+        latestMessageAt: msgAgg?.latestAt ?? null,
+        remoteLastMessageId,
+        coverageIntervals: channelIntervals.map(toCoverageIntervalRecord),
+        possibleGaps: evaluated.possibleGaps,
+        channelJumpUrl: jumpUrls.channelJumpUrl,
+        oldestJumpUrl: jumpUrls.oldestJumpUrl,
+        firstGapJumpUrl: jumpUrls.firstGapJumpUrl,
+      });
+    }
+
+    summary.progressRatio =
+      summary.targetChannels > 0 ? (summary.completeCount + summary.emptyCount) / summary.targetChannels : 0;
+
+    categories.sort((a, b) => {
+      const pa = a.position ?? Number.MAX_SAFE_INTEGER;
+      const pb = b.position ?? Number.MAX_SAFE_INTEGER;
+      if (pa !== pb) return pa - pb;
+      return a.channelId.localeCompare(b.channelId);
+    });
+
+    const q = opts.q?.trim().toLowerCase() ?? '';
+    const includeExcluded = opts.includeExcluded !== false;
+    const includeInaccessibleRows = opts.includeInaccessible !== false;
+    const includeNonText = opts.includeNonText !== false;
+
+    const filteredChannels = allChannels
+      .filter((ch) => {
+        if (!includeNonText && ch.isNonTextChannel) return false;
+        if (!includeExcluded && ch.status === 'excluded' && !ch.isNonTextChannel) return false;
+        if (!includeInaccessibleRows && ch.inferredReadable === false) return false;
+        if (opts.status && ch.status !== opts.status) return false;
+        if (q) {
+          const hayName = (ch.name ?? '').toLowerCase();
+          const hayId = ch.channelId.toLowerCase();
+          if (!hayName.includes(q) && !hayId.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        const pa = a.position ?? Number.MAX_SAFE_INTEGER;
+        const pb = b.position ?? Number.MAX_SAFE_INTEGER;
+        if (pa !== pb) return pa - pb;
+        return a.channelId.localeCompare(b.channelId);
+      });
+
+    return {
+      platform,
+      spaceId,
+      name: spaceName,
+      isDmSpace,
+      crawlPolicy: spacePolicy,
+      mentionOptedIn,
+      generatedAt: nowIso,
+      summary,
+      categories,
+      channels: filteredChannels,
+    };
+  }
+
+  setSpaceCrawlPolicy(platform: string, spaceId: string, policy: CrawlPolicy): void {
+    const db = this.requireWritableDb();
+    const nowIso = new Date().toISOString();
+    const cleanPlatform = platform.trim() || 'discord';
+    const cleanSpaceId = spaceId.trim();
+    if (!cleanSpaceId) {
+      throw new Error('spaceId が空です');
+    }
+    const cleanPolicy = normalizeCrawlPolicy(policy);
+    const defaultName = cleanSpaceId === '@me' ? 'DM / グループ DM' : null;
+    db.prepare(
+      `INSERT INTO spaces(platform, space_id, name, crawl_policy, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(platform, space_id) DO UPDATE SET
+         crawl_policy = excluded.crawl_policy,
+         updated_at = excluded.updated_at`,
+    ).run(cleanPlatform, cleanSpaceId, defaultName, cleanPolicy, nowIso);
+  }
+
+  setConversationCrawlPolicy(conversationKey: string, policy: CrawlPolicy): boolean {
+    const db = this.requireWritableDb();
+    const nowIso = new Date().toISOString();
+    const cleanKey = conversationKey.trim();
+    if (!cleanKey) return false;
+    const cleanPolicy = normalizeCrawlPolicy(policy);
+    const res = db
+      .prepare('UPDATE conversations SET crawl_policy = ?, updated_at = ? WHERE conversation_key = ?')
+      .run(cleanPolicy, nowIso, cleanKey);
+    return Number(res.changes ?? 0) > 0;
   }
 
   getStats(): {

@@ -2,15 +2,20 @@
 // ブラウザ・Node 双方で利用可能な純粋関数群。
 
 import type {
+  ChannelCoverageStatus,
+  ConversationScope,
   CoverageGap,
   CoverageIntervalRecord,
   CoverageObservation,
+  CrawlPolicy,
   OnlineSessionRecord,
 } from './schema.js';
 import {
+  buildDiscordJumpUrl,
   isSnowflakeId,
   MIN_SNOWFLAKE_SORT_KEY,
   snowflakeToSortKey,
+  snowflakeToTimestampIso,
   sortKeyToSnowflake,
   sortKeyToTimestampIso,
   timestampMsToSnowflake,
@@ -279,15 +284,20 @@ export function evaluateEffectiveCoverage(opts: {
   channelIntervals: readonly RawCoverageInterval[];
   onlineSessions: readonly OnlineSessionRecord[];
   reachedBeginning: boolean;
+  remoteLastMessageId?: string | null;
   nowIso?: string;
+  precomputedWsIntervals?: readonly RawCoverageInterval[];
+  precomputedHasActiveOnlineSession?: boolean;
 }): {
   effectiveIntervals: RawCoverageInterval[];
   possibleGaps: CoverageGap[];
   hasActiveOnlineSession: boolean;
 } {
   const nowIso = opts.nowIso ?? new Date().toISOString();
-  const wsIntervals = onlineSessionsToCoverageIntervals(opts.onlineSessions);
-  const hasActiveOnlineSession = opts.onlineSessions.some((s) => s.endedAt === null && !s.hadDecodeGap);
+  const wsIntervals = opts.precomputedWsIntervals ?? onlineSessionsToCoverageIntervals(opts.onlineSessions);
+  const hasActiveOnlineSession =
+    opts.precomputedHasActiveOnlineSession ??
+    opts.onlineSessions.some((s) => s.endedAt === null && !s.hadDecodeGap);
 
   const effectiveIntervals = mergeCoverageIntervals([...opts.channelIntervals, ...wsIntervals]);
   const possibleGaps: CoverageGap[] = [];
@@ -333,7 +343,18 @@ export function evaluateEffectiveCoverage(opts: {
 
   const last = effectiveIntervals[effectiveIntervals.length - 1]!;
   const lastEndTs = sortKeyToTimestampIso(last.endSortKey);
-  if (!hasActiveOnlineSession && lastEndTs) {
+  const hasValidRemoteHead = isSnowflakeId(opts.remoteLastMessageId);
+  if (hasValidRemoteHead) {
+    const remoteHeadKey = snowflakeToSortKey(opts.remoteLastMessageId!);
+    if (last.endSortKey < remoteHeadKey && !hasActiveOnlineSession) {
+      possibleGaps.push({
+        from: lastEndTs,
+        to: snowflakeToTimestampIso(opts.remoteLastMessageId!) ?? nowIso,
+        reason: 'behind_remote_head',
+      });
+    }
+    // last.endSortKey >= remoteHeadKey の場合はオフライン中に新着が無かったことが確定するため ws_offline を抑止
+  } else if (!hasActiveOnlineSession && lastEndTs) {
     const gapMs = Date.parse(nowIso) - Date.parse(lastEndTs);
     if (Number.isFinite(gapMs) && gapMs > 60_000) {
       possibleGaps.push({
@@ -345,6 +366,179 @@ export function evaluateEffectiveCoverage(opts: {
   }
 
   return { effectiveIntervals, possibleGaps, hasActiveOnlineSession };
+}
+
+const CONTAINER_CHANNEL_TYPES = new Set([4, 14, 15, 16]);
+const VOICE_OR_STAGE_CHANNEL_TYPES = new Set([2, 13]);
+const GAPPED_REASONS = new Set<CoverageGap['reason']>([
+  'between_intervals',
+  'decode_gap',
+  'ws_offline',
+  'behind_remote_head',
+]);
+
+/**
+ * チャンネルメタ情報・取得区間・ギャップ候補から 6 状態カバレッジステータスを分類する純粋関数。
+ */
+export function classifyChannelCoverage(opts: {
+  channelType: number | null;
+  channelPolicy: CrawlPolicy;
+  spacePolicy: CrawlPolicy;
+  reachedBeginning: boolean;
+  messageCount: number;
+  channelIntervals: readonly RawCoverageInterval[];
+  possibleGaps: readonly CoverageGap[];
+  remoteLastMessageId: string | null;
+}): {
+  status: ChannelCoverageStatus;
+  effectivePolicy: CrawlPolicy;
+  isNonTextChannel: boolean;
+  reachedBeginning: boolean;
+} {
+  const effectivePolicy: CrawlPolicy =
+    opts.channelPolicy === 'excluded' || opts.spacePolicy === 'excluded'
+      ? 'excluded'
+      : opts.channelPolicy === 'priority' || opts.spacePolicy === 'priority'
+        ? 'priority'
+        : 'default';
+
+  const isContainer = opts.channelType !== null && CONTAINER_CHANNEL_TYPES.has(opts.channelType);
+  const isVoiceOrStage = opts.channelType !== null && VOICE_OR_STAGE_CHANNEL_TYPES.has(opts.channelType);
+  const isNonTextChannel = isContainer || isVoiceOrStage;
+  const isVoiceOrStageEmpty = isVoiceOrStage && opts.remoteLastMessageId === null && opts.messageCount === 0;
+  const hasReachedBeginning = opts.reachedBeginning || opts.channelIntervals.some((i) => i.includesBeginning);
+
+  if (effectivePolicy === 'excluded' || isContainer || isVoiceOrStageEmpty) {
+    return {
+      status: 'excluded',
+      effectivePolicy,
+      isNonTextChannel,
+      reachedBeginning: hasReachedBeginning,
+    };
+  }
+
+  if (
+    opts.messageCount === 0 &&
+    (hasReachedBeginning || (opts.channelType !== null && opts.remoteLastMessageId === null))
+  ) {
+    return {
+      status: 'empty',
+      effectivePolicy,
+      isNonTextChannel,
+      reachedBeginning: hasReachedBeginning,
+    };
+  }
+
+  if (opts.channelIntervals.length === 0 && !hasReachedBeginning) {
+    return {
+      status: 'unstarted',
+      effectivePolicy,
+      isNonTextChannel,
+      reachedBeginning: false,
+    };
+  }
+
+  const hasGap = opts.possibleGaps.some((g) => GAPPED_REASONS.has(g.reason));
+  if (hasGap) {
+    return {
+      status: 'gapped',
+      effectivePolicy,
+      isNonTextChannel,
+      reachedBeginning: hasReachedBeginning,
+    };
+  }
+
+  if (hasReachedBeginning) {
+    return {
+      status: opts.messageCount === 0 ? 'empty' : 'complete',
+      effectivePolicy,
+      isNonTextChannel,
+      reachedBeginning: true,
+    };
+  }
+
+  return {
+    status: 'partial',
+    effectivePolicy,
+    isNonTextChannel,
+    reachedBeginning: false,
+  };
+}
+
+/**
+ * チャンネル・最古保存メッセージ・最初のギャップ直前への Discord ジャンプ URL を導出する。
+ */
+export function buildCoverageJumpUrls(opts: {
+  platform: string;
+  guildId: string | null;
+  scope: ConversationScope;
+  channelId: string;
+  earliestMessageId: string | null;
+  latestMessageId: string | null;
+  channelIntervals: readonly RawCoverageInterval[];
+  effectiveIntervals: readonly RawCoverageInterval[];
+  possibleGaps: readonly CoverageGap[];
+}): {
+  channelJumpUrl: string | null;
+  oldestJumpUrl: string | null;
+  firstGapJumpUrl: string | null;
+} {
+  if (opts.platform !== 'discord') {
+    return { channelJumpUrl: null, oldestJumpUrl: null, firstGapJumpUrl: null };
+  }
+
+  const channelJumpUrl = buildDiscordJumpUrl({
+    guildId: opts.guildId,
+    scope: opts.scope,
+    channelId: opts.channelId,
+    messageId: null,
+  });
+
+  const oldestMsgId = opts.earliestMessageId ?? opts.channelIntervals[0]?.startMessageId ?? null;
+  const oldestJumpUrl = oldestMsgId
+    ? buildDiscordJumpUrl({
+        guildId: opts.guildId,
+        scope: opts.scope,
+        channelId: opts.channelId,
+        messageId: oldestMsgId,
+      })
+    : null;
+
+  let firstGapMsgId: string | null = null;
+  const hasBetweenGap = opts.possibleGaps.some((g) => g.reason === 'between_intervals');
+  if (hasBetweenGap && opts.effectiveIntervals.length >= 2) {
+    const first = opts.effectiveIntervals[0]!;
+    const fallbackSf = sortKeyToSnowflake(first.endSortKey);
+    firstGapMsgId =
+      first.endMessageId ??
+      opts.channelIntervals[0]?.endMessageId ??
+      (fallbackSf && fallbackSf !== '0' ? fallbackSf : null);
+  } else if (
+    opts.possibleGaps.some((g) => g.reason === 'behind_remote_head' || g.reason === 'ws_offline') &&
+    opts.effectiveIntervals.length >= 1
+  ) {
+    const last = opts.effectiveIntervals[opts.effectiveIntervals.length - 1]!;
+    const fallbackSf = sortKeyToSnowflake(last.endSortKey);
+    firstGapMsgId =
+      last.endMessageId ??
+      opts.latestMessageId ??
+      opts.channelIntervals[opts.channelIntervals.length - 1]?.endMessageId ??
+      (fallbackSf && fallbackSf !== '0' ? fallbackSf : null);
+  } else if (opts.possibleGaps.some((g) => g.reason === 'decode_gap')) {
+    firstGapMsgId =
+      opts.latestMessageId ?? opts.channelIntervals[opts.channelIntervals.length - 1]?.endMessageId ?? null;
+  }
+
+  const firstGapJumpUrl = firstGapMsgId
+    ? buildDiscordJumpUrl({
+        guildId: opts.guildId,
+        scope: opts.scope,
+        channelId: opts.channelId,
+        messageId: firstGapMsgId,
+      })
+    : null;
+
+  return { channelJumpUrl, oldestJumpUrl, firstGapJumpUrl };
 }
 
 /**

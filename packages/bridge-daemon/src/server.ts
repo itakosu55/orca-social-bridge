@@ -45,9 +45,11 @@ import {
   VolatileMemberRoleCache,
   type AttachmentDownloadStatus,
   type AttachmentSettingsConfig,
+  type ChannelCoverageStatus,
   type Clock,
   type ConversationScope,
   type CoverageObservation,
+  type CrawlPolicy,
   type DirectoryUpdatePayload,
   type FilterConfig,
   type FiltersFileSchema,
@@ -1707,6 +1709,104 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             before: url.searchParams.get('before') ?? undefined,
           });
           sendJson(res, 200, { ok: true, ...report });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/coverage/summary') {
+          const platform = (url.searchParams.get('platform') ?? 'discord').trim() || 'discord';
+          const summary = store.getCoverageSummary({
+            platform,
+            includeExcluded: parseOptionalBoolParam(url.searchParams.get('includeExcluded')),
+            includeInaccessible: parseOptionalBoolParam(url.searchParams.get('includeInaccessible')),
+            includeNonText: parseOptionalBoolParam(url.searchParams.get('includeNonText')),
+            q: url.searchParams.get('q') ?? undefined,
+            allowedGuildIds: config.filter.allowedGuildIds,
+            mentionGuildMode: config.filter.mentionGuildMode,
+          });
+          sendJson(res, 200, { ok: true, ...summary });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/coverage/space') {
+          const spaceId = (url.searchParams.get('spaceId') ?? '').trim();
+          if (!spaceId) {
+            sendJson(res, 400, { ok: false, error: 'spaceId クエリパラメータが必須です' });
+            return;
+          }
+          const platform = (url.searchParams.get('platform') ?? 'discord').trim() || 'discord';
+          const statusRaw = (url.searchParams.get('status') ?? '').trim();
+          const validStatuses = new Set<ChannelCoverageStatus>([
+            'complete',
+            'empty',
+            'gapped',
+            'partial',
+            'unstarted',
+            'excluded',
+          ]);
+          if (statusRaw && !validStatuses.has(statusRaw as ChannelCoverageStatus)) {
+            sendJson(res, 400, { ok: false, error: `不正な status パラメータです: ${statusRaw}` });
+            return;
+          }
+          const spaceReport = store.getSpaceCoverage({
+            spaceId,
+            platform,
+            status: statusRaw ? (statusRaw as ChannelCoverageStatus) : undefined,
+            q: url.searchParams.get('q') ?? undefined,
+            includeExcluded: parseOptionalBoolParam(url.searchParams.get('includeExcluded')),
+            includeInaccessible: parseOptionalBoolParam(url.searchParams.get('includeInaccessible')),
+            includeNonText: parseOptionalBoolParam(url.searchParams.get('includeNonText')),
+            allowedGuildIds: config.filter.allowedGuildIds,
+            mentionGuildMode: config.filter.mentionGuildMode,
+          });
+          sendJson(res, 200, { ok: true, ...spaceReport });
+          return;
+        }
+
+        if (method === 'PATCH' && url.pathname === '/v1/coverage/policy') {
+          const parsedBody = await readJsonBody(req);
+          if (!parsedBody.ok) {
+            sendJson(res, parsedBody.status, { ok: false, error: parsedBody.error });
+            return;
+          }
+          if (!parsedBody.value || typeof parsedBody.value !== 'object' || Array.isArray(parsedBody.value)) {
+            sendJson(res, 400, { ok: false, error: 'リクエストボディは JSON オブジェクトである必要があります' });
+            return;
+          }
+          const bodyObj = parsedBody.value as Record<string, unknown>;
+          const targetType = bodyObj.targetType;
+          const id = typeof bodyObj.id === 'string' ? bodyObj.id.trim() : '';
+          const platform =
+            typeof bodyObj.platform === 'string' && bodyObj.platform.trim().length > 0
+              ? bodyObj.platform.trim()
+              : 'discord';
+          const policy = bodyObj.policy;
+
+          if (targetType !== 'space' && targetType !== 'conversation') {
+            sendJson(res, 400, { ok: false, error: "targetType は 'space' または 'conversation' が必須です" });
+            return;
+          }
+          if (!id || id.length > 180) {
+            sendJson(res, 400, { ok: false, error: 'id が不正です' });
+            return;
+          }
+          if (policy !== 'default' && policy !== 'priority' && policy !== 'excluded') {
+            sendJson(res, 400, { ok: false, error: "policy は 'default' | 'priority' | 'excluded' が必須です" });
+            return;
+          }
+
+          if (targetType === 'space') {
+            store.setSpaceCrawlPolicy(platform, id, policy as CrawlPolicy);
+            sendJson(res, 200, { ok: true, targetType, id, platform, policy });
+            return;
+          }
+
+          const convKey = id.includes(':') ? id : `${platform}:channel:${id}`;
+          const updated = store.setConversationCrawlPolicy(convKey, policy as CrawlPolicy);
+          if (!updated) {
+            sendJson(res, 404, { ok: false, error: `対象の会話が見つかりません: ${convKey}` });
+            return;
+          }
+          sendJson(res, 200, { ok: true, targetType, id: convKey, platform, policy });
           return;
         }
 

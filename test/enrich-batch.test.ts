@@ -472,6 +472,55 @@ describe('要件2: DM・オプトインサーバー添付ファイル自動ロ�
       expect(rec2AfterTtl?.localPath).toBeNull();
       expect(existsSync(rec2!.localPath!)).toBe(false);
 
+      // 過去履歴の添付ファイル（retentionDays=90日超前）はダウンロードせず skipped_expired としてメタのみ保存すること
+      const oldTs = new Date(currentMs - 95 * 24 * 60 * 60 * 1000).toISOString();
+      const evOldHistory: NormalizedMessageEvent = {
+        ...makeAttachmentMsg({
+          msgId: sf(7),
+          channelId: 'dm-1',
+          scope: 'dm',
+          guildId: null,
+          attId: 'att-old',
+          filename: 'good1.txt',
+          size: 18,
+          url: `https://cdn.discordapp.com/1/2/good1.txt?ex=${SECRET_TOKEN_EX}`,
+        }),
+        deliveryMode: 'backfill',
+        eventType: 'history_message',
+      };
+      evOldHistory.message.timestamp = oldTs;
+      store.ingestBatch({ events: [evOldHistory] });
+      mgr.enqueueFromEvents([evOldHistory]);
+      await mgr.whenIdle();
+      const recOld = store.getAttachmentRecord('discord', 'discord:channel:dm-1', sf(7), 'att-old');
+      expect(recOld?.downloadStatus).toBe('skipped_expired');
+      expect(recOld?.localPath).toBeNull();
+      expect(mgr.getStats().skippedExpired).toBeGreaterThanOrEqual(1);
+
+      // retentionDays === 0 のときは過去履歴でも制限せずダウンロードすること
+      mgr.updateConfig({ filter: { ...DEFAULT_FILTER_CONFIG, allowedGuildIds: ['g-optin'] }, retentionDays: 0 });
+      const evOldAllowed: NormalizedMessageEvent = {
+        ...makeAttachmentMsg({
+          msgId: sf(8),
+          channelId: 'dm-1',
+          scope: 'dm',
+          guildId: null,
+          attId: 'att-old-ok',
+          filename: 'good1.txt',
+          size: 18,
+          url: `https://cdn.discordapp.com/1/2/good1.txt?ex=${SECRET_TOKEN_EX}`,
+        }),
+        deliveryMode: 'backfill',
+        eventType: 'history_message',
+      };
+      evOldAllowed.message.timestamp = oldTs;
+      store.ingestBatch({ events: [evOldAllowed] });
+      mgr.enqueueFromEvents([evOldAllowed]);
+      await mgr.whenIdle();
+      const recOldAllowed = store.getAttachmentRecord('discord', 'discord:channel:dm-1', sf(8), 'att-old-ok');
+      expect(recOldAllowed?.downloadStatus).toBe('downloaded');
+      expect(existsSync(recOldAllowed!.localPath!)).toBe(true);
+
       // ログおよび SQLite に署名付き URL / クエリトークンが一切含まれないこと
       store.close(true);
       const dbRaw = readFileSync(dbPath).toString('latin1');

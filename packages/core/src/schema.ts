@@ -29,8 +29,19 @@ export type AttachmentDownloadStatus =
   | 'downloaded'
   | 'skipped_scope'
   | 'skipped_too_large'
+  | 'skipped_expired'
   | 'failed'
   | 'pruned';
+
+export type CrawlPolicy = 'default' | 'priority' | 'excluded';
+
+export type ChannelCoverageStatus =
+  | 'complete'
+  | 'empty'
+  | 'gapped'
+  | 'partial'
+  | 'unstarted'
+  | 'excluded';
 
 /**
  * 添付ファイルの非機密メタ情報のみを保持する型。
@@ -263,6 +274,19 @@ export interface MemberRoleUpdateEvent {
   updatedAt: string;
 }
 
+export interface DirectoryChannelUpdateItem {
+  id: string;
+  guildId: string | null;
+  scope: ConversationScope;
+  name: string | null;
+  parentId: string | null;
+  channelType?: number | null;
+  position?: number | null;
+  lastMessageId?: string | null;
+  isArchived?: boolean | null;
+  inferredReadable?: boolean | null;
+}
+
 /**
  * Guild（スペース）・チャンネル・ロール名のディレクトリ同期ペイロード。
  */
@@ -271,13 +295,7 @@ export interface DirectoryUpdatePayload {
   source: string;
   selfUserId?: string | null;
   spaces?: Array<{ id: string; name: string | null }>;
-  channels?: Array<{
-    id: string;
-    guildId: string | null;
-    scope: ConversationScope;
-    name: string | null;
-    parentId: string | null;
-  }>;
+  channels?: DirectoryChannelUpdateItem[];
   roles?: SafeRoleDirectoryItem[];
 }
 
@@ -503,7 +521,13 @@ export interface OnlineSessionRecord {
 export interface CoverageGap {
   from: string | null;
   to: string | null;
-  reason: 'before_earliest_capture' | 'between_intervals' | 'ws_offline' | 'decode_gap' | 'no_coverage';
+  reason:
+    | 'before_earliest_capture'
+    | 'between_intervals'
+    | 'ws_offline'
+    | 'decode_gap'
+    | 'no_coverage'
+    | 'behind_remote_head';
 }
 
 export interface ChannelCoverageReport {
@@ -520,6 +544,119 @@ export interface ChannelCoverageReport {
   onlineSessions: OnlineSessionRecord[];
   possibleGaps: CoverageGap[];
   channelJumpUrl: string | null;
+  status?: ChannelCoverageStatus;
+  channelType?: number | null;
+  position?: number | null;
+  isArchived?: boolean | null;
+  inferredReadable?: boolean | null;
+  crawlPolicy?: CrawlPolicy;
+  remoteLastMessageId?: string | null;
+  createdAt?: string | null;
+  oldestJumpUrl?: string | null;
+  firstGapJumpUrl?: string | null;
+  hasActiveOnlineSession?: boolean;
+}
+
+export interface CoverageSpaceSummaryItem {
+  platform: string;
+  spaceId: string;
+  name: string | null;
+  isDmSpace: boolean;
+  crawlPolicy: CrawlPolicy;
+  mentionOptedIn: boolean;
+  totalChannels: number;
+  targetChannels: number;
+  completeCount: number;
+  emptyCount: number;
+  gappedCount: number;
+  partialCount: number;
+  unstartedCount: number;
+  excludedCount: number;
+  inaccessibleCount: number;
+  nonTextCount: number;
+  progressRatio: number;
+  messageCount: number;
+  lastMessageAt: string | null;
+  selfRoleCount: number;
+}
+
+export interface CoverageSummaryResult {
+  platform: string;
+  generatedAt: string;
+  totals: {
+    spaceCount: number;
+    targetChannels: number;
+    completeCount: number;
+    emptyCount: number;
+    gappedCount: number;
+    partialCount: number;
+    unstartedCount: number;
+    excludedCount: number;
+    inaccessibleCount: number;
+    nonTextCount: number;
+    progressRatio: number;
+    totalMessages: number;
+  };
+  spaces: CoverageSpaceSummaryItem[];
+}
+
+export interface CoverageCategoryItem {
+  channelId: string;
+  name: string | null;
+  position: number | null;
+}
+
+export interface CoverageChannelItem {
+  conversationKey: string;
+  platform: string;
+  scope: ConversationScope;
+  channelId: string;
+  name: string | null;
+  parentId: string | null;
+  channelType: number | null;
+  position: number | null;
+  isArchived: boolean;
+  inferredReadable: boolean | null;
+  crawlPolicy: CrawlPolicy;
+  effectivePolicy: CrawlPolicy;
+  isNonTextChannel: boolean;
+  status: ChannelCoverageStatus;
+  reachedBeginning: boolean;
+  messageCount: number;
+  createdAt: string | null;
+  earliestMessageAt: string | null;
+  latestMessageAt: string | null;
+  remoteLastMessageId: string | null;
+  coverageIntervals: CoverageIntervalRecord[];
+  possibleGaps: CoverageGap[];
+  channelJumpUrl: string | null;
+  oldestJumpUrl: string | null;
+  firstGapJumpUrl: string | null;
+}
+
+export interface SpaceCoverageResult {
+  platform: string;
+  spaceId: string;
+  name: string | null;
+  isDmSpace: boolean;
+  crawlPolicy: CrawlPolicy;
+  mentionOptedIn: boolean;
+  generatedAt: string;
+  summary: {
+    targetChannels: number;
+    completeCount: number;
+    emptyCount: number;
+    gappedCount: number;
+    partialCount: number;
+    unstartedCount: number;
+    excludedCount: number;
+    inaccessibleCount: number;
+    nonTextCount: number;
+    progressRatio: number;
+    totalMessages: number;
+  };
+  categories: CoverageCategoryItem[];
+  channels: CoverageChannelItem[];
 }
 
 export type SearchSortOrder = 'newest' | 'oldest' | 'relevance';
@@ -1225,13 +1362,7 @@ export function parseDirectoryUpdate(input: unknown): ValidationResult<Directory
     }
   }
 
-  const channels: Array<{
-    id: string;
-    guildId: string | null;
-    scope: ConversationScope;
-    name: string | null;
-    parentId: string | null;
-  }> = [];
+  const channels: DirectoryChannelUpdateItem[] = [];
   if (Array.isArray(obj.channels)) {
     for (const ch of obj.channels.slice(0, 5000)) {
       if (!ch || typeof ch !== 'object') continue;
@@ -1239,13 +1370,40 @@ export function parseDirectoryUpdate(input: unknown): ValidationResult<Directory
       const id = asNonEmptyString(co.id, 120);
       const scope = co.scope as ConversationScope;
       if (id && VALID_SCOPES.has(scope)) {
-        channels.push({
+        const item: DirectoryChannelUpdateItem = {
           id,
           guildId: asNonEmptyString(co.guildId, 120),
           scope,
           name: asNonEmptyString(co.name, 120),
           parentId: asNonEmptyString(co.parentId, 120),
-        });
+        };
+        if (typeof co.channelType === 'number' && Number.isInteger(co.channelType) && co.channelType >= 0 && co.channelType <= 255) {
+          item.channelType = co.channelType;
+        } else if (co.channelType === null) {
+          item.channelType = null;
+        }
+        if (typeof co.position === 'number' && Number.isInteger(co.position) && co.position >= -1000 && co.position <= 100000) {
+          item.position = co.position;
+        } else if (co.position === null) {
+          item.position = null;
+        }
+        if ('lastMessageId' in co) {
+          if (co.lastMessageId === null) {
+            item.lastMessageId = null;
+          } else if (typeof co.lastMessageId === 'string') {
+            const trimmedLm = co.lastMessageId.trim();
+            if (isSnowflakeId(trimmedLm)) {
+              item.lastMessageId = trimmedLm;
+            }
+          }
+        }
+        if (typeof co.isArchived === 'boolean' || co.isArchived === null) {
+          item.isArchived = co.isArchived;
+        }
+        if (typeof co.inferredReadable === 'boolean' || co.inferredReadable === null) {
+          item.inferredReadable = co.inferredReadable;
+        }
+        channels.push(item);
       }
     }
   }

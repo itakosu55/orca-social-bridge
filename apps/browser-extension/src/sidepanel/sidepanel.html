@@ -14,18 +14,34 @@
         <h1>Orca Social Bridge</h1>
         <span id="status-badge" class="badge badge-idle" role="status" aria-live="polite">待機中</span>
       </div>
-      <button
-        id="open-options-btn"
-        type="button"
-        class="icon-btn"
-        title="設定を開く（別タブ）"
-        aria-label="設定を開く"
-      >
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="3"></circle>
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
-        </svg>
-      </button>
+      <div class="header-actions">
+        <button
+          id="header-open-coverage-btn"
+          type="button"
+          class="icon-btn"
+          title="全体カバレッジ画面を開く"
+          aria-label="全体カバレッジ画面を開く"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7"></rect>
+            <rect x="14" y="3" width="7" height="7"></rect>
+            <rect x="14" y="14" width="7" height="7"></rect>
+            <rect x="3" y="14" width="7" height="7"></rect>
+          </svg>
+        </button>
+        <button
+          id="open-options-btn"
+          type="button"
+          class="icon-btn"
+          title="設定を開く（別タブ）"
+          aria-label="設定を開く"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
     </div>
     <nav class="tab-bar" role="tablist" aria-label="表示切替">
       <button
@@ -37,6 +53,16 @@
         aria-controls="panel-dashboard"
       >
         ダッシュボード
+      </button>
+      <button
+        id="tab-btn-crawl"
+        type="button"
+        class="tab-btn"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-crawl"
+      >
+        履歴巡回
       </button>
       <button
         id="tab-btn-logs"
@@ -89,6 +115,81 @@
       <section class="apps-section" aria-labelledby="apps-heading">
         <h2 id="apps-heading" class="section-label">監視対象アプリ</h2>
         <div id="app-cards-container" class="app-cards-list"></div>
+      </section>
+    </section>
+
+    <section id="panel-crawl" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-crawl" hidden>
+      <div class="crawl-top-bar">
+        <button id="open-coverage-btn" type="button" class="btn btn-primary btn-full">全体カバレッジ画面を開く</button>
+      </div>
+
+      <section class="card" aria-labelledby="crawl-current-heading">
+        <div class="section-header">
+          <h2 id="crawl-current-heading">現在のチャンネル HUD</h2>
+          <span id="crawl-current-status-badge" class="badge badge-idle">未選択</span>
+        </div>
+
+        <div id="crawl-current-channel-name" class="hud-channel-title">監視中の Discord チャンネルを開いてください</div>
+        <div id="crawl-complete-banner" class="hud-complete-banner" role="status" hidden>先頭まで到達・完了！</div>
+
+        <div id="crawl-current-timeline" class="timeline-bar" aria-label="取得タイムライン"></div>
+        <div class="timeline-axis-labels">
+          <span id="crawl-axis-start">-</span>
+          <span id="crawl-axis-end">現在</span>
+        </div>
+
+        <dl id="crawl-current-stats" class="stats-grid hud-stats-grid"></dl>
+
+        <div class="button-row hud-actions-row">
+          <button id="crawl-jump-oldest-btn" type="button" class="btn btn-secondary btn-compact" disabled>最古位置へジャンプ</button>
+          <button id="crawl-jump-gap-btn" type="button" class="btn btn-secondary btn-compact" disabled>ギャップへジャンプ</button>
+          <button id="crawl-toggle-exclude-btn" type="button" class="btn btn-secondary btn-compact" disabled>対象外にする</button>
+        </div>
+
+        <div id="crawl-cache-hint" class="info-box info-muted" hidden>
+          Discord キャッシュが効いて履歴リクエストが発生しない場合は、少し上へスクロールするか再読み込みしてください
+        </div>
+      </section>
+
+      <section class="card" aria-labelledby="crawl-queue-heading">
+        <div class="section-header">
+          <h2 id="crawl-queue-heading">サーバー巡回キュー</h2>
+          <button id="crawl-space-refresh-btn" type="button" class="btn btn-secondary btn-compact">更新</button>
+        </div>
+
+        <div class="control-row">
+          <label class="sr-only" for="crawl-space-select">巡回対象サーバー</label>
+          <select id="crawl-space-select" class="tab-select">
+            <option value="">サーバーを読み込み中...</option>
+          </select>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-track">
+            <div id="crawl-space-progress-fill" class="progress-fill"></div>
+          </div>
+          <span id="crawl-space-progress-text" class="progress-text">0 / 0 (0%)</span>
+        </div>
+
+        <div class="button-row">
+          <button id="crawl-next-incomplete-btn" type="button" class="btn btn-primary btn-full" disabled>
+            次の未完了チャンネルを開く
+          </button>
+        </div>
+
+        <ul id="crawl-queue-list" class="crawl-queue-list">
+          <li class="empty-text">未完了チャンネルはありません。</li>
+        </ul>
+
+        <details id="crawl-inaccessible-details" class="crawl-collapsible" hidden>
+          <summary id="crawl-inaccessible-summary" class="crawl-collapsible-summary">閲覧不可候補を表示 (0)</summary>
+          <ul id="crawl-inaccessible-list" class="crawl-queue-list"></ul>
+        </details>
+
+        <details id="crawl-excluded-details" class="crawl-collapsible" hidden>
+          <summary id="crawl-excluded-summary" class="crawl-collapsible-summary">対象外を表示 (0)</summary>
+          <ul id="crawl-excluded-list" class="crawl-queue-list"></ul>
+        </details>
       </section>
     </section>
 
