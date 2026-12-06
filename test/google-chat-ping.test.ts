@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -830,5 +830,111 @@ describe('Google Chat Ping モード: 設定・抽出・フィルタリング・
     await gcServer.whenIdle();
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]?.messages[0]?.text).toBe('従来本文付きメッセージ');
+  });
+
+  it('GWS Studio 仕様通り text/plain; charset=utf-8 および Content-Type 未指定で ping が 202 Accepted で受理されること', async () => {
+    const dir = makeTempDir(tempDirs);
+    const tokenFile = join(dir, 'google-chat-oauth.json');
+    writeTestTokenFile(tokenFile);
+
+    const clock = new FakeClock(Date.parse('2026-12-06T03:00:00.000Z'));
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString());
+      if (url.pathname === '/v1/spaces') {
+        return jsonResponse({
+          spaces: [
+            {
+              name: 'spaces/ROOM_TP',
+              displayName: 'GWS Studio Room',
+              spaceType: 'SPACE',
+              lastActiveTime: '2026-12-06T02:59:50.000Z',
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/v1/spaces/ROOM_TP/messages') {
+        return jsonResponse({
+          messages: [
+            {
+              name: 'spaces/ROOM_TP/messages/m-tp-1',
+              createTime: '2026-12-06T02:59:45.000Z',
+              text: '@owner GWS Studio text/plain ping テスト',
+              sender: { name: 'users/200', displayName: '田中', type: 'HUMAN' },
+              thread: { name: 'spaces/ROOM_TP/threads/t1' },
+              annotations: [
+                {
+                  type: 'USER_MENTION',
+                  userMention: { type: 'ADD', user: { name: OWNER_USER_ID, type: 'HUMAN' } },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return jsonResponse({ messages: [] });
+    };
+
+    const oauthClient = new GoogleChatOAuthClient({
+      tokenFilePath: tokenFile,
+      fetch: mockFetch,
+      clock,
+    });
+    const mentionFetcher = new GoogleChatMentionFetcher({
+      oauthClient,
+      fetch: mockFetch,
+      clock,
+      lookbackMs: 300_000,
+    });
+
+    const gcServer = createGoogleChatWebhookServer({
+      host: '127.0.0.1',
+      port: 0,
+      pathSecret: PATH_SECRET,
+      bodyToken: BODY_TOKEN,
+      debounceMs: 60_000,
+      clock,
+      mentionFetcher,
+    });
+    gcHandles.push(gcServer);
+
+    const info = await gcServer.start();
+    const webhookUrl = `${info.url}/webhooks/google-chat/${PATH_SECRET}`;
+
+    // 1. text/plain; charset=utf-8 で ping 送信 -> 202 Accepted
+    const tpPingRes = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+      body: JSON.stringify({ token: BODY_TOKEN, mode: 'ping' }),
+    });
+    expect(tpPingRes.status).toBe(202);
+    expect(await tpPingRes.json()).toEqual({ ok: true, mode: 'ping', accepted: true });
+
+    await gcServer.whenIdle();
+    expect(gcServer.getStats()).toMatchObject({
+      pingRequests: 1,
+      pingEnqueuedMessages: 1,
+      pendingCount: 1,
+    });
+
+    // 2. Content-Type ヘッダー未指定で ping 送信 -> 202 Accepted
+    const omittedCtRes = await new Promise<{ status: number; json: unknown }>((resolve, reject) => {
+      const req = httpRequest(webhookUrl, { method: 'POST' }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(Buffer.from(c)));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            json: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+          });
+        });
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ token: BODY_TOKEN }));
+    });
+    expect(omittedCtRes.status).toBe(202);
+    expect(omittedCtRes.json).toEqual({ ok: true, mode: 'ping', accepted: true });
+
+    await gcServer.whenIdle();
+    expect(gcServer.getStats().pingRequests).toBe(2);
   });
 });

@@ -20,7 +20,7 @@
 [Google Chat 外部 Webhook リスナー (127.0.0.1:48732)]  ※既存 127.0.0.1:48731 とは完全ポート分離
    │  ・POST /webhooks/google-chat/<PATH_SECRET> のみ許可（/health 等は 404/405）
    │  ・二重認証（パスシークレット + ボディ token/secret 定数時間照合）
-   │  ・64KB 上限 / application/json 必須 / レート制限 (60 req/min)
+   │  ・64KB 上限 / application/json・application/*+json・text/plain・Content-Type 未指定を受理（他は 415） / レート制限 (60 req/min)
    │  ・token / secret を即時剥離（SQLite 非保存）
    │  ・ping 受信時は即 202 返却 -> GoogleChatMentionFetcher が REST API からメンション/DM を正確取得
    ▼
@@ -109,8 +109,11 @@ Google Workspace Studio はカスタム HTTP ヘッダーを設定できない�
 - **Webhook URL**:
   `https://<your-node>.<your-tailnet>.ts.net/webhooks/google-chat/<GOOGLE_CHAT_WEBHOOK_PATH_SECRET>`
 - **Method**: `POST`
-- **Content-Type**: `application/json`
+- **Content-Type**: `application/json`（Google Workspace Studio の「書式なしテキスト（`text/plain` / `text/plain; charset=utf-8`）」、および `application/*+json`・`Content-Type` 未指定にも対応）
 - **JSON Body（推奨: 最小 Body / ping モード）**:
+
+> [!NOTE]
+> Google Workspace Studio の公式仕様上、Send a webhook のペイロードは「書式なしテキスト（`text/plain; charset=utf-8`）」として送信されます。本 Webhook リスナーは `application/json`（および `application/*+json`）・`text/plain`・`Content-Type` 未指定／空文字を受理したうえで、従来通り 64KB 上限チェック・厳密な JSON パース・ボディ `token` / `secret` 定数時間照合を行います（`application/octet-stream` や `text/html` 等の非対応メディアタイプは引き続き `415 Unsupported Media Type` で拒否します）。
 
 本文変数をテンプレートへ埋め込むとメッセージ内の改行・引用符等で JSON が破損するリスクがあるため、**変数ゼロの固定 JSON** を推奨します（事前セットアップとしてセクション 6 の `pnpm run gchat:auth` を完了させておいてください）。
 

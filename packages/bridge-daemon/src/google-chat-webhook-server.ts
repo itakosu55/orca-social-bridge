@@ -56,6 +56,14 @@ function sendJson(
   res.end(payload);
 }
 
+export function isSupportedGoogleChatWebhookContentType(rawContentType: unknown): boolean {
+  const rawCt = typeof rawContentType === 'string' ? rawContentType : '';
+  if (rawCt.trim() === '') return true;
+  const mediaType = rawCt.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (mediaType === 'application/json' || mediaType === 'text/plain') return true;
+  return /^application\/[a-z0-9!#$&^_.+-]+\+json$/.test(mediaType);
+}
+
 class PayloadTooLargeError extends Error {
   constructor() {
     super('payload_too_large');
@@ -310,10 +318,8 @@ export function createGoogleChatWebhookServer(
           return;
         }
 
-        // Content-Type: application/json 必須
-        const rawCt = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '';
-        const mediaType = rawCt.split(';')[0]?.trim().toLowerCase() ?? '';
-        if (mediaType !== 'application/json') {
+        // Content-Type 検証（GWS Studio の text/plain やヘッダー未指定、application/json / *+json を受理）
+        if (!isSupportedGoogleChatWebhookContentType(req.headers['content-type'])) {
           sendJson(res, 415, { ok: false, error: 'unsupported_media_type' });
           return;
         }

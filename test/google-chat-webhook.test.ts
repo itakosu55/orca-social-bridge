@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -389,7 +389,7 @@ describe('Google Chat Webhook: HTTP 受信・認証・防御・署名付き Orca
       // 4. Content-Type 不正（415）
       const ctRes = await fetch(validUrl, {
         method: 'POST',
-        headers: { 'content-type': 'text/plain' },
+        headers: { 'content-type': 'application/octet-stream' },
         body: JSON.stringify({ token: BODY_TOKEN, message: 'hello' }),
       });
       expect(ctRes.status).toBe(415);
@@ -623,6 +623,159 @@ describe('Google Chat Webhook: HTTP 受信・認証・防御・署名付き Orca
       }
     } finally {
       await new Promise<void>((resolve) => mockOrca.close(() => resolve()));
+    }
+  });
+
+  it('text/plain / Content-Type 未指定・空文字 / application/*+json を受理し、不正 JSON(400)・トークン不一致(401)・非対応 Content-Type(415) を維持すること', async () => {
+    const gcServer = createGoogleChatWebhookServer({
+      host: '127.0.0.1',
+      port: 0,
+      pathSecret: PATH_SECRET,
+      bodyToken: BODY_TOKEN,
+      debounceMs: 60_000,
+      rateLimitMaxRequests: 30,
+    });
+    gcHandles.push(gcServer);
+
+    const info = await gcServer.start();
+    const validUrl = `${info.url}/webhooks/google-chat/${PATH_SECRET}`;
+
+    const postRaw = (
+      body: string,
+      headers: Record<string, string> = {},
+    ): Promise<{ status: number; json: Record<string, unknown> }> =>
+      new Promise((resolve, reject) => {
+        const req = httpRequest(
+          validUrl,
+          { method: 'POST', headers },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(Buffer.from(c)));
+            res.on('end', () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                json: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>,
+              });
+            });
+          },
+        );
+        req.on('error', reject);
+        req.end(body);
+      });
+
+    // 1. Content-Type: text/plain; charset=utf-8（GWS Studio 互換・本文付き JSON）-> 202
+    const textPlainRes = await fetch(validUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+      body: JSON.stringify({
+        token: BODY_TOKEN,
+        eventId: 'evt-text-plain-1',
+        spaceId: 'spaces/TP1',
+        spaceName: 'TextPlain Room',
+        sender: '山田',
+        message: 'text/plain 経由のメンション',
+      }),
+    });
+    expect(textPlainRes.status).toBe(202);
+    expect(await textPlainRes.json()).toMatchObject({
+      ok: true,
+      queued: true,
+      conversationKey: 'google_chat:spaces_TP1:default',
+    });
+
+    // 2. 大文字・パラメータ付き TEXT/PLAIN; CHARSET=UTF-8 -> 202
+    const upperTextPlainRes = await postRaw(
+      JSON.stringify({
+        token: BODY_TOKEN,
+        eventId: 'evt-text-plain-upper',
+        spaceId: 'spaces/TP2',
+        message: 'uppercase content-type',
+      }),
+      { 'Content-Type': 'TEXT/PLAIN; CHARSET=UTF-8' },
+    );
+    expect(upperTextPlainRes.status).toBe(202);
+    expect(upperTextPlainRes.json).toMatchObject({ ok: true, queued: true });
+
+    // 3. application/*+json -> 202
+    const plusJsonRes = await fetch(validUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'Application/CloudEvents+JSON; charset=utf-8' },
+      body: JSON.stringify({
+        token: BODY_TOKEN,
+        eventId: 'evt-plus-json',
+        spaceId: 'spaces/TP3',
+        message: 'cloudevents json',
+      }),
+    });
+    expect(plusJsonRes.status).toBe(202);
+    expect(await plusJsonRes.json()).toMatchObject({ ok: true, queued: true });
+
+    // 4. Content-Type ヘッダー未指定（node:http でヘッダー無し送信）-> 202
+    const omittedCtRes = await postRaw(
+      JSON.stringify({
+        token: BODY_TOKEN,
+        eventId: 'evt-no-ct',
+        spaceId: 'spaces/TP4',
+        message: 'no content-type header',
+      }),
+    );
+    expect(omittedCtRes.status).toBe(202);
+    expect(omittedCtRes.json).toMatchObject({ ok: true, queued: true });
+
+    // 5. Content-Type 空文字 -> 202
+    const emptyCtRes = await postRaw(
+      JSON.stringify({
+        token: BODY_TOKEN,
+        eventId: 'evt-empty-ct',
+        spaceId: 'spaces/TP5',
+        message: 'empty content-type header',
+      }),
+      { 'content-type': '' },
+    );
+    expect(emptyCtRes.status).toBe(202);
+    expect(emptyCtRes.json).toMatchObject({ ok: true, queued: true });
+
+    // 6. text/plain でも JSON 構文不正なら 400
+    const badJsonRes = await fetch(validUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+      body: '{not valid json',
+    });
+    expect(badJsonRes.status).toBe(400);
+    expect(await badJsonRes.json()).toEqual({ ok: false, error: 'invalid_json' });
+
+    // 7. text/plain でも JSON オブジェクトでなければ 400
+    const arrayJsonRes = await fetch(validUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: '[1, 2, 3]',
+    });
+    expect(arrayJsonRes.status).toBe(400);
+    expect(await arrayJsonRes.json()).toEqual({ ok: false, error: 'invalid_json_object' });
+
+    // 8. text/plain でもトークン不一致なら 401
+    const badTokenRes = await fetch(validUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain; charset=utf-8' },
+      body: JSON.stringify({ token: 'wrong-token', message: 'hello' }),
+    });
+    expect(badTokenRes.status).toBe(401);
+    expect(await badTokenRes.json()).toEqual({ ok: false, error: 'unauthorized' });
+
+    // 9. 明示的な非対応メディアタイプは引き続き 415
+    for (const unsupportedCt of [
+      'application/octet-stream',
+      'text/html',
+      'text/html; charset=utf-8',
+      'multipart/form-data; boundary=---boundary',
+      'application/x-www-form-urlencoded',
+    ]) {
+      const res415 = await postRaw(
+        JSON.stringify({ token: BODY_TOKEN, message: 'hello' }),
+        { 'content-type': unsupportedCt },
+      );
+      expect(res415.status).toBe(415);
+      expect(res415.json).toEqual({ ok: false, error: 'unsupported_media_type' });
     }
   });
 });
