@@ -1,7 +1,17 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { BridgeClient } from '@orca-social-bridge/extension-core';
+import {
+  SCHEMA_VERSION,
+  SqliteHistoryStore,
+  timestampMsToSnowflake,
+  type ChannelCoverageReport,
+  type CoverageSummaryResult,
+  type NormalizedMessageEvent,
+  type SpaceCoverageResult,
+} from '@orca-social-bridge/core';
+import { BridgeClient, type BridgeUpdateCoveragePolicyResponse } from '@orca-social-bridge/extension-core';
 import {
   addIdToList,
   buildFullDraftFromRaw,
@@ -12,8 +22,15 @@ import {
   toggleIdInList,
 } from '../apps/browser-extension/src/options/filters-state.js';
 import {
+  buildChannelHudModel,
+  buildCoverageSummaryKpis,
+  computeCoverageProgress,
   computeCoverageTimelineSegments,
+  isChannelCoverageReport,
+  isCoverageSummaryResult,
+  isSpaceCoverageResult,
   sortCrawlQueueChannels,
+  unwrapBridgeResponse,
   validateSafeDiscordChannelNavigationUrl,
 } from '../apps/browser-extension/src/shared/coverage-helpers.js';
 import {
@@ -465,6 +482,246 @@ describe('browser-extension: カバレッジ補助関数・URL 厳格検証・Br
       url: 'http://127.0.0.1:48731/v1/coverage/policy',
       method: 'PATCH',
       body: JSON.stringify({ targetType: 'space', id: 'g-1', policy: 'priority' }),
+    });
+  });
+});
+
+describe('browser-extension: Service Worker エンベロープ展開・実 API 描画モデル回帰テスト', () => {
+  it('BridgeApiResult + ExtensionEnvelope から CoverageSummaryResult / SpaceCoverageResult / ChannelCoverageReport を安全に展開し描画モデル化できること', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osb-ext-cov-'));
+    try {
+      const store = new SqliteHistoryStore({ dbPath: join(dir, 'history.sqlite') });
+      const baseMs = Date.parse('2026-11-24T12:00:00.000Z');
+      const sf1 = timestampMsToSnowflake(baseMs, false);
+      const sf2 = timestampMsToSnowflake(baseMs + 60_000, false);
+
+      const guildId = '100000000000000001';
+      const catId = '200000000000000001';
+      const chDone = '200000000000000010';
+      const chTodo = '200000000000000011';
+
+      const makeEvent = (id: string, tsMs: number, channelId: string, channelName: string): NormalizedMessageEvent => ({
+        schemaVersion: SCHEMA_VERSION,
+        platform: 'discord',
+        source: 'browser-cdp',
+        eventType: 'history_message',
+        deliveryMode: 'backfill',
+        conversationKey: `discord:channel:${channelId}`,
+        scope: 'guild',
+        guild: { id: guildId, name: 'UI テスト鯖' },
+        channel: { id: channelId, name: channelName, parentId: catId },
+        message: {
+          id,
+          authorId: 'u-1',
+          authorName: 'Alice',
+          authorIsBot: false,
+          isSelf: false,
+          mentionsSelf: false,
+          mentionedUserIds: [],
+          repliedToUserId: null,
+          content: `msg-${id}`,
+          forwards: [],
+          attachments: [],
+          embedCount: 0,
+          captureOrigin: 'rest_history',
+          timestamp: new Date(tsMs).toISOString(),
+          capturedAt: new Date(tsMs).toISOString(),
+          jumpUrl: `https://discord.com/channels/${guildId}/${channelId}/${id}`,
+        },
+      });
+
+      store.ingestBatch({
+        directory: {
+          platform: 'discord',
+          source: 'browser-cdp',
+          spaces: [{ id: guildId, name: 'UI テスト鯖' }],
+          channels: [
+            { id: catId, guildId, scope: 'guild', name: 'テキストチャンネル', parentId: null, channelType: 4, position: 0 },
+            { id: chDone, guildId, scope: 'guild', name: 'general', parentId: catId, channelType: 0, position: 1, lastMessageId: sf2, inferredReadable: true },
+            { id: chTodo, guildId, scope: 'guild', name: 'random', parentId: catId, channelType: 0, position: 2, lastMessageId: sf2, inferredReadable: true },
+          ],
+        },
+        events: [
+          makeEvent(sf1, baseMs, chDone, 'general'),
+          makeEvent(sf2, baseMs + 60_000, chDone, 'general'),
+        ],
+        coverageObservations: [
+          {
+            schemaVersion: SCHEMA_VERSION,
+            platform: 'discord',
+            conversationKey: `discord:channel:${chDone}`,
+            queryKind: 'latest',
+            anchorMessageId: null,
+            requestedLimit: 50,
+            returnedCount: 2,
+            oldestMessageId: sf1,
+            newestMessageId: sf2,
+            observedAt: new Date(baseMs + 61_000).toISOString(),
+          },
+        ],
+      });
+
+      const realSummary = store.getCoverageSummary({ platform: 'discord' });
+      const realSpace = store.getSpaceCoverage({ spaceId: guildId, platform: 'discord', includeNonText: false });
+      const realChannel = store.getChannelCoverage(`discord:channel:${chDone}`);
+      store.close();
+
+      // server.ts と同一の HTTP JSON レスポンスを返すモック fetch を経由して BridgeClient で取得
+      const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/v1/coverage/summary') {
+          return new Response(JSON.stringify({ ok: true, ...realSummary }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.pathname === '/v1/coverage/space') {
+          return new Response(JSON.stringify({ ok: true, ...realSpace }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.pathname === '/v1/coverage') {
+          return new Response(JSON.stringify({ ok: true, ...realChannel }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.pathname === '/v1/coverage/policy') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              targetType: 'space',
+              id: guildId,
+              platform: 'discord',
+              policy: 'priority',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: false, error: 'not found' }), { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const client = new BridgeClient(
+        { enabled: true, bridgeUrl: 'http://127.0.0.1:48731', token: 'tok-123' },
+        { fetch: mockFetch },
+      );
+
+      // service-worker.ts の `sendResponse({ ...result, ...getEnvelope() })` を再現
+      const dummyEnvelope = {
+        state: { status: 'attached' },
+        bridgeSettings: { enabled: true, bridgeUrl: 'http://127.0.0.1:48731', hasToken: true },
+        bridgeStats: { sentCount: 1, lastHealthStatus: 'ok' },
+        daemonStats: { uptimeSec: 12 },
+      };
+
+      const summaryEnvelope = { ...(await client.getCoverageSummary()), ...dummyEnvelope };
+      const spaceEnvelope = { ...(await client.getSpaceCoverage({ spaceId: guildId, includeNonText: false })), ...dummyEnvelope };
+      const channelEnvelope = { ...(await client.getChannelCoverage({ channelId: chDone })), ...dummyEnvelope };
+      const policyEnvelope = {
+        ...(await client.updateCoveragePolicy({ targetType: 'space', id: guildId, policy: 'priority' })),
+        ...dummyEnvelope,
+      };
+
+      const summaryUnwrapped = unwrapBridgeResponse<CoverageSummaryResult>(summaryEnvelope, {
+        validate: isCoverageSummaryResult,
+      });
+      expect(summaryUnwrapped.ok).toBe(true);
+      if (summaryUnwrapped.ok) {
+        expect(summaryUnwrapped.data.totals.spaceCount).toBe(1);
+        expect(summaryUnwrapped.data.totals.targetChannels).toBe(2);
+        expect(summaryUnwrapped.data.spaces[0]?.spaceId).toBe(guildId);
+        const kpis = buildCoverageSummaryKpis(summaryUnwrapped.data);
+        expect(kpis.spaceCountText).toBe('1');
+        expect(kpis.targetChannelsText).toBe('2');
+        expect(kpis.completeText).toBe('1 (50%)');
+        expect(kpis.unstartedText).toBe('1');
+        expect(kpis.totalMessagesText).toBe('2');
+        expect(kpis.headerSummaryText).toContain('対象 2 チャンネル中 1 件完了 (50%)');
+      }
+
+      const spaceUnwrapped = unwrapBridgeResponse<SpaceCoverageResult>(spaceEnvelope, {
+        validate: isSpaceCoverageResult,
+      });
+      expect(spaceUnwrapped.ok).toBe(true);
+      if (spaceUnwrapped.ok) {
+        expect(spaceUnwrapped.data.spaceId).toBe(guildId);
+        expect(spaceUnwrapped.data.categories.map((c) => c.channelId)).toEqual([catId]);
+        const prog = computeCoverageProgress(spaceUnwrapped.data.summary);
+        expect(prog).toEqual({ doneCount: 1, pct: 50 });
+        const queue = sortCrawlQueueChannels(spaceUnwrapped.data.channels);
+        expect(queue.map((c) => c.channelId)).toEqual([chTodo]);
+      }
+
+      const channelUnwrapped = unwrapBridgeResponse<ChannelCoverageReport>(channelEnvelope, {
+        validate: isChannelCoverageReport,
+      });
+      expect(channelUnwrapped.ok).toBe(true);
+      if (channelUnwrapped.ok) {
+        expect(channelUnwrapped.data.conversationKey).toBe(`discord:channel:${chDone}`);
+        const hud = buildChannelHudModel(channelUnwrapped.data, chDone, baseMs + 120_000);
+        expect(hud.displayName).toBe('UI テスト鯖 / #general');
+        expect(hud.status).toBe('complete');
+        expect(hud.isComplete).toBe(true);
+        expect(hud.statsItems[0]).toEqual({ label: '保存メッセージ数', value: '2' });
+        expect(hud.statsItems[1]).toEqual({ label: '先頭到達', value: '到達済' });
+        expect(hud.canJumpOldest).toBe(true);
+        expect(hud.timelineSegments.some((s) => s.kind === 'captured')).toBe(true);
+      }
+
+      const policyUnwrapped = unwrapBridgeResponse<BridgeUpdateCoveragePolicyResponse>(policyEnvelope);
+      expect(policyUnwrapped.ok).toBe(true);
+      if (policyUnwrapped.ok) {
+        expect(policyUnwrapped.data.policy).toBe('priority');
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('unwrapBridgeResponse が認証エラー・接続エラー・data欠損・不正形状時にクラッシュせずエラーを返すこと', () => {
+    const authErr = unwrapBridgeResponse<CoverageSummaryResult>(
+      {
+        ok: false,
+        kind: 'unauthorized',
+        httpStatus: 401,
+        error: '認証エラー（HTTP 401: BRIDGE_TOKEN を確認してください）。',
+        state: { status: 'idle' },
+      },
+      { validate: isCoverageSummaryResult },
+    );
+    expect(authErr).toEqual({
+      ok: false,
+      error: '認証エラー（HTTP 401: BRIDGE_TOKEN を確認してください）。',
+    });
+
+    const missingData = unwrapBridgeResponse<CoverageSummaryResult>(
+      { ok: true, httpStatus: 200, state: { status: 'idle' } },
+      { validate: isCoverageSummaryResult, fallbackError: 'データ欠損' },
+    );
+    expect(missingData).toEqual({ ok: false, error: 'データ欠損' });
+
+    const malformedSummary = unwrapBridgeResponse<CoverageSummaryResult>(
+      { ok: true, httpStatus: 200, data: { spaces: [] } },
+      { validate: isCoverageSummaryResult, fallbackError: '不正なサマリ形式' },
+    );
+    expect(malformedSummary).toEqual({ ok: false, error: '不正なサマリ形式' });
+
+    const malformedSpace = unwrapBridgeResponse<SpaceCoverageResult>(
+      { ok: true, httpStatus: 200, data: { spaceId: 'g-1', channels: [] } },
+      { validate: isSpaceCoverageResult, fallbackError: '不正なスペース形式' },
+    );
+    expect(malformedSpace).toEqual({ ok: false, error: '不正なスペース形式' });
+
+    const malformedChannel = unwrapBridgeResponse<ChannelCoverageReport>(
+      { ok: true, httpStatus: 200, data: { conversationKey: '' } },
+      { validate: isChannelCoverageReport, fallbackError: '不正なチャンネル形式' },
+    );
+    expect(malformedChannel).toEqual({ ok: false, error: '不正なチャンネル形式' });
+
+    expect(unwrapBridgeResponse(undefined, { fallbackError: '応答なし' })).toEqual({
+      ok: false,
+      error: '応答なし',
     });
   });
 });

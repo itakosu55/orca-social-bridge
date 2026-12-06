@@ -17,12 +17,21 @@ import {
   type PassiveCdpSnapshot,
   type SocketMeta,
 } from '@orca-social-bridge/adapter-discord-cdp';
-import type { BridgeDeliveryStats, BridgeHealthStats } from '@orca-social-bridge/extension-core';
+import type {
+  BridgeDeliveryStats,
+  BridgeHealthStats,
+  BridgeUpdateCoveragePolicyResponse,
+} from '@orca-social-bridge/extension-core';
 import {
-  computeCoverageTimelineSegments,
+  buildChannelHudModel,
+  computeCoverageProgress,
   formatCoverageStatusLabel,
-  formatShortDateTime,
+  isChannelCoverageReport,
+  isCoverageSummaryResult,
+  isSpaceCoverageResult,
   sortCrawlQueueChannels,
+  unwrapBridgeResponse,
+  type TimelineSegment,
 } from '../shared/coverage-helpers.js';
 import { openOptionsPageWithFallback } from './open-options.js';
 
@@ -223,8 +232,8 @@ async function openCoveragePage(): Promise<void> {
     const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
       type: 'OPEN_COVERAGE_PAGE',
     });
-    if (!res?.ok && res?.error) {
-      showSidepanelError(res.error);
+    if (!res?.ok) {
+      showSidepanelError(res?.error ?? '全体カバレッジ画面を開けませんでした。');
     } else {
       clearSidepanelError();
     }
@@ -235,15 +244,19 @@ async function openCoveragePage(): Promise<void> {
 
 async function navigateAttachedTabTo(url: string | null | undefined): Promise<void> {
   if (!url) return;
-  const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
-    type: 'NAVIGATE_ATTACHED_TAB',
-    url,
-    allowNewTab: false,
-  });
-  if (!res?.ok && res?.error) {
-    showSidepanelError(res.error);
-  } else {
-    clearSidepanelError();
+  try {
+    const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
+      type: 'NAVIGATE_ATTACHED_TAB',
+      url,
+      allowNewTab: false,
+    });
+    if (!res?.ok) {
+      showSidepanelError(res?.error ?? 'タブの遷移に失敗しました。');
+    } else {
+      clearSidepanelError();
+    }
+  } catch (err) {
+    showSidepanelError(`タブの遷移に失敗しました (${err instanceof Error ? err.message : String(err)})`);
   }
 }
 
@@ -267,23 +280,8 @@ function getActiveRouteChannelInfo(): {
   };
 }
 
-function renderTimelineInto(
-  container: HTMLElement,
-  report: {
-    createdAt?: string | null;
-    earliestMessageAt?: string | null;
-    coverageIntervals: ChannelCoverageReport['coverageIntervals'];
-    possibleGaps: ChannelCoverageReport['possibleGaps'];
-  } | null,
-): void {
+function renderTimelineSegments(container: HTMLElement, segs: readonly TimelineSegment[]): void {
   container.replaceChildren();
-  if (!report) return;
-  const segs = computeCoverageTimelineSegments({
-    createdAt: report.createdAt,
-    earliestMessageAt: report.earliestMessageAt,
-    coverageIntervals: report.coverageIntervals,
-    possibleGaps: report.possibleGaps,
-  });
   for (const seg of segs) {
     const bar = document.createElement('div');
     bar.className = seg.kind === 'captured' ? 'timeline-seg-captured' : 'timeline-seg-gap';
@@ -316,34 +314,23 @@ function renderCurrentChannelHud(): void {
     return;
   }
 
-  const chName = report.channel?.name
-    ? `#${report.channel.name}`
-    : `チャンネル ${report.channel?.id ?? routeInfo.channelId}`;
-  const guildPrefix = report.guild?.name ? `${report.guild.name} / ` : report.scope === 'dm' ? 'DM / ' : '';
-  crawlCurrentChannelNameEl.textContent = `${guildPrefix}${chName}`;
+  const hud = buildChannelHudModel(report, routeInfo.channelId);
+  crawlCurrentChannelNameEl.textContent = hud.displayName;
+  setCoverageStatusBadge(crawlCurrentStatusBadgeEl, hud.status);
+  crawlCompleteBannerEl.hidden = !hud.isComplete;
 
-  const status = report.status ?? 'unstarted';
-  setCoverageStatusBadge(crawlCurrentStatusBadgeEl, status);
-  crawlCompleteBannerEl.hidden = status !== 'complete';
-
-  renderTimelineInto(crawlCurrentTimelineEl, report);
-  crawlAxisStartEl.textContent = `作成: ${formatShortDateTime(report.createdAt)}`;
+  renderTimelineSegments(crawlCurrentTimelineEl, hud.timelineSegments);
+  crawlAxisStartEl.textContent = hud.axisStartText;
   crawlAxisEndEl.textContent = '現在';
 
-  renderStatItems(crawlCurrentStatsEl, [
-    { label: '保存メッセージ数', value: String(report.messageCount) },
-    { label: '先頭到達', value: report.reachedBeginning ? '到達済' : '未到達' },
-    { label: '最古取得日時', value: formatShortDateTime(report.earliestMessageAt) },
-    { label: '最新取得日時', value: formatShortDateTime(report.latestMessageAt) },
-  ]);
+  renderStatItems(crawlCurrentStatsEl, hud.statsItems);
 
-  crawlJumpOldestBtn.disabled = !report.oldestJumpUrl;
-  crawlJumpGapBtn.disabled = !report.firstGapJumpUrl;
+  crawlJumpOldestBtn.disabled = !hud.canJumpOldest;
+  crawlJumpGapBtn.disabled = !hud.canJumpGap;
   crawlToggleExcludeBtn.disabled = false;
-  const isExcluded = report.crawlPolicy === 'excluded';
-  crawlToggleExcludeBtn.textContent = isExcluded ? '対象に戻す' : '対象外にする';
+  crawlToggleExcludeBtn.textContent = hud.isExcluded ? '対象に戻す' : '対象外にする';
 
-  crawlCacheHintEl.hidden = status !== 'unstarted';
+  crawlCacheHintEl.hidden = !hud.showCacheHint;
 }
 
 function renderSpaceQueueList(
@@ -417,9 +404,8 @@ function renderCrawlSpaceQueue(): void {
     for (const sp of spaces) {
       const opt = document.createElement('option');
       opt.value = sp.spaceId;
-      const done = sp.completeCount + sp.emptyCount;
-      const pct = sp.targetChannels > 0 ? Math.round(sp.progressRatio * 100) : 0;
-      opt.textContent = `${sp.name ?? sp.spaceId} (${done}/${sp.targetChannels} · ${pct}%)`;
+      const { doneCount, pct } = computeCoverageProgress(sp);
+      opt.textContent = `${sp.name ?? sp.spaceId} (${doneCount}/${sp.targetChannels} · ${pct}%)`;
       crawlSpaceSelectEl.appendChild(opt);
     }
     if (prevValue && spaces.some((s) => s.spaceId === prevValue)) {
@@ -442,8 +428,7 @@ function renderCrawlSpaceQueue(): void {
     return;
   }
 
-  const doneCount = spCov.summary.completeCount + spCov.summary.emptyCount;
-  const pct = spCov.summary.targetChannels > 0 ? Math.round(spCov.summary.progressRatio * 100) : 0;
+  const { doneCount, pct } = computeCoverageProgress(spCov.summary);
   crawlSpaceProgressFillEl.style.width = `${pct}%`;
   crawlSpaceProgressTextEl.textContent = `${doneCount} / ${spCov.summary.targetChannels} (${pct}%)`;
 
@@ -477,17 +462,25 @@ async function updatePolicyAndRefresh(
   id: string,
   policy: CrawlPolicy,
 ): Promise<void> {
-  const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
-    type: 'UPDATE_COVERAGE_POLICY',
-    targetType,
-    id,
-    policy,
-  });
-  if (!res?.ok && res?.error) {
-    showSidepanelError(res.error);
-    return;
+  try {
+    const res = await chrome.runtime.sendMessage<unknown>({
+      type: 'UPDATE_COVERAGE_POLICY',
+      targetType,
+      id,
+      policy,
+    });
+    const unwrapped = unwrapBridgeResponse<BridgeUpdateCoveragePolicyResponse>(res, {
+      fallbackError: '巡回ポリシーの更新に失敗しました。',
+    });
+    if (!unwrapped.ok) {
+      showSidepanelError(unwrapped.error);
+      return;
+    }
+    clearSidepanelError();
+    await refreshCrawlData();
+  } catch (err) {
+    showSidepanelError(`巡回ポリシーの更新に失敗しました (${err instanceof Error ? err.message : String(err)})`);
   }
-  await refreshCrawlData();
 }
 
 async function refreshCrawlData(): Promise<void> {
@@ -502,46 +495,82 @@ async function refreshCrawlData(): Promise<void> {
     selectedCrawlSpaceId = routeInfo.spaceId;
   }
 
-  const [summaryRes, channelRes] = await Promise.all([
-    chrome.runtime.sendMessage<{ ok?: boolean } & Partial<CoverageSummaryResult>>({
-      type: 'GET_COVERAGE_SUMMARY',
-    }),
-    routeInfo.channelId
-      ? chrome.runtime.sendMessage<{ ok?: boolean } & Partial<ChannelCoverageReport>>({
-          type: 'GET_CHANNEL_COVERAGE',
-          channelId: routeInfo.channelId,
-        })
-      : Promise.resolve(null),
-  ]);
+  try {
+    const [summaryRes, channelRes] = await Promise.all([
+      chrome.runtime.sendMessage<unknown>({
+        type: 'GET_COVERAGE_SUMMARY',
+      }),
+      routeInfo.channelId
+        ? chrome.runtime.sendMessage<unknown>({
+            type: 'GET_CHANNEL_COVERAGE',
+            channelId: routeInfo.channelId,
+          })
+        : Promise.resolve(null),
+    ]);
 
-  if (summaryRes?.ok && Array.isArray(summaryRes.spaces)) {
-    currentCoverageSummary = summaryRes as unknown as CoverageSummaryResult;
-    if (!selectedCrawlSpaceId || !currentCoverageSummary.spaces.some((s) => s.spaceId === selectedCrawlSpaceId)) {
-      if (routeInfo.spaceId && currentCoverageSummary.spaces.some((s) => s.spaceId === routeInfo.spaceId)) {
-        selectedCrawlSpaceId = routeInfo.spaceId;
-      } else if (currentCoverageSummary.spaces.length > 0) {
-        selectedCrawlSpaceId = currentCoverageSummary.spaces[0]!.spaceId;
-      }
-    }
-  }
+    let crawlErrorMessage: string | null = null;
 
-  if (channelRes?.ok && channelRes.conversationKey) {
-    currentChannelReport = channelRes as unknown as ChannelCoverageReport;
-  } else {
-    currentChannelReport = null;
-  }
-
-  if (selectedCrawlSpaceId) {
-    const spaceRes = await chrome.runtime.sendMessage<{ ok?: boolean } & Partial<SpaceCoverageResult>>({
-      type: 'GET_SPACE_COVERAGE',
-      spaceId: selectedCrawlSpaceId,
-      includeNonText: false,
+    const summaryUnwrapped = unwrapBridgeResponse<CoverageSummaryResult>(summaryRes, {
+      validate: isCoverageSummaryResult,
+      fallbackError: 'カバレッジサマリの取得に失敗しました。設定画面でローカルブリッジ接続を確認してください。',
     });
-    if (spaceRes?.ok && Array.isArray(spaceRes.channels)) {
-      currentSpaceCoverage = spaceRes as unknown as SpaceCoverageResult;
+    if (summaryUnwrapped.ok) {
+      currentCoverageSummary = summaryUnwrapped.data;
+      if (!selectedCrawlSpaceId || !currentCoverageSummary.spaces.some((s) => s.spaceId === selectedCrawlSpaceId)) {
+        if (routeInfo.spaceId && currentCoverageSummary.spaces.some((s) => s.spaceId === routeInfo.spaceId)) {
+          selectedCrawlSpaceId = routeInfo.spaceId;
+        } else if (currentCoverageSummary.spaces.length > 0) {
+          selectedCrawlSpaceId = currentCoverageSummary.spaces[0]!.spaceId;
+        } else {
+          selectedCrawlSpaceId = '';
+        }
+      }
+    } else {
+      crawlErrorMessage = summaryUnwrapped.error;
     }
-  } else {
-    currentSpaceCoverage = null;
+
+    if (channelRes !== null) {
+      const channelUnwrapped = unwrapBridgeResponse<ChannelCoverageReport>(channelRes, {
+        validate: isChannelCoverageReport,
+        fallbackError: '現在チャンネルのカバレッジ取得に失敗しました。',
+      });
+      if (channelUnwrapped.ok) {
+        currentChannelReport = channelUnwrapped.data;
+      } else {
+        currentChannelReport = null;
+        crawlErrorMessage ??= channelUnwrapped.error;
+      }
+    } else {
+      currentChannelReport = null;
+    }
+
+    if (summaryUnwrapped.ok && selectedCrawlSpaceId) {
+      const spaceRes = await chrome.runtime.sendMessage<unknown>({
+        type: 'GET_SPACE_COVERAGE',
+        spaceId: selectedCrawlSpaceId,
+        includeNonText: false,
+      });
+      const spaceUnwrapped = unwrapBridgeResponse<SpaceCoverageResult>(spaceRes, {
+        validate: isSpaceCoverageResult,
+        fallbackError: 'サーバー別カバレッジの取得に失敗しました。',
+      });
+      if (spaceUnwrapped.ok) {
+        currentSpaceCoverage = spaceUnwrapped.data;
+      } else {
+        currentSpaceCoverage = null;
+        crawlErrorMessage ??= spaceUnwrapped.error;
+      }
+    } else if (!selectedCrawlSpaceId) {
+      currentSpaceCoverage = null;
+    }
+
+    if (crawlErrorMessage) {
+      showSidepanelError(crawlErrorMessage);
+    } else {
+      clearSidepanelError();
+    }
+  } catch (err) {
+    showSidepanelError(`カバレッジ情報の取得に失敗しました (${err instanceof Error ? err.message : String(err)})`);
   }
 
   renderCurrentChannelHud();

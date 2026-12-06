@@ -9,11 +9,17 @@ import type {
   CrawlPolicy,
   SpaceCoverageResult,
 } from '@orca-social-bridge/core';
+import type { BridgeUpdateCoveragePolicyResponse } from '@orca-social-bridge/extension-core';
 import {
+  buildCoverageSummaryKpis,
+  computeCoverageProgress,
   computeCoverageTimelineSegments,
   formatChannelTypeLabel,
   formatCoverageStatusLabel,
   formatShortDateTime,
+  isCoverageSummaryResult,
+  isSpaceCoverageResult,
+  unwrapBridgeResponse,
 } from '../shared/coverage-helpers.js';
 import { openOptionsPageWithFallback } from '../sidepanel/open-options.js';
 
@@ -70,15 +76,19 @@ function setStatusBadge(el: HTMLElement, status: ChannelCoverageStatus): void {
 
 async function navigateToDiscordUrl(url: string | null | undefined): Promise<void> {
   if (!url) return;
-  const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
-    type: 'NAVIGATE_ATTACHED_TAB',
-    url,
-    allowNewTab: true,
-  });
-  if (!res?.ok && res?.error) {
-    showError(res.error);
-  } else {
-    clearError();
+  try {
+    const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
+      type: 'NAVIGATE_ATTACHED_TAB',
+      url,
+      allowNewTab: true,
+    });
+    if (!res?.ok) {
+      showError(res?.error ?? 'タブの遷移に失敗しました。');
+    } else {
+      clearError();
+    }
+  } catch (err) {
+    showError(`タブの遷移に失敗しました (${err instanceof Error ? err.message : String(err)})`);
   }
 }
 
@@ -87,33 +97,39 @@ async function updatePolicy(
   id: string,
   policy: CrawlPolicy,
 ): Promise<void> {
-  const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string }>({
-    type: 'UPDATE_COVERAGE_POLICY',
-    targetType,
-    id,
-    policy,
-  });
-  if (!res?.ok && res?.error) {
-    showError(res.error);
-    return;
+  try {
+    const res = await chrome.runtime.sendMessage<unknown>({
+      type: 'UPDATE_COVERAGE_POLICY',
+      targetType,
+      id,
+      policy,
+    });
+    const unwrapped = unwrapBridgeResponse<BridgeUpdateCoveragePolicyResponse>(res, {
+      fallbackError: '巡回ポリシーの更新に失敗しました。',
+    });
+    if (!unwrapped.ok) {
+      showError(unwrapped.error);
+      return;
+    }
+    clearError();
+    await refreshAll();
+  } catch (err) {
+    showError(`巡回ポリシーの更新に失敗しました (${err instanceof Error ? err.message : String(err)})`);
   }
-  await refreshAll();
 }
 
 function renderGlobalKpis(): void {
   if (!summaryData) return;
-  const t = summaryData.totals;
-  const doneCount = t.completeCount + t.emptyCount;
-  const pct = t.targetChannels > 0 ? Math.round(t.progressRatio * 100) : 0;
+  const kpis = buildCoverageSummaryKpis(summaryData);
 
-  headerProgressSummaryEl.textContent = `対象 ${t.targetChannels} チャンネル中 ${doneCount} 件完了 (${pct}%) · 累計 ${t.totalMessages.toLocaleString('ja-JP')} 件`;
-  kpiSpacesEl.textContent = String(t.spaceCount);
-  kpiTargetsEl.textContent = String(t.targetChannels);
-  kpiCompleteEl.textContent = `${t.completeCount} (${pct}%)`;
-  kpiPartialEl.textContent = String(t.partialCount);
-  kpiGappedEl.textContent = String(t.gappedCount);
-  kpiUnstartedEl.textContent = String(t.unstartedCount);
-  kpiMessagesEl.textContent = t.totalMessages.toLocaleString('ja-JP');
+  headerProgressSummaryEl.textContent = kpis.headerSummaryText;
+  kpiSpacesEl.textContent = kpis.spaceCountText;
+  kpiTargetsEl.textContent = kpis.targetChannelsText;
+  kpiCompleteEl.textContent = kpis.completeText;
+  kpiPartialEl.textContent = kpis.partialText;
+  kpiGappedEl.textContent = kpis.gappedText;
+  kpiUnstartedEl.textContent = kpis.unstartedText;
+  kpiMessagesEl.textContent = kpis.totalMessagesText;
 }
 
 function getFilteredAndSortedSpaces(): CoverageSpaceSummaryItem[] {
@@ -226,7 +242,7 @@ function renderSpacesList(): void {
     track.className = 'progress-track';
     const fill = document.createElement('div');
     fill.className = 'progress-fill';
-    const pct = sp.targetChannels > 0 ? Math.round(sp.progressRatio * 100) : 0;
+    const { pct } = computeCoverageProgress(sp);
     fill.style.width = `${pct}%`;
     track.appendChild(fill);
     const pctText = document.createElement('span');
@@ -386,8 +402,7 @@ function renderSpaceChannelTree(): void {
     return;
   }
 
-  const doneCount = spaceData.summary.completeCount + spaceData.summary.emptyCount;
-  const pct = spaceData.summary.targetChannels > 0 ? Math.round(spaceData.summary.progressRatio * 100) : 0;
+  const { doneCount, pct } = computeCoverageProgress(spaceData.summary);
   selectedSpaceSubtitleEl.textContent = `${spaceData.name ?? spaceData.spaceId} · 対象 ${spaceData.summary.targetChannels} ch · 累計 ${spaceData.summary.totalMessages.toLocaleString('ja-JP')} 件`;
   selectedSpaceProgressBadgeEl.className = 'badge badge-complete';
   selectedSpaceProgressBadgeEl.textContent = `${doneCount} / ${spaceData.summary.targetChannels} (${pct}%)`;
@@ -569,31 +584,47 @@ async function loadSelectedSpace(): Promise<void> {
     renderSpaceChannelTree();
     return;
   }
-  const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string } & Partial<SpaceCoverageResult>>({
-    type: 'GET_SPACE_COVERAGE',
-    spaceId: selectedSpaceId,
-  });
-  if (!res?.ok) {
-    if (res?.error) showError(res.error);
-    return;
+  try {
+    const res = await chrome.runtime.sendMessage<unknown>({
+      type: 'GET_SPACE_COVERAGE',
+      spaceId: selectedSpaceId,
+    });
+    const unwrapped = unwrapBridgeResponse<SpaceCoverageResult>(res, {
+      validate: isSpaceCoverageResult,
+      fallbackError: 'サーバー別カバレッジ情報の取得に失敗しました。設定画面でローカルブリッジ接続を確認してください。',
+    });
+    if (!unwrapped.ok) {
+      spaceData = null;
+      renderSpaceChannelTree();
+      showError(unwrapped.error);
+      return;
+    }
+    clearError();
+    spaceData = unwrapped.data;
+    renderSpaceChannelTree();
+  } catch (err) {
+    spaceData = null;
+    renderSpaceChannelTree();
+    showError(`サーバー別カバレッジ情報の取得に失敗しました (${err instanceof Error ? err.message : String(err)})`);
   }
-  clearError();
-  spaceData = res as unknown as SpaceCoverageResult;
-  renderSpaceChannelTree();
 }
 
 async function refreshAll(): Promise<void> {
   refreshAllBtn.disabled = true;
   try {
-    const res = await chrome.runtime.sendMessage<{ ok?: boolean; error?: string } & Partial<CoverageSummaryResult>>({
+    const res = await chrome.runtime.sendMessage<unknown>({
       type: 'GET_COVERAGE_SUMMARY',
     });
-    if (!res?.ok) {
-      showError(res?.error ?? 'カバレッジ情報の取得に失敗しました。設定画面でローカルブリッジ接続を確認してください。');
+    const unwrapped = unwrapBridgeResponse<CoverageSummaryResult>(res, {
+      validate: isCoverageSummaryResult,
+      fallbackError: 'カバレッジ情報の取得に失敗しました。設定画面でローカルブリッジ接続を確認してください。',
+    });
+    if (!unwrapped.ok) {
+      showError(unwrapped.error);
       return;
     }
     clearError();
-    summaryData = res as unknown as CoverageSummaryResult;
+    summaryData = unwrapped.data;
     renderGlobalKpis();
 
     const visibleSpaces = getFilteredAndSortedSpaces();
@@ -602,6 +633,8 @@ async function refreshAll(): Promise<void> {
     }
     renderSpacesList();
     await loadSelectedSpace();
+  } catch (err) {
+    showError(`カバレッジ情報の取得に失敗しました (${err instanceof Error ? err.message : String(err)})`);
   } finally {
     refreshAllBtn.disabled = false;
   }

@@ -1,11 +1,177 @@
 // カバレッジ可視化 UI・Service Worker 共通の純粋ヘルパー（XSS 安全・厳格 URL 検証）
 
 import type {
+  ChannelCoverageReport,
   ChannelCoverageStatus,
   CoverageChannelItem,
   CoverageGap,
   CoverageIntervalRecord,
+  CoverageSummaryResult,
+  SpaceCoverageResult,
 } from '@orca-social-bridge/core';
+
+export type UnwrappedBridgeResponse<T> =
+  | { ok: true; data: T }
+  | { ok: false; error: string };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Service Worker が返す `{ ...BridgeApiResult<T>, ...Envelope }` 形式の応答から
+ * 安全に `.data` ペイロードを取り出す。失敗・欠損時は明示的なエラー文字列を返す。
+ */
+export function unwrapBridgeResponse<T>(
+  res: unknown,
+  options?: {
+    fallbackError?: string;
+    validate?: (data: unknown) => data is T;
+  },
+): UnwrappedBridgeResponse<T> {
+  const fallbackError =
+    options?.fallbackError ??
+    'カバレッジ情報の取得に失敗しました。設定画面でローカルブリッジ接続を確認してください。';
+
+  if (!isPlainObject(res)) {
+    return { ok: false, error: fallbackError };
+  }
+
+  if (res.ok !== true) {
+    const errMsg = typeof res.error === 'string' && res.error.trim().length > 0 ? res.error : fallbackError;
+    return { ok: false, error: errMsg };
+  }
+
+  const payload = res.data;
+  if (!isPlainObject(payload)) {
+    return { ok: false, error: fallbackError };
+  }
+
+  if (payload.ok === false) {
+    const errMsg =
+      typeof payload.error === 'string' && payload.error.trim().length > 0 ? payload.error : fallbackError;
+    return { ok: false, error: errMsg };
+  }
+
+  if (options?.validate && !options.validate(payload)) {
+    return { ok: false, error: fallbackError };
+  }
+
+  return { ok: true, data: payload as unknown as T };
+}
+
+export function isCoverageSummaryResult(data: unknown): data is CoverageSummaryResult {
+  if (!isPlainObject(data)) return false;
+  if (!isPlainObject(data.totals) || !Array.isArray(data.spaces)) return false;
+  return (
+    typeof data.totals.spaceCount === 'number' &&
+    typeof data.totals.targetChannels === 'number' &&
+    typeof data.totals.totalMessages === 'number'
+  );
+}
+
+export function isSpaceCoverageResult(data: unknown): data is SpaceCoverageResult {
+  if (!isPlainObject(data)) return false;
+  if (typeof data.spaceId !== 'string') return false;
+  if (!isPlainObject(data.summary)) return false;
+  if (!Array.isArray(data.categories) || !Array.isArray(data.channels)) return false;
+  return typeof data.summary.targetChannels === 'number' && typeof data.summary.totalMessages === 'number';
+}
+
+export function isChannelCoverageReport(data: unknown): data is ChannelCoverageReport {
+  if (!isPlainObject(data)) return false;
+  if (typeof data.conversationKey !== 'string' || data.conversationKey.length === 0) return false;
+  return Array.isArray(data.coverageIntervals) && Array.isArray(data.possibleGaps);
+}
+
+export function computeCoverageProgress(stats: {
+  completeCount: number;
+  emptyCount: number;
+  targetChannels: number;
+  progressRatio: number;
+}): { doneCount: number; pct: number } {
+  const doneCount = stats.completeCount + stats.emptyCount;
+  const pct = stats.targetChannels > 0 ? Math.round(stats.progressRatio * 100) : 0;
+  return { doneCount, pct };
+}
+
+export interface CoverageGlobalKpiModel {
+  doneCount: number;
+  pct: number;
+  headerSummaryText: string;
+  spaceCountText: string;
+  targetChannelsText: string;
+  completeText: string;
+  partialText: string;
+  gappedText: string;
+  unstartedText: string;
+  totalMessagesText: string;
+}
+
+export function buildCoverageSummaryKpis(summary: CoverageSummaryResult): CoverageGlobalKpiModel {
+  const t = summary.totals;
+  const { doneCount, pct } = computeCoverageProgress(t);
+  return {
+    doneCount,
+    pct,
+    headerSummaryText: `対象 ${t.targetChannels} チャンネル中 ${doneCount} 件完了 (${pct}%) · 累計 ${t.totalMessages.toLocaleString('ja-JP')} 件`,
+    spaceCountText: String(t.spaceCount),
+    targetChannelsText: String(t.targetChannels),
+    completeText: `${t.completeCount} (${pct}%)`,
+    partialText: String(t.partialCount),
+    gappedText: String(t.gappedCount),
+    unstartedText: String(t.unstartedCount),
+    totalMessagesText: t.totalMessages.toLocaleString('ja-JP'),
+  };
+}
+
+export interface ChannelHudModel {
+  displayName: string;
+  status: ChannelCoverageStatus;
+  isComplete: boolean;
+  timelineSegments: TimelineSegment[];
+  axisStartText: string;
+  statsItems: Array<{ label: string; value: string }>;
+  canJumpOldest: boolean;
+  canJumpGap: boolean;
+  isExcluded: boolean;
+  showCacheHint: boolean;
+}
+
+export function buildChannelHudModel(
+  report: ChannelCoverageReport,
+  fallbackChannelId?: string | null,
+  nowMs?: number,
+): ChannelHudModel {
+  const chName = report.channel?.name
+    ? `#${report.channel.name}`
+    : `チャンネル ${report.channel?.id ?? fallbackChannelId ?? ''}`.trim();
+  const guildPrefix = report.guild?.name ? `${report.guild.name} / ` : report.scope === 'dm' ? 'DM / ' : '';
+  const status: ChannelCoverageStatus = report.status ?? 'unstarted';
+  return {
+    displayName: `${guildPrefix}${chName}`,
+    status,
+    isComplete: status === 'complete',
+    timelineSegments: computeCoverageTimelineSegments({
+      createdAt: report.createdAt,
+      earliestMessageAt: report.earliestMessageAt,
+      coverageIntervals: report.coverageIntervals,
+      possibleGaps: report.possibleGaps,
+      nowMs,
+    }),
+    axisStartText: `作成: ${formatShortDateTime(report.createdAt)}`,
+    statsItems: [
+      { label: '保存メッセージ数', value: String(report.messageCount) },
+      { label: '先頭到達', value: report.reachedBeginning ? '到達済' : '未到達' },
+      { label: '最古取得日時', value: formatShortDateTime(report.earliestMessageAt) },
+      { label: '最新取得日時', value: formatShortDateTime(report.latestMessageAt) },
+    ],
+    canJumpOldest: Boolean(report.oldestJumpUrl),
+    canJumpGap: Boolean(report.firstGapJumpUrl),
+    isExcluded: report.crawlPolicy === 'excluded',
+    showCacheHint: status === 'unstarted',
+  };
+}
 
 const ALLOWED_DISCORD_WEB_HOSTS = new Set([
   'discord.com',
