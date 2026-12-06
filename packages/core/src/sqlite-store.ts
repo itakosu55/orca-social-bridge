@@ -17,7 +17,7 @@ import {
   toCoverageIntervalRecord,
   type RawCoverageInterval,
 } from './coverage.js';
-import { buildContainsLikePattern, parseSearchQuery } from './query-parser.js';
+import { buildContainsLikePattern, extractBigramText, parseSearchQuery, quoteFts5Literal, type SearchOrClause } from './query-parser.js';
 import type { MentionGuildMode } from './filter.js';
 import {
   extractMentionIdsFromText,
@@ -52,6 +52,7 @@ import {
   type IngestBatchPayload,
   type ListActiveConversationsOptions,
   type ListActiveConversationsResult,
+  type MentionedUserRef,
   type MessageCaptureOrigin,
   type MessageContextResult,
   type MessageReferenceType,
@@ -176,6 +177,7 @@ CREATE TABLE IF NOT EXISTS messages (
   is_self INTEGER NOT NULL DEFAULT 0,
   mentions_self INTEGER NOT NULL DEFAULT 0,
   mentioned_user_ids_json TEXT NOT NULL DEFAULT '[]',
+  mentions_text TEXT NOT NULL DEFAULT '',
 
   content TEXT NOT NULL DEFAULT '',
   content_known INTEGER NOT NULL DEFAULT 1,
@@ -202,6 +204,7 @@ CREATE TABLE IF NOT EXISTS messages (
   is_deleted INTEGER NOT NULL DEFAULT 0,
   deleted_at TEXT,
   captured_at TEXT NOT NULL,
+  effective_ts TEXT,
   updated_at TEXT NOT NULL,
   jump_url TEXT,
 
@@ -225,26 +228,62 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   attachments_text,
   embeds_text,
   author_name,
+  mentions_text,
+  reply_to_author_name,
+  reply_to_content_preview,
   content='messages',
   content_rowid='rowid',
   tokenize='trigram'
 );
 
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-  INSERT INTO messages_fts(rowid, content, forwards_text, attachments_text, embeds_text, author_name)
-  VALUES (new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name);
+  INSERT INTO messages_fts(
+    rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+    mentions_text, reply_to_author_name, reply_to_content_preview
+  )
+  VALUES (
+    new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name,
+    new.mentions_text, new.reply_to_author_name, new.reply_to_content_preview
+  );
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-  INSERT INTO messages_fts(messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name)
-  VALUES ('delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name);
+  INSERT INTO messages_fts(
+    messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+    mentions_text, reply_to_author_name, reply_to_content_preview
+  )
+  VALUES (
+    'delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name,
+    old.mentions_text, old.reply_to_author_name, old.reply_to_content_preview
+  );
 END;
 
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, forwards_text, attachments_text, embeds_text, author_name ON messages BEGIN
-  INSERT INTO messages_fts(messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name)
-  VALUES ('delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name);
-  INSERT INTO messages_fts(rowid, content, forwards_text, attachments_text, embeds_text, author_name)
-  VALUES (new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name);
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content, forwards_text, attachments_text, embeds_text, author_name, mentions_text, reply_to_author_name, reply_to_content_preview ON messages BEGIN
+  INSERT INTO messages_fts(
+    messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+    mentions_text, reply_to_author_name, reply_to_content_preview
+  )
+  VALUES (
+    'delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name,
+    old.mentions_text, old.reply_to_author_name, old.reply_to_content_preview
+  );
+  INSERT INTO messages_fts(
+    rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+    mentions_text, reply_to_author_name, reply_to_content_preview
+  )
+  VALUES (
+    new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name,
+    new.mentions_text, new.reply_to_author_name, new.reply_to_content_preview
+  );
+END;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_bigram_fts USING fts5(
+  bigram_text,
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_bigram_ad AFTER DELETE ON messages BEGIN
+  DELETE FROM messages_bigram_fts WHERE rowid = old.rowid;
 END;
 
 CREATE TABLE IF NOT EXISTS coverage_intervals (
@@ -361,6 +400,7 @@ interface DbMessageJoinedRow {
   is_self: number;
   mentions_self: number;
   mentioned_user_ids_json: string;
+  mentions_text?: string;
   content: string;
   content_known: number;
   reference_type: string | null;
@@ -497,6 +537,92 @@ function buildDisplayPreview(msg: {
   return '(本文なし)';
 }
 
+function computeEffectiveTs(
+  timestamp: string | null | undefined,
+  capturedAt: string | null | undefined,
+): string {
+  for (const raw of [timestamp, capturedAt]) {
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const ms = Date.parse(raw.trim());
+      if (Number.isFinite(ms)) {
+        return new Date(ms).toISOString();
+      }
+    }
+  }
+  return (typeof timestamp === 'string' && timestamp.trim()) ||
+    (typeof capturedAt === 'string' && capturedAt.trim()) ||
+    new Date().toISOString();
+}
+
+function buildMentionsText(opts: {
+  content: string;
+  mentionedUserIds: readonly string[];
+  mentionedRoleIds?: readonly string[];
+  inlineUsers?: readonly MentionedUserRef[];
+  userDirectory?: ReadonlyMap<string, UserDirectoryEntry>;
+  roleDirectory?: ReadonlyMap<string, string>;
+}): string {
+  const { userIds: textUserIds, roleIds: textRoleIds } = extractMentionIdsFromText(opts.content);
+  const nameMap = new Map<string, string>();
+  if (opts.userDirectory) {
+    for (const [uid, entry] of opts.userDirectory.entries()) {
+      if (isResolvableDisplayName(entry.displayName, uid)) {
+        nameMap.set(uid, entry.displayName.trim());
+      }
+    }
+  }
+  if (opts.inlineUsers) {
+    for (const u of opts.inlineUsers) {
+      if (!nameMap.has(u.id) && isResolvableDisplayName(u.displayName, u.id)) {
+        nameMap.set(u.id, u.displayName.trim());
+      }
+    }
+  }
+
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const addToken = (val: string | null | undefined): void => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.trim();
+    if (!trimmed) return;
+    const formatted = trimmed.startsWith('@') ? trimmed : `@${trimmed}`;
+    const key = formatted.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      tokens.push(formatted);
+    }
+  };
+
+  for (const uid of [...textUserIds, ...opts.mentionedUserIds]) {
+    if (uid) addToken(nameMap.get(uid));
+  }
+  for (const rid of [...textRoleIds, ...(opts.mentionedRoleIds ?? [])]) {
+    if (rid) addToken(opts.roleDirectory?.get(rid));
+  }
+  return tokens.join(' ');
+}
+
+function buildMultiColumnSnippet(
+  candidates: readonly (string | null | undefined)[],
+  terms: readonly string[],
+): string | null {
+  if (terms.length === 0) return null;
+  const lowerTerms = terms.map((t) => t.toLowerCase()).filter((t) => t.length > 0);
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string' || candidate.trim().length === 0) continue;
+    const lower = candidate.toLowerCase();
+    if (lowerTerms.some((lt) => lower.includes(lt))) {
+      return buildLikeSnippet(candidate, terms);
+    }
+  }
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return buildLikeSnippet(candidate, terms);
+    }
+  }
+  return null;
+}
+
 function buildLikeSnippet(text: string, terms: readonly string[]): string | null {
   if (!text || terms.length === 0) return null;
   const lower = text.toLowerCase();
@@ -627,6 +753,16 @@ function rowToNormalizedEvent(row: DbMessageJoinedRow): NormalizedMessageEvent {
   };
 }
 
+interface StoreSchemaCapabilities {
+  hasEffectiveTs: boolean;
+  hasMentionsText: boolean;
+  hasBigramFts: boolean;
+  ftsVersion: 1 | 2;
+  hasIsArchived: boolean;
+  hasConvCrawlPolicy: boolean;
+  hasSpaceCrawlPolicy: boolean;
+}
+
 export class SqliteHistoryStore {
   readonly dbPath: string;
   readonly readOnly: boolean;
@@ -635,6 +771,7 @@ export class SqliteHistoryStore {
   private db: DatabaseSync | null = null;
   private walMode = false;
   private lastPruneAtMs = 0;
+  private schemaCaps: StoreSchemaCapabilities | null = null;
 
   constructor(opts: SqliteHistoryStoreOptions) {
     this.dbPath = opts.dbPath;
@@ -659,6 +796,7 @@ export class SqliteHistoryStore {
         const modeRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined;
         this.walMode = String(modeRow?.journal_mode ?? '').toLowerCase() === 'wal';
         this.db = db;
+        this.schemaCaps = this.detectSchemaCapabilities(db);
         return db;
       } catch (err) {
         // OS ファイル権限上 readonly の場合のみ readOnly オプションへフォールバック
@@ -666,6 +804,7 @@ export class SqliteHistoryStore {
           const db = new DatabaseSync(this.dbPath, { readOnly: true });
           db.exec('PRAGMA busy_timeout = 5000;');
           this.db = db;
+          this.schemaCaps = this.detectSchemaCapabilities(db);
           return db;
         } catch (fallbackErr) {
           this.logger?.warn(
@@ -689,12 +828,63 @@ export class SqliteHistoryStore {
     this.db = db;
     this.ensureSchemaColumns(db);
     this.runSchemaMigrations(db);
+    this.schemaCaps = this.detectSchemaCapabilities(db);
 
     // 起動時に保持期間指定があれば古データ整理を実施
     if (this.retentionDays > 0) {
       this.pruneOlderThanDays(this.retentionDays);
     }
     return db;
+  }
+
+  private getTableColumns(db: DatabaseSync, table: string): Set<string> {
+    try {
+      const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      return new Set(rows.map((r) => r.name));
+    } catch {
+      return new Set();
+    }
+  }
+
+  private detectSchemaCapabilities(db: DatabaseSync): StoreSchemaCapabilities {
+    const msgCols = this.getTableColumns(db, 'messages');
+    const convCols = this.getTableColumns(db, 'conversations');
+    const spaceCols = this.getTableColumns(db, 'spaces');
+    const ftsCols = this.getTableColumns(db, 'messages_fts');
+
+    let hasBigramFts = false;
+    try {
+      const row = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_bigram_fts'")
+        .get();
+      hasBigramFts = Boolean(row);
+    } catch {
+      hasBigramFts = false;
+    }
+
+    const ftsVersion: 1 | 2 =
+      ftsCols.has('mentions_text') &&
+      ftsCols.has('reply_to_author_name') &&
+      ftsCols.has('reply_to_content_preview')
+        ? 2
+        : 1;
+
+    return {
+      hasEffectiveTs: msgCols.has('effective_ts'),
+      hasMentionsText: msgCols.has('mentions_text'),
+      hasBigramFts,
+      ftsVersion,
+      hasIsArchived: convCols.has('is_archived'),
+      hasConvCrawlPolicy: convCols.has('crawl_policy'),
+      hasSpaceCrawlPolicy: spaceCols.has('crawl_policy'),
+    };
+  }
+
+  private getSchemaCapabilities(db: DatabaseSync): StoreSchemaCapabilities {
+    if (!this.schemaCaps) {
+      this.schemaCaps = this.detectSchemaCapabilities(db);
+    }
+    return this.schemaCaps;
   }
 
   /**
@@ -705,8 +895,7 @@ export class SqliteHistoryStore {
       table: string,
       columns: Array<{ name: string; definition: string }>,
     ): void => {
-      const infoRows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-      const existing = new Set(infoRows.map((r) => r.name));
+      const existing = this.getTableColumns(db, table);
       for (const col of columns) {
         if (!existing.has(col.name)) {
           db.exec(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.definition}`);
@@ -727,54 +916,294 @@ export class SqliteHistoryStore {
       { name: 'crawl_policy', definition: "TEXT NOT NULL DEFAULT 'default'" },
     ]);
 
-    db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_conversations_space_pos ON conversations(platform, space_id, position)',
-    );
+    addMissingColumns('messages', [
+      { name: 'mentions_text', definition: "TEXT NOT NULL DEFAULT ''" },
+      { name: 'effective_ts', definition: 'TEXT' },
+    ]);
+
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_conversations_space_pos ON conversations(platform, space_id, position);
+      CREATE INDEX IF NOT EXISTS idx_messages_deleted_effective_sort ON messages(is_deleted, effective_ts DESC, sort_key DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_deleted_effective_sort ON messages(conversation_key, is_deleted, effective_ts, sort_key);
+      CREATE INDEX IF NOT EXISTS idx_messages_platform_deleted_effective_sort ON messages(platform, is_deleted, effective_ts DESC, sort_key DESC);
+    `);
+  }
+
+  private getMetaRaw(db: DatabaseSync, key: string): string | null {
+    const row = db.prepare('SELECT value FROM bridge_meta WHERE key = ?').get(key) as
+      | { value?: string }
+      | undefined;
+    return typeof row?.value === 'string' ? row.value : null;
+  }
+
+  private setMetaRaw(db: DatabaseSync, key: string, value: string, nowIso: string): void {
+    db.prepare(
+      `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(key, value, nowIso);
   }
 
   private runSchemaMigrations(db: DatabaseSync): void {
-    const migrated = db
-      .prepare("SELECT value FROM bridge_meta WHERE key = 'user_directory_backfilled_v1'")
-      .get() as { value?: string } | undefined;
-    if (migrated?.value === '1') return;
-
     const nowIso = new Date().toISOString();
-    this.withTransaction(db, () => {
-      db.prepare(
-        `INSERT INTO user_directory(platform, user_id, display_name, is_self, updated_at)
-         SELECT m.platform, m.author_id,
-                COALESCE(
-                  (SELECT m2.author_name FROM messages m2
-                   WHERE m2.platform = m.platform AND m2.author_id = m.author_id
-                     AND m2.author_name != '(不明な送信者)' AND m2.author_name != ('user:' || m.author_id)
-                   ORDER BY m2.updated_at DESC, m2.rowid DESC LIMIT 1),
-                  m.author_name
-                ),
-                MAX(m.is_self),
-                MAX(m.updated_at)
-         FROM messages m
-         WHERE m.author_id IS NOT NULL AND m.author_id != ''
-           AND m.author_name != '(不明な送信者)' AND m.author_name != ('user:' || m.author_id)
-         GROUP BY m.platform, m.author_id
-         ON CONFLICT(platform, user_id) DO UPDATE SET
-           is_self = MAX(user_directory.is_self, excluded.is_self)`,
-      ).run();
 
-      const selfRows = db
-        .prepare("SELECT DISTINCT platform, author_id FROM messages WHERE is_self = 1 AND author_id IS NOT NULL AND author_id != ''")
-        .all() as Array<{ platform: string; author_id: string }>;
-      for (const sr of selfRows) {
+    // 1) user_directory_backfilled_v1
+    if (this.getMetaRaw(db, 'user_directory_backfilled_v1') !== '1') {
+      this.withTransaction(db, () => {
         db.prepare(
-          `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-        ).run(`self_user_id:${sr.platform}`, sr.author_id, nowIso);
-      }
+          `INSERT INTO user_directory(platform, user_id, display_name, is_self, updated_at)
+           SELECT m.platform, m.author_id,
+                  COALESCE(
+                    (SELECT m2.author_name FROM messages m2
+                     WHERE m2.platform = m.platform AND m2.author_id = m.author_id
+                       AND m2.author_name != '(不明な送信者)' AND m2.author_name != ('user:' || m.author_id)
+                     ORDER BY m2.updated_at DESC, m2.rowid DESC LIMIT 1),
+                    m.author_name
+                  ),
+                  MAX(m.is_self),
+                  MAX(m.updated_at)
+           FROM messages m
+           WHERE m.author_id IS NOT NULL AND m.author_id != ''
+             AND m.author_name != '(不明な送信者)' AND m.author_name != ('user:' || m.author_id)
+           GROUP BY m.platform, m.author_id
+           ON CONFLICT(platform, user_id) DO UPDATE SET
+             is_self = MAX(user_directory.is_self, excluded.is_self)`,
+        ).run();
 
-      db.prepare(
-        `INSERT INTO bridge_meta(key, value, updated_at) VALUES ('user_directory_backfilled_v1', '1', ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      ).run(nowIso);
-    });
+        const selfRows = db
+          .prepare("SELECT DISTINCT platform, author_id FROM messages WHERE is_self = 1 AND author_id IS NOT NULL AND author_id != ''")
+          .all() as Array<{ platform: string; author_id: string }>;
+        for (const sr of selfRows) {
+          this.setMetaRaw(db, `self_user_id:${sr.platform}`, sr.author_id, nowIso);
+        }
+
+        this.setMetaRaw(db, 'user_directory_backfilled_v1', '1', nowIso);
+      });
+    }
+
+    // 2) effective_ts_backfilled_v1
+    if (this.getMetaRaw(db, 'effective_ts_backfilled_v1') !== '1') {
+      this.withTransaction(db, () => {
+        db.prepare(
+          `UPDATE messages
+           SET effective_ts = strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(timestamp, captured_at))
+           WHERE effective_ts IS NULL
+             AND strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(timestamp, captured_at)) IS NOT NULL`,
+        ).run();
+
+        const remaining = db
+          .prepare('SELECT rowid, timestamp, captured_at FROM messages WHERE effective_ts IS NULL')
+          .all() as Array<{ rowid: number; timestamp: string | null; captured_at: string }>;
+        if (remaining.length > 0) {
+          const updStmt = db.prepare('UPDATE messages SET effective_ts = ? WHERE rowid = ?');
+          for (const r of remaining) {
+            updStmt.run(computeEffectiveTs(r.timestamp, r.captured_at), r.rowid);
+          }
+        }
+        this.setMetaRaw(db, 'effective_ts_backfilled_v1', '1', nowIso);
+      });
+    }
+
+    // 3) messages_fts_schema_version = '2'（mentions_text 更新トリガが旧 FTS5 に触れないよう先に FTS5 を v2 化）
+    if (this.getMetaRaw(db, 'messages_fts_schema_version') !== '2') {
+      const ftsCols = this.getTableColumns(db, 'messages_fts');
+      const auTrigger = db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_au'")
+        .get() as { sql?: string } | undefined;
+      const alreadyV2 =
+        ftsCols.has('mentions_text') &&
+        ftsCols.has('reply_to_author_name') &&
+        ftsCols.has('reply_to_content_preview') &&
+        typeof auTrigger?.sql === 'string' &&
+        auTrigger.sql.includes('mentions_text');
+
+      if (alreadyV2) {
+        this.setMetaRaw(db, 'messages_fts_schema_version', '2', nowIso);
+      } else {
+        this.withTransaction(db, () => {
+          db.exec(`
+            DROP TRIGGER IF EXISTS messages_ai;
+            DROP TRIGGER IF EXISTS messages_ad;
+            DROP TRIGGER IF EXISTS messages_au;
+            DROP TABLE IF EXISTS messages_fts;
+
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+              content,
+              forwards_text,
+              attachments_text,
+              embeds_text,
+              author_name,
+              mentions_text,
+              reply_to_author_name,
+              reply_to_content_preview,
+              content='messages',
+              content_rowid='rowid',
+              tokenize='trigram'
+            );
+
+            CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+              INSERT INTO messages_fts(
+                rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+                mentions_text, reply_to_author_name, reply_to_content_preview
+              )
+              VALUES (
+                new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name,
+                new.mentions_text, new.reply_to_author_name, new.reply_to_content_preview
+              );
+            END;
+
+            CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+              INSERT INTO messages_fts(
+                messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+                mentions_text, reply_to_author_name, reply_to_content_preview
+              )
+              VALUES (
+                'delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name,
+                old.mentions_text, old.reply_to_author_name, old.reply_to_content_preview
+              );
+            END;
+
+            CREATE TRIGGER messages_au AFTER UPDATE OF content, forwards_text, attachments_text, embeds_text, author_name, mentions_text, reply_to_author_name, reply_to_content_preview ON messages BEGIN
+              INSERT INTO messages_fts(
+                messages_fts, rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+                mentions_text, reply_to_author_name, reply_to_content_preview
+              )
+              VALUES (
+                'delete', old.rowid, old.content, old.forwards_text, old.attachments_text, old.embeds_text, old.author_name,
+                old.mentions_text, old.reply_to_author_name, old.reply_to_content_preview
+              );
+              INSERT INTO messages_fts(
+                rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+                mentions_text, reply_to_author_name, reply_to_content_preview
+              )
+              VALUES (
+                new.rowid, new.content, new.forwards_text, new.attachments_text, new.embeds_text, new.author_name,
+                new.mentions_text, new.reply_to_author_name, new.reply_to_content_preview
+              );
+            END;
+
+            INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
+          `);
+          this.setMetaRaw(db, 'messages_fts_schema_version', '2', nowIso);
+        });
+      }
+    }
+
+    // 4) mentions_text_backfilled_v1（v2 messages_au トリガ経由で messages_fts も同期更新される）
+    if (this.getMetaRaw(db, 'mentions_text_backfilled_v1') !== '1') {
+      this.withTransaction(db, () => {
+        const userDirByPlatform = new Map<string, Map<string, UserDirectoryEntry>>();
+        const userRows = db
+          .prepare('SELECT platform, user_id, display_name, is_self FROM user_directory')
+          .all() as Array<{ platform: string; user_id: string; display_name: string; is_self: number }>;
+        for (const ur of userRows) {
+          let map = userDirByPlatform.get(ur.platform);
+          if (!map) {
+            map = new Map();
+            userDirByPlatform.set(ur.platform, map);
+          }
+          map.set(ur.user_id, { displayName: ur.display_name, isSelf: ur.is_self === 1 });
+        }
+
+        const roleDirByPlatformSpace = new Map<string, Map<string, string>>();
+        const roleRows = db
+          .prepare('SELECT platform, space_id, role_id, name FROM space_roles')
+          .all() as Array<{ platform: string; space_id: string; role_id: string; name: string }>;
+        for (const rr of roleRows) {
+          const key = `${rr.platform}:${rr.space_id}`;
+          let map = roleDirByPlatformSpace.get(key);
+          if (!map) {
+            map = new Map();
+            roleDirByPlatformSpace.set(key, map);
+          }
+          map.set(rr.role_id, rr.name);
+        }
+
+        const candidateRows = db
+          .prepare(
+            `SELECT m.rowid, m.platform, m.content, m.mentioned_user_ids_json, m.mentions_text, c.space_id
+             FROM messages m
+             LEFT JOIN conversations c ON c.conversation_key = m.conversation_key
+             WHERE m.content LIKE '%<@%' OR m.mentioned_user_ids_json != '[]'`,
+          )
+          .all() as Array<{
+          rowid: number;
+          platform: string;
+          content: string;
+          mentioned_user_ids_json: string;
+          mentions_text: string;
+          space_id: string | null;
+        }>;
+
+        const updMentions = db.prepare('UPDATE messages SET mentions_text = ? WHERE rowid = ?');
+        for (const row of candidateRows) {
+          const mentionedUserIds = safeJsonParseArray<string>(row.mentioned_user_ids_json);
+          const nextMentionsText = buildMentionsText({
+            content: row.content,
+            mentionedUserIds,
+            userDirectory: userDirByPlatform.get(row.platform),
+            roleDirectory: row.space_id ? roleDirByPlatformSpace.get(`${row.platform}:${row.space_id}`) : undefined,
+          });
+          if (nextMentionsText && nextMentionsText !== row.mentions_text) {
+            updMentions.run(nextMentionsText, row.rowid);
+          }
+        }
+
+        this.setMetaRaw(db, 'mentions_text_backfilled_v1', '1', nowIso);
+      });
+    }
+
+    // 5) messages_bigram_fts_backfilled_v1（2文字 CJK / 英数高速検索用 bigram FTS5）
+    if (this.getMetaRaw(db, 'messages_bigram_fts_backfilled_v1') !== '1') {
+      this.withTransaction(db, () => {
+        db.exec('DELETE FROM messages_bigram_fts');
+        const insStmt = db.prepare('INSERT INTO messages_bigram_fts(rowid, bigram_text) VALUES (?, ?)');
+        const rows = db
+          .prepare(
+            `SELECT rowid, content, forwards_text, attachments_text, embeds_text, author_name,
+                    mentions_text, reply_to_author_name, reply_to_content_preview
+             FROM messages`,
+          )
+          .all() as Array<{
+          rowid: number;
+          content: string;
+          forwards_text: string;
+          attachments_text: string;
+          embeds_text: string;
+          author_name: string;
+          mentions_text: string;
+          reply_to_author_name: string | null;
+          reply_to_content_preview: string | null;
+        }>;
+        for (const r of rows) {
+          const bigramText = extractBigramText([
+            r.content,
+            r.forwards_text,
+            r.attachments_text,
+            r.embeds_text,
+            r.author_name,
+            r.mentions_text,
+            r.reply_to_author_name,
+            r.reply_to_content_preview,
+          ]);
+          if (bigramText.length > 0) {
+            insStmt.run(r.rowid, bigramText);
+          }
+        }
+        this.setMetaRaw(db, 'messages_bigram_fts_backfilled_v1', '1', nowIso);
+      });
+    }
+  }
+
+  private syncBigramFtsInTx(
+    db: DatabaseSync,
+    rowid: number,
+    fields: readonly (string | null | undefined)[],
+  ): void {
+    const bigramText = extractBigramText(fields);
+    db.prepare('DELETE FROM messages_bigram_fts WHERE rowid = ?').run(rowid);
+    if (bigramText.length > 0) {
+      db.prepare('INSERT INTO messages_bigram_fts(rowid, bigram_text) VALUES (?, ?)').run(rowid, bigramText);
+    }
   }
 
   private requireWritableDb(): DatabaseSync {
@@ -1240,20 +1669,61 @@ export class SqliteHistoryStore {
     const effectiveReferenceType: string | null =
       m.referenceType ?? (m.forwards.length > 0 ? 'forward' : m.replyTo ? 'reply' : null);
 
+    // ユーザーディレクトリ（送信者・メンション対象・リプライ先）を先行同期し、mentions_text 解決に備える
+    this.upsertUserDirectoryInTx(db, event.platform, m.authorId, m.authorName, m.isSelf, nowIso);
+    if (m.isSelf && m.authorId) {
+      this.setMetaRaw(db, `self_user_id:${event.platform}`, m.authorId, nowIso);
+      db.prepare('UPDATE user_directory SET is_self = 1, updated_at = ? WHERE platform = ? AND user_id = ?').run(
+        nowIso,
+        event.platform,
+        m.authorId,
+      );
+    }
+    if (Array.isArray(m.mentionedUsers)) {
+      for (const mu of m.mentionedUsers) {
+        this.upsertUserDirectoryInTx(db, event.platform, mu.id, mu.displayName, false, nowIso);
+      }
+    }
+    if (m.replyTo?.authorId && m.replyTo?.authorName) {
+      this.upsertUserDirectoryInTx(db, event.platform, m.replyTo.authorId, m.replyTo.authorName, false, nowIso);
+    }
+
     const existing = db
       .prepare(
         `SELECT rowid, content, content_known, author_id, author_name, author_is_bot,
-                is_self, mentions_self, mentioned_user_ids_json,
+                is_self, mentions_self, mentioned_user_ids_json, mentions_text,
                 reference_type, reply_to_message_id, reply_to_channel_id, reply_to_guild_id,
                 reply_to_author_id, reply_to_author_name, reply_to_content_preview,
                 forwards_json, forwards_text, attachments_json, attachments_text,
                 embed_count, embeds_json, embeds_text,
-                timestamp, edited_timestamp, edit_count, is_deleted, deleted_at,
+                timestamp, captured_at, edited_timestamp, edit_count, is_deleted, deleted_at,
                 capture_origin, jump_url
          FROM messages
          WHERE platform = ? AND conversation_key = ? AND message_id = ?`,
       )
       .get(event.platform, event.conversationKey, m.id) as Record<string, unknown> | undefined;
+
+    const resolveMentionsTextForMessage = (
+      contentVal: string,
+      mentionedIds: readonly string[],
+    ): string => {
+      const extracted = extractMentionIdsFromText(contentVal);
+      const userIds = [...extracted.userIds, ...mentionedIds];
+      const roleIds = [...extracted.roleIds, ...(m.mentionedRoleIds ?? [])];
+      const userDirectory = userIds.length > 0 ? this.resolveUserDirectory(event.platform, userIds) : undefined;
+      const roleDirectory =
+        event.guild?.id && roleIds.length > 0
+          ? this.resolveRoleNames(event.platform, event.guild.id, [...new Set(roleIds)])
+          : undefined;
+      return buildMentionsText({
+        content: contentVal,
+        mentionedUserIds: mentionedIds,
+        mentionedRoleIds: m.mentionedRoleIds,
+        inlineUsers: m.mentionedUsers,
+        userDirectory,
+        roleDirectory,
+      });
+    };
 
     if (!existing) {
       const safeJumpUrl =
@@ -1266,30 +1736,33 @@ export class SqliteHistoryStore {
               messageId: m.id,
             })
           : null);
+      const insertContent = hasContent ? m.content : '';
+      const mentionsText = resolveMentionsTextForMessage(insertContent, m.mentionedUserIds);
+      const effectiveTs = computeEffectiveTs(m.timestamp, m.capturedAt);
 
-      db.prepare(
+      const ins = db.prepare(
         `INSERT INTO messages(
            platform, conversation_key, message_id, sort_key, is_snowflake,
            source, capture_origin,
-           author_id, author_name, author_is_bot, is_self, mentions_self, mentioned_user_ids_json,
+           author_id, author_name, author_is_bot, is_self, mentions_self, mentioned_user_ids_json, mentions_text,
            content, content_known,
            reference_type, reply_to_message_id, reply_to_channel_id, reply_to_guild_id,
            reply_to_author_id, reply_to_author_name, reply_to_content_preview,
            forwards_json, forwards_text, attachments_json, attachments_text,
            embed_count, embeds_json, embeds_text,
            timestamp, edited_timestamp, edit_count, is_deleted, deleted_at,
-           captured_at, updated_at, jump_url
+           captured_at, effective_ts, updated_at, jump_url
          ) VALUES (
            ?, ?, ?, ?, ?,
            ?, ?,
-           ?, ?, ?, ?, ?, ?,
+           ?, ?, ?, ?, ?, ?, ?,
            ?, ?,
            ?, ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?, ?, ?,
-           ?, ?, ?
+           ?, ?, ?, ?
          )`,
       ).run(
         event.platform,
@@ -1305,7 +1778,8 @@ export class SqliteHistoryStore {
         m.isSelf ? 1 : 0,
         m.mentionsSelf ? 1 : 0,
         mentionedJson,
-        hasContent ? m.content : '',
+        mentionsText,
+        insertContent,
         hasContent ? 1 : 0,
         effectiveReferenceType,
         m.replyTo?.messageId ?? null,
@@ -1327,9 +1801,21 @@ export class SqliteHistoryStore {
         m.isDeleted ? 1 : 0,
         m.deletedAt ?? null,
         m.capturedAt,
+        effectiveTs,
         nowIso,
         safeJumpUrl,
       );
+
+      this.syncBigramFtsInTx(db, Number(ins.lastInsertRowid), [
+        insertContent,
+        forwardsText,
+        attachmentsText,
+        embedsText,
+        m.authorName,
+        mentionsText,
+        m.replyTo?.authorName ?? null,
+        m.replyTo?.contentPreview ?? null,
+      ]);
     } else {
       // 既存行との部分更新セーフマージ（Embed 展開等の content 欠落時に本文・送信者を絶対に破壊しない）
       const prevContent = String(existing.content ?? '');
@@ -1358,6 +1844,10 @@ export class SqliteHistoryStore {
         hasContent && m.mentionedUserIds.length > 0
           ? mentionedJson
           : String(existing.mentioned_user_ids_json ?? '[]');
+      const nextMentionedUserIds = safeJsonParseArray<string>(nextMentionedJson);
+      const prevMentionsText = String(existing.mentions_text ?? '');
+      const computedMentionsText = resolveMentionsTextForMessage(nextContent, nextMentionedUserIds);
+      const nextMentionsText = computedMentionsText || (!hasContent ? prevMentionsText : '');
 
       const nextForwardsJson = hasForwards ? forwardsJson : String(existing.forwards_json ?? '[]');
       const nextForwardsText = hasForwards ? forwardsText : String(existing.forwards_text ?? '');
@@ -1377,6 +1867,13 @@ export class SqliteHistoryStore {
 
       const nextJumpUrl = m.jumpUrl ?? ((existing.jump_url as string | null) ?? null);
       const nextTimestamp = (existing.timestamp as string | null) ?? m.timestamp;
+      const nextCapturedAt = String(existing.captured_at ?? m.capturedAt);
+      const nextEffectiveTs = computeEffectiveTs(nextTimestamp, nextCapturedAt);
+
+      const nextReplyToAuthorName =
+        m.replyTo?.authorName ?? ((existing.reply_to_author_name as string | null) ?? null);
+      const nextReplyToContentPreview =
+        m.replyTo?.contentPreview ?? ((existing.reply_to_content_preview as string | null) ?? null);
 
       // referenced_stub / ws_delete / ws_update 等より完全な取得元を優先
       const prevOrigin = String(existing.capture_origin ?? 'rest_history');
@@ -1385,10 +1882,11 @@ export class SqliteHistoryStore {
           ? captureOrigin
           : prevOrigin;
 
+      const existingRowid = Number(existing.rowid);
       db.prepare(
         `UPDATE messages SET
            author_id = ?, author_name = ?, author_is_bot = ?,
-           is_self = ?, mentions_self = ?, mentioned_user_ids_json = ?,
+           is_self = ?, mentions_self = ?, mentioned_user_ids_json = ?, mentions_text = ?,
            content = ?, content_known = ?,
            reference_type = COALESCE(?, reference_type),
            reply_to_message_id = COALESCE(?, reply_to_message_id),
@@ -1400,7 +1898,7 @@ export class SqliteHistoryStore {
            forwards_json = ?, forwards_text = ?,
            attachments_json = ?, attachments_text = ?,
            embed_count = ?, embeds_json = ?, embeds_text = ?,
-           timestamp = ?, edited_timestamp = ?, edit_count = ?,
+           timestamp = ?, effective_ts = ?, edited_timestamp = ?, edit_count = ?,
            capture_origin = ?, updated_at = ?, jump_url = ?
          WHERE rowid = ?`,
       ).run(
@@ -1410,6 +1908,7 @@ export class SqliteHistoryStore {
         nextIsSelf,
         nextMentionsSelf,
         nextMentionedJson,
+        nextMentionsText,
         nextContent,
         nextContentKnown,
         effectiveReferenceType,
@@ -1427,36 +1926,27 @@ export class SqliteHistoryStore {
         nextEmbedsJson,
         nextEmbedsText,
         nextTimestamp,
+        nextEffectiveTs,
         nextEditedTs,
         nextEditCount,
         nextOrigin,
         nowIso,
         nextJumpUrl,
-        Number(existing.rowid),
+        existingRowid,
       );
+
+      this.syncBigramFtsInTx(db, existingRowid, [
+        nextContent,
+        nextForwardsText,
+        nextAttachmentsText,
+        nextEmbedsText,
+        nextAuthorName,
+        nextMentionsText,
+        nextReplyToAuthorName,
+        nextReplyToContentPreview,
+      ]);
     }
 
-    // ユーザーディレクトリ（送信者・メンション対象・リプライ先）および添付メタテーブルを同期更新
-    this.upsertUserDirectoryInTx(db, event.platform, m.authorId, m.authorName, m.isSelf, nowIso);
-    if (m.isSelf && m.authorId) {
-      db.prepare(
-        `INSERT INTO bridge_meta(key, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      ).run(`self_user_id:${event.platform}`, m.authorId, nowIso);
-      db.prepare('UPDATE user_directory SET is_self = 1, updated_at = ? WHERE platform = ? AND user_id = ?').run(
-        nowIso,
-        event.platform,
-        m.authorId,
-      );
-    }
-    if (Array.isArray(m.mentionedUsers)) {
-      for (const mu of m.mentionedUsers) {
-        this.upsertUserDirectoryInTx(db, event.platform, mu.id, mu.displayName, false, nowIso);
-      }
-    }
-    if (m.replyTo?.authorId && m.replyTo?.authorName) {
-      this.upsertUserDirectoryInTx(db, event.platform, m.replyTo.authorId, m.replyTo.authorName, false, nowIso);
-    }
     if (hasAttachments && persistedAttachments.length > 0) {
       this.upsertMessageAttachmentsInTx(
         db,
@@ -1478,7 +1968,7 @@ export class SqliteHistoryStore {
       .get(conversationKey) as { message_id?: string } | undefined;
     const latest = db
       .prepare(
-        `SELECT message_id, COALESCE(timestamp, captured_at) AS ts
+        `SELECT message_id, COALESCE(effective_ts, timestamp, captured_at) AS ts
          FROM messages WHERE conversation_key = ? AND is_deleted = 0
          ORDER BY sort_key DESC LIMIT 1`,
       )
@@ -1524,15 +2014,16 @@ export class SqliteHistoryStore {
                 messageId: msgId,
               })
             : null;
-        db.prepare(
+        const tombstoneEffectiveTs = computeEffectiveTs(null, del.deletedAt);
+        const ins = db.prepare(
           `INSERT OR IGNORE INTO messages(
              platform, conversation_key, message_id, sort_key, is_snowflake,
              source, capture_origin, author_id, author_name, author_is_bot,
-             is_self, mentions_self, mentioned_user_ids_json,
+             is_self, mentions_self, mentioned_user_ids_json, mentions_text,
              content, content_known, forwards_json, forwards_text,
              attachments_json, attachments_text, embed_count, embeds_json, embeds_text,
-             timestamp, is_deleted, deleted_at, captured_at, updated_at, jump_url
-           ) VALUES (?, ?, ?, ?, ?, ?, 'ws_delete', NULL, '(不明な送信者)', 0, 0, 0, '[]', '', 0, '[]', '', '[]', '', 0, '[]', '', NULL, 1, ?, ?, ?, ?)`,
+             timestamp, is_deleted, deleted_at, captured_at, effective_ts, updated_at, jump_url
+           ) VALUES (?, ?, ?, ?, ?, ?, 'ws_delete', NULL, '(不明な送信者)', 0, 0, 0, '[]', '', '', 0, '[]', '', '[]', '', 0, '[]', '', NULL, 1, ?, ?, ?, ?, ?)`,
         ).run(
           del.platform,
           del.conversationKey,
@@ -1542,9 +2033,13 @@ export class SqliteHistoryStore {
           del.source,
           del.deletedAt,
           del.deletedAt,
+          tombstoneEffectiveTs,
           nowIso,
           jumpUrl,
         );
+        if (Number(ins.changes ?? 0) > 0) {
+          this.syncBigramFtsInTx(db, Number(ins.lastInsertRowid), ['(不明な送信者)']);
+        }
         affected += 1;
       }
     }
@@ -1876,24 +2371,38 @@ export class SqliteHistoryStore {
 
   /**
    * サーバー横断・DM 横断（将来は他 SNS 横断）の全文検索を実行する。
-   * 3文字以上は FTS5 trigram、1〜2文字は LIKE フォールバック、混在時はハイブリッドで検索する。
+   * 3文字以上は FTS5 trigram、2文字英数・CJK は bigram FTS5、1文字・記号混在2文字は LIKE で検索し、
+   * OR / -除外 / effective_ts インデックス / LIMIT+1 / hybrid ランキングに対応する。
    */
   searchMessages(opts: SearchMessagesOptions = {}): SearchMessagesResult {
-    const db = this.getReadableDb();
     const parsed = parseSearchQuery(opts.query);
     const limit = Math.max(1, Math.min(opts.limit ?? 20, 50));
     const offset = Math.max(0, Math.min(opts.offset ?? 0, 500));
     const sort = opts.sort ?? 'newest';
     const includeDeleted = Boolean(opts.includeDeleted);
+    const includeTotalCount = Boolean(opts.includeTotalCount);
 
+    const afterIso =
+      opts.after && opts.after.trim().length > 0
+        ? this.parseIsoTimestampSec(opts.after.trim(), 'after').iso
+        : undefined;
+    const beforeIso =
+      opts.before && opts.before.trim().length > 0
+        ? this.parseIsoTimestampSec(opts.before.trim(), 'before').iso
+        : undefined;
+
+    const db = this.getReadableDb();
     if (!db) {
       return {
         queryMeta: {
           effectiveQuery: parsed.effectiveQuery,
           mode: parsed.mode,
           ftsTerms: parsed.ftsTerms,
+          bigramTerms: parsed.bigramTerms,
           likeTerms: parsed.likeTerms,
-          totalMatched: 0,
+          excludeTerms: parsed.excludeTerms,
+          totalCount: includeTotalCount ? 0 : null,
+          totalMatched: includeTotalCount ? 0 : null,
           returnedCount: 0,
           hasMore: false,
         },
@@ -1907,21 +2416,155 @@ export class SqliteHistoryStore {
       };
     }
 
-    const useFts = parsed.ftsMatchExpression !== null;
-    const fromSql = useFts
-      ? `FROM messages_fts
-         JOIN messages m ON m.rowid = messages_fts.rowid
-         JOIN conversations c ON c.conversation_key = m.conversation_key`
-      : `FROM messages m
-         JOIN conversations c ON c.conversation_key = m.conversation_key`;
+    const caps = this.getSchemaCapabilities(db);
+    const tsExpr = caps.hasEffectiveTs ? 'm.effective_ts' : 'COALESCE(m.timestamp, m.captured_at)';
+    const searchableConcat = caps.hasMentionsText
+      ? "(m.content || ' ' || m.forwards_text || ' ' || m.attachments_text || ' ' || m.embeds_text || ' ' || m.author_name || ' ' || m.mentions_text || ' ' || COALESCE(m.reply_to_author_name, '') || ' ' || COALESCE(m.reply_to_content_preview, ''))"
+      : "(m.content || ' ' || m.forwards_text || ' ' || m.attachments_text || ' ' || m.embeds_text || ' ' || m.author_name || ' ' || COALESCE(m.reply_to_author_name, '') || ' ' || COALESCE(m.reply_to_content_preview, ''))";
+
+    const effectiveClauses: SearchOrClause[] = parsed.orClauses.map((cl) => {
+      if (caps.hasBigramFts || cl.bigramTerms.length === 0) return cl;
+      const mergedLikeTerms = [...cl.likeTerms, ...cl.bigramTerms];
+      return {
+        ...cl,
+        bigramTerms: [],
+        likeTerms: mergedLikeTerms,
+        bigramMatchExpression: null,
+        likePatterns: mergedLikeTerms.map((t) => buildContainsLikePattern(t)),
+      };
+    });
+
+    const isPureTrigramOnly =
+      effectiveClauses.length > 0 &&
+      effectiveClauses.every(
+        (c) => c.ftsTerms.length > 0 && c.bigramTerms.length === 0 && c.likeTerms.length === 0,
+      );
+    const isSingleClauseWithTrigram =
+      effectiveClauses.length === 1 && effectiveClauses[0]!.ftsTerms.length > 0;
+    const isPureBigramOnly =
+      caps.hasBigramFts &&
+      effectiveClauses.length > 0 &&
+      effectiveClauses.every(
+        (c) => c.bigramTerms.length > 0 && c.ftsTerms.length === 0 && c.likeTerms.length === 0,
+      );
+    const isSingleClauseWithBigramOnly =
+      caps.hasBigramFts &&
+      effectiveClauses.length === 1 &&
+      effectiveClauses[0]!.ftsTerms.length === 0 &&
+      effectiveClauses[0]!.bigramTerms.length > 0;
+
+    let joinMode: 'trigram' | 'bigram' | 'none' = 'none';
+    if (isPureTrigramOnly || isSingleClauseWithTrigram) {
+      joinMode = 'trigram';
+    } else if (isPureBigramOnly || isSingleClauseWithBigramOnly) {
+      joinMode = 'bigram';
+    }
+
+    const needsSpacesJoin = Boolean(opts.crawlPolicy && caps.hasConvCrawlPolicy && caps.hasSpaceCrawlPolicy);
+    const spacesJoinSql = needsSpacesJoin
+      ? "LEFT JOIN spaces s ON s.platform = c.platform AND s.space_id = COALESCE(c.space_id, CASE WHEN c.scope IN ('dm', 'group') THEN '@me' ELSE NULL END)"
+      : '';
+
+    const fromSql =
+      joinMode === 'trigram'
+        ? `FROM messages_fts
+           JOIN messages m ON m.rowid = messages_fts.rowid
+           JOIN conversations c ON c.conversation_key = m.conversation_key
+           ${spacesJoinSql}`
+        : joinMode === 'bigram'
+          ? `FROM messages_bigram_fts
+             JOIN messages m ON m.rowid = messages_bigram_fts.rowid
+             JOIN conversations c ON c.conversation_key = m.conversation_key
+             ${spacesJoinSql}`
+          : `FROM messages m
+             JOIN conversations c ON c.conversation_key = m.conversation_key
+             ${spacesJoinSql}`;
 
     const where: string[] = [];
     const params: SQLInputValue[] = [];
 
-    if (useFts) {
+    if (joinMode === 'trigram') {
+      const matchExpr =
+        effectiveClauses.length === 1
+          ? effectiveClauses[0]!.ftsMatchExpression!
+          : effectiveClauses
+              .map((c) => (c.ftsTerms.length > 1 ? `(${c.ftsMatchExpression})` : c.ftsMatchExpression!))
+              .join(' OR ');
       where.push('messages_fts MATCH ?');
-      params.push(parsed.ftsMatchExpression!);
+      params.push(matchExpr);
+
+      if (effectiveClauses.length === 1) {
+        const single = effectiveClauses[0]!;
+        if (single.bigramMatchExpression) {
+          where.push('m.rowid IN (SELECT rowid FROM messages_bigram_fts WHERE messages_bigram_fts MATCH ?)');
+          params.push(single.bigramMatchExpression);
+        }
+        for (const pat of single.likePatterns) {
+          where.push(`${searchableConcat} LIKE ? ESCAPE '\\'`);
+          params.push(pat);
+        }
+      }
+    } else if (joinMode === 'bigram') {
+      const matchExpr =
+        effectiveClauses.length === 1
+          ? effectiveClauses[0]!.bigramMatchExpression!
+          : effectiveClauses
+              .map((c) => (c.bigramTerms.length > 1 ? `(${c.bigramMatchExpression})` : c.bigramMatchExpression!))
+              .join(' OR ');
+      where.push('messages_bigram_fts MATCH ?');
+      params.push(matchExpr);
+
+      if (effectiveClauses.length === 1) {
+        for (const pat of effectiveClauses[0]!.likePatterns) {
+          where.push(`${searchableConcat} LIKE ? ESCAPE '\\'`);
+          params.push(pat);
+        }
+      }
+    } else if (effectiveClauses.length > 0) {
+      const orParts: string[] = [];
+      for (const cl of effectiveClauses) {
+        const andParts: string[] = [];
+        if (cl.ftsMatchExpression) {
+          andParts.push('m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)');
+          params.push(cl.ftsMatchExpression);
+        }
+        if (cl.bigramMatchExpression) {
+          andParts.push('m.rowid IN (SELECT rowid FROM messages_bigram_fts WHERE messages_bigram_fts MATCH ?)');
+          params.push(cl.bigramMatchExpression);
+        }
+        for (const pat of cl.likePatterns) {
+          andParts.push(`${searchableConcat} LIKE ? ESCAPE '\\'`);
+          params.push(pat);
+        }
+        if (andParts.length > 0) {
+          orParts.push(andParts.length === 1 ? andParts[0]! : `(${andParts.join(' AND ')})`);
+        }
+      }
+      if (orParts.length > 0) {
+        where.push(orParts.length === 1 ? orParts[0]! : `(${orParts.join(' OR ')})`);
+      }
     }
+
+    // -term / -"phrase" 除外条件（FTS5 / bigram FTS5 / LIKE へ安全に振分）
+    const excludeFtsTerms = parsed.excludeFtsTerms;
+    const excludeBigramTerms = caps.hasBigramFts ? parsed.excludeBigramTerms : [];
+    const excludeLikeTerms = caps.hasBigramFts
+      ? parsed.excludeLikeTerms
+      : [...parsed.excludeLikeTerms, ...parsed.excludeBigramTerms];
+
+    if (excludeFtsTerms.length > 0) {
+      where.push('m.rowid NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)');
+      params.push(excludeFtsTerms.map((t) => quoteFts5Literal(t)).join(' OR '));
+    }
+    if (excludeBigramTerms.length > 0) {
+      where.push('m.rowid NOT IN (SELECT rowid FROM messages_bigram_fts WHERE messages_bigram_fts MATCH ?)');
+      params.push(excludeBigramTerms.map((t) => quoteFts5Literal(t)).join(' OR '));
+    }
+    for (const exLike of excludeLikeTerms) {
+      where.push(`${searchableConcat} NOT LIKE ? ESCAPE '\\'`);
+      params.push(buildContainsLikePattern(exLike));
+    }
+
     if (!includeDeleted) {
       where.push('m.is_deleted = 0');
     }
@@ -1961,13 +2604,13 @@ export class SqliteHistoryStore {
       where.push("m.author_name LIKE ? ESCAPE '\\'");
       params.push(buildContainsLikePattern(opts.authorName.trim()));
     }
-    if (opts.after) {
-      where.push('COALESCE(m.timestamp, m.captured_at) >= ?');
-      params.push(opts.after);
+    if (afterIso) {
+      where.push(`${tsExpr} >= ?`);
+      params.push(afterIso);
     }
-    if (opts.before) {
-      where.push('COALESCE(m.timestamp, m.captured_at) <= ?');
-      params.push(opts.before);
+    if (beforeIso) {
+      where.push(`${tsExpr} <= ?`);
+      params.push(beforeIso);
     }
     if (opts.hasAttachments === true) {
       where.push("m.attachments_json != '[]'");
@@ -1979,35 +2622,100 @@ export class SqliteHistoryStore {
     } else if (opts.hasForwards === false) {
       where.push("m.forwards_json = '[]'");
     }
-
-    // 1〜2文字トークンは LIKE フォールバック（hybrid 時は FTS5 で絞った候補に AND 適用）
-    for (const pat of parsed.likePatterns) {
+    if (opts.hasUrl === true) {
       where.push(
-        "(m.content || ' ' || m.forwards_text || ' ' || m.attachments_text || ' ' || m.embeds_text || ' ' || m.author_name) LIKE ? ESCAPE '\\'",
+        "(m.content LIKE '%http://%' ESCAPE '\\' OR m.content LIKE '%https://%' ESCAPE '\\' OR m.forwards_text LIKE '%http://%' ESCAPE '\\' OR m.forwards_text LIKE '%https://%' ESCAPE '\\' OR m.embeds_json LIKE '%http://%' ESCAPE '\\' OR m.embeds_json LIKE '%https://%' ESCAPE '\\')",
       );
-      params.push(pat);
+    } else if (opts.hasUrl === false) {
+      where.push(
+        "NOT (m.content LIKE '%http://%' ESCAPE '\\' OR m.content LIKE '%https://%' ESCAPE '\\' OR m.forwards_text LIKE '%http://%' ESCAPE '\\' OR m.forwards_text LIKE '%https://%' ESCAPE '\\' OR m.embeds_json LIKE '%http://%' ESCAPE '\\' OR m.embeds_json LIKE '%https://%' ESCAPE '\\')",
+      );
+    }
+    if (opts.isSelf === true) {
+      where.push('m.is_self = 1');
+    } else if (opts.isSelf === false) {
+      where.push('m.is_self = 0');
+    }
+    if (opts.mentionsSelf === true) {
+      where.push('m.mentions_self = 1');
+    } else if (opts.mentionsSelf === false) {
+      where.push('m.mentions_self = 0');
+    }
+    if (opts.authorIsBot === true) {
+      where.push('m.author_is_bot = 1');
+    } else if (opts.authorIsBot === false) {
+      where.push('m.author_is_bot = 0');
+    }
+    if (opts.isArchived === true) {
+      where.push(caps.hasIsArchived ? 'c.is_archived = 1' : '1 = 0');
+    } else if (opts.isArchived === false && caps.hasIsArchived) {
+      where.push('c.is_archived = 0');
+    }
+    if (opts.crawlPolicy) {
+      const policy = opts.crawlPolicy.trim();
+      if (!caps.hasConvCrawlPolicy) {
+        if (policy !== 'default') where.push('1 = 0');
+      } else if (!caps.hasSpaceCrawlPolicy) {
+        if (policy === 'default' || policy === 'priority' || policy === 'excluded') {
+          where.push('c.crawl_policy = ?');
+          params.push(policy);
+        } else {
+          where.push('1 = 0');
+        }
+      } else if (policy === 'excluded') {
+        where.push("(c.crawl_policy = 'excluded' OR COALESCE(s.crawl_policy, 'default') = 'excluded')");
+      } else if (policy === 'priority') {
+        where.push(
+          "(c.crawl_policy != 'excluded' AND COALESCE(s.crawl_policy, 'default') != 'excluded' AND (c.crawl_policy = 'priority' OR COALESCE(s.crawl_policy, 'default') = 'priority'))",
+        );
+      } else if (policy === 'default') {
+        where.push("(c.crawl_policy = 'default' AND COALESCE(s.crawl_policy, 'default') = 'default')");
+      } else {
+        where.push('1 = 0');
+      }
     }
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
 
-    const countRow = db
-      .prepare(`SELECT COUNT(*) AS cnt ${fromSql} ${whereSql}`)
-      .get(...params) as { cnt?: number } | undefined;
-    const totalMatched = Number(countRow?.cnt ?? 0);
+    let totalCount: number | null = null;
+    if (includeTotalCount) {
+      const countRow = db
+        .prepare(`SELECT COUNT(*) AS cnt ${fromSql} ${whereSql}`)
+        .get(...params) as { cnt?: number } | undefined;
+      totalCount = Number(countRow?.cnt ?? 0);
+    }
 
-    const selectExtras = useFts
-      ? `, bm25(messages_fts, 10.0, 6.0, 4.0, 3.0, 2.0) AS rank_score,
-           snippet(messages_fts, 0, '【', '】', '…', 24) AS content_snippet`
-      : `, NULL AS rank_score, NULL AS content_snippet`;
+    const hasRankScore = joinMode === 'trigram' || joinMode === 'bigram';
+    const bm25Expr =
+      joinMode === 'trigram'
+        ? caps.ftsVersion >= 2
+          ? 'bm25(messages_fts, 10.0, 6.0, 4.0, 3.0, 2.0, 5.0, 2.0, 3.0)'
+          : 'bm25(messages_fts, 10.0, 6.0, 4.0, 3.0, 2.0)'
+        : joinMode === 'bigram'
+          ? 'bm25(messages_bigram_fts)'
+          : 'NULL';
+
+    const decayExpr = `1.0 / (1.0 + MAX(0.0, (unixepoch('now') - COALESCE(unixepoch(${tsExpr}), unixepoch('now'))) / 86400.0) / 30.0)`;
+    const rankScoreExpr = hasRankScore
+      ? sort === 'hybrid'
+        ? `(${bm25Expr}) * (${decayExpr})`
+        : bm25Expr
+      : 'NULL';
+    const snippetExpr =
+      joinMode === 'trigram'
+        ? "snippet(messages_fts, -1, '【', '】', '…', 24)"
+        : 'NULL';
+
+    const selectExtras = `, ${rankScoreExpr} AS rank_score, ${snippetExpr} AS content_snippet`;
 
     const orderSql =
-      sort === 'relevance' && useFts
-        ? 'ORDER BY rank_score ASC, COALESCE(m.timestamp, m.captured_at) DESC, m.sort_key DESC'
+      (sort === 'relevance' || sort === 'hybrid') && hasRankScore
+        ? `ORDER BY rank_score ASC, ${tsExpr} DESC, m.sort_key DESC`
         : sort === 'oldest'
-          ? 'ORDER BY COALESCE(m.timestamp, m.captured_at) ASC, m.sort_key ASC'
-          : 'ORDER BY COALESCE(m.timestamp, m.captured_at) DESC, m.sort_key DESC';
+          ? `ORDER BY ${tsExpr} ASC, m.sort_key ASC`
+          : `ORDER BY ${tsExpr} DESC, m.sort_key DESC`;
 
-    const rows = db
+    const rawRows = db
       .prepare(
         `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
          ${selectExtras}
@@ -2016,15 +2724,35 @@ export class SqliteHistoryStore {
          ${orderSql}
          LIMIT ? OFFSET ?`,
       )
-      .all(...params, limit, offset) as unknown as DbMessageJoinedRow[];
+      .all(...params, limit + 1, offset) as unknown as DbMessageJoinedRow[];
+
+    const hasMore = rawRows.length > limit;
+    const rows = hasMore ? rawRows.slice(0, limit) : rawRows;
 
     const enrichedEvents = this.enrichNormalizedEvents(rows.map(rowToNormalizedEvent));
     const results: SearchMessageHit[] = rows.map((row, idx) => {
       const ev = enrichedEvents[idx]!;
-      const snippet =
+      const ftsSnippet =
         typeof row.content_snippet === 'string' && row.content_snippet.trim().length > 0
           ? row.content_snippet
-          : buildLikeSnippet(ev.message.content || flattenForwardsText(ev.message.forwards), parsed.terms);
+          : null;
+      const snippet =
+        ftsSnippet && (parsed.terms.length === 0 || ftsSnippet.includes('【'))
+          ? ftsSnippet
+          : buildMultiColumnSnippet(
+              [
+                ev.message.resolvedContent || ev.message.content,
+                ev.message.content,
+                flattenForwardsText(ev.message.forwards),
+                flattenAttachmentsText(ev.message.attachments),
+                flattenEmbedsText(ev.message.embeds ?? []),
+                row.mentions_text,
+                ev.message.replyTo?.contentPreview,
+                ev.message.replyTo?.authorName,
+                ev.message.authorName,
+              ],
+              parsed.terms,
+            );
 
       return {
         conversationKey: ev.conversationKey,
@@ -2056,14 +2784,14 @@ export class SqliteHistoryStore {
     let channelCoverage: ChannelCoverageReport | null = null;
     if (opts.conversationKey) {
       channelCoverage = this.getChannelCoverage(opts.conversationKey, {
-        after: opts.after,
-        before: opts.before,
+        after: afterIso,
+        before: beforeIso,
       });
     } else if (opts.channelId) {
       const platform = opts.platform ?? 'discord';
       channelCoverage = this.getChannelCoverage(`${platform}:channel:${opts.channelId}`, {
-        after: opts.after,
-        before: opts.before,
+        after: afterIso,
+        before: beforeIso,
       });
     }
 
@@ -2072,10 +2800,13 @@ export class SqliteHistoryStore {
         effectiveQuery: parsed.effectiveQuery,
         mode: parsed.mode,
         ftsTerms: parsed.ftsTerms,
+        bigramTerms: parsed.bigramTerms,
         likeTerms: parsed.likeTerms,
-        totalMatched,
+        excludeTerms: parsed.excludeTerms,
+        totalCount,
+        totalMatched: totalCount,
         returnedCount: results.length,
-        hasMore: offset + results.length < totalMatched,
+        hasMore,
       },
       results,
       coverageNotice: {
@@ -3331,7 +4062,7 @@ export class SqliteHistoryStore {
     const cutoffIso = new Date(nowMs - days * 24 * 60 * 60 * 1000).toISOString();
     return this.withTransaction(db, () => {
       const res = db
-        .prepare('DELETE FROM messages WHERE COALESCE(timestamp, captured_at) < ?')
+        .prepare('DELETE FROM messages WHERE COALESCE(effective_ts, timestamp, captured_at) < ?')
         .run(cutoffIso);
       const deleted = Number(res.changes ?? 0);
       if (deleted > 0) {
@@ -3836,17 +4567,28 @@ export class SqliteHistoryStore {
       };
     }
 
+    const caps = this.getSchemaCapabilities(db);
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
-    const where: string[] = [
-      'm.is_deleted = 0',
-      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
-      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
-    ];
-    const params: SQLInputValue[] = [afterParsed.epochSec];
+    const where: string[] = ['m.is_deleted = 0'];
+    const params: SQLInputValue[] = [];
 
-    if (beforeParsed) {
-      where.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
-      params.push(beforeParsed.epochSec);
+    if (caps.hasEffectiveTs) {
+      where.push('m.effective_ts IS NOT NULL', 'm.effective_ts >= ?');
+      params.push(afterParsed.iso);
+      if (beforeParsed) {
+        where.push('m.effective_ts <= ?');
+        params.push(beforeParsed.iso);
+      }
+    } else {
+      where.push(
+        "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
+        "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
+      );
+      params.push(afterParsed.epochSec);
+      if (beforeParsed) {
+        where.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
+        params.push(beforeParsed.epochSec);
+      }
     }
     if (opts.platform) {
       where.push('c.platform = ?');
@@ -3865,6 +4607,10 @@ export class SqliteHistoryStore {
       params.push(buildContainsLikePattern(opts.guildName.trim()));
     }
 
+    const maxTsExpr = caps.hasEffectiveTs
+      ? 'MAX(m.effective_ts) AS max_ts_order'
+      : "MAX(unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec')) AS max_ts_order";
+
     const aggRows = db
       .prepare(
         `SELECT
@@ -3880,13 +4626,13 @@ export class SqliteHistoryStore {
            SUM(CASE WHEN m.is_self = 1 THEN 1 ELSE 0 END) AS self_count_in_range,
            SUM(CASE WHEN m.is_self = 0 THEN 1 ELSE 0 END) AS other_count_in_range,
            MAX(CASE WHEN m.attachments_json != '[]' THEN 1 ELSE 0 END) AS has_attachments_in_range,
-           MAX(unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec')) AS max_ts_sec
+           ${maxTsExpr}
          FROM messages m
          JOIN conversations c ON c.conversation_key = m.conversation_key
          WHERE ${where.join(' AND ')}
          GROUP BY c.conversation_key
          HAVING COUNT(*) >= 1
-         ORDER BY max_ts_sec DESC, c.conversation_key ASC
+         ORDER BY max_ts_order DESC, c.conversation_key ASC
          LIMIT ?`,
       )
       .all(...params, limit) as Array<{
@@ -3915,31 +4661,44 @@ export class SqliteHistoryStore {
 
     const convKeys = aggRows.map((r) => r.conversation_key);
     const convPh = convKeys.map(() => '?').join(', ');
-    const detailWhere: string[] = [
-      `m.conversation_key IN (${convPh})`,
-      'm.is_deleted = 0',
-      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
-      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
-    ];
-    const detailParams: SQLInputValue[] = [...convKeys, afterParsed.epochSec];
-    if (beforeParsed) {
-      detailWhere.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
-      detailParams.push(beforeParsed.epochSec);
+    const detailWhere: string[] = [`m.conversation_key IN (${convPh})`, 'm.is_deleted = 0'];
+    const detailParams: SQLInputValue[] = [...convKeys];
+    if (caps.hasEffectiveTs) {
+      detailWhere.push('m.effective_ts IS NOT NULL', 'm.effective_ts >= ?');
+      detailParams.push(afterParsed.iso);
+      if (beforeParsed) {
+        detailWhere.push('m.effective_ts <= ?');
+        detailParams.push(beforeParsed.iso);
+      }
+    } else {
+      detailWhere.push(
+        "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
+        "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
+      );
+      detailParams.push(afterParsed.epochSec);
+      if (beforeParsed) {
+        detailWhere.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
+        detailParams.push(beforeParsed.epochSec);
+      }
     }
 
     const detailRows = db
       .prepare(
-        `SELECT m.conversation_key, m.author_name, COALESCE(m.timestamp, m.captured_at) AS ts,
-                unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') AS ts_sec
-         FROM messages m
-         WHERE ${detailWhere.join(' AND ')}
-         ORDER BY ts_sec ASC, m.sort_key ASC`,
+        caps.hasEffectiveTs
+          ? `SELECT m.conversation_key, m.author_name, m.effective_ts AS ts
+             FROM messages m
+             WHERE ${detailWhere.join(' AND ')}
+             ORDER BY m.effective_ts ASC, m.sort_key ASC`
+          : `SELECT m.conversation_key, m.author_name, COALESCE(m.timestamp, m.captured_at) AS ts,
+                    unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') AS ts_sec
+             FROM messages m
+             WHERE ${detailWhere.join(' AND ')}
+             ORDER BY ts_sec ASC, m.sort_key ASC`,
       )
       .all(...detailParams) as Array<{
       conversation_key: string;
       author_name: string;
       ts: string;
-      ts_sec: number;
     }>;
 
     const metaByConv = new Map<
@@ -4043,28 +4802,50 @@ export class SqliteHistoryStore {
       };
     }
 
+    const caps = this.getSchemaCapabilities(db);
     const limit = Math.max(1, Math.min(opts.limit ?? 100, 300));
     const includeDeleted = opts.includeDeleted ?? false;
-    const where: string[] = [
-      'm.conversation_key = ?',
-      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
-      "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
-    ];
-    const params: SQLInputValue[] = [conversationKey, afterParsed.epochSec];
+    const where: string[] = ['m.conversation_key = ?'];
+    const params: SQLInputValue[] = [conversationKey];
 
-    if (beforeParsed) {
-      where.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
-      params.push(beforeParsed.epochSec);
-    }
     if (!includeDeleted) {
       where.push('m.is_deleted = 0');
+    } else if (caps.hasEffectiveTs) {
+      where.push('m.is_deleted IN (0, 1)');
     }
+
+    if (caps.hasEffectiveTs) {
+      where.push('m.effective_ts IS NOT NULL', 'm.effective_ts >= ?');
+      params.push(afterParsed.iso);
+      if (beforeParsed) {
+        where.push('m.effective_ts <= ?');
+        params.push(beforeParsed.iso);
+      }
+    } else {
+      where.push(
+        "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') IS NOT NULL",
+        "unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') >= ?",
+      );
+      params.push(afterParsed.epochSec);
+      if (beforeParsed) {
+        where.push("unixepoch(COALESCE(m.timestamp, m.captured_at), 'subsec') <= ?");
+        params.push(beforeParsed.epochSec);
+      }
+    }
+
     if (opts.afterMessageId && opts.afterMessageId.trim().length > 0) {
       const cursorId = opts.afterMessageId.trim();
       const anchor = db
-        .prepare('SELECT sort_key FROM messages WHERE conversation_key = ? AND message_id = ?')
-        .get(conversationKey, cursorId) as { sort_key?: string } | undefined;
-      if (anchor?.sort_key) {
+        .prepare(
+          caps.hasEffectiveTs
+            ? 'SELECT sort_key, effective_ts FROM messages WHERE conversation_key = ? AND message_id = ?'
+            : 'SELECT sort_key FROM messages WHERE conversation_key = ? AND message_id = ?',
+        )
+        .get(conversationKey, cursorId) as { sort_key?: string; effective_ts?: string | null } | undefined;
+      if (caps.hasEffectiveTs && anchor?.sort_key && anchor.effective_ts) {
+        where.push('m.effective_ts >= ?', '(m.effective_ts > ? OR m.sort_key > ?)');
+        params.push(anchor.effective_ts, anchor.effective_ts, anchor.sort_key);
+      } else if (anchor?.sort_key) {
         where.push('m.sort_key > ?');
         params.push(anchor.sort_key);
       } else if (isSnowflakeId(cursorId)) {
@@ -4073,13 +4854,15 @@ export class SqliteHistoryStore {
       }
     }
 
+    const orderBySql = caps.hasEffectiveTs ? 'ORDER BY m.effective_ts ASC, m.sort_key ASC' : 'ORDER BY m.sort_key ASC';
+
     const rows = db
       .prepare(
         `SELECT m.*, c.scope, c.space_id, c.space_name, c.channel_id, c.channel_name, c.parent_channel_id
          FROM messages m
          JOIN conversations c ON c.conversation_key = m.conversation_key
          WHERE ${where.join(' AND ')}
-         ORDER BY m.sort_key ASC
+         ${orderBySql}
          LIMIT ?`,
       )
       .all(...params, limit + 1) as unknown as DbMessageJoinedRow[];

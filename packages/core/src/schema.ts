@@ -712,7 +712,9 @@ export interface SpaceCoverageResult {
   channels: CoverageChannelItem[];
 }
 
-export type SearchSortOrder = 'newest' | 'oldest' | 'relevance';
+export type SearchSortOrder = 'newest' | 'oldest' | 'relevance' | 'hybrid';
+
+export type SearchQueryMode = 'filter_only' | 'fts5_trigram' | 'fts5_bigram' | 'like_fallback' | 'hybrid';
 
 export interface SearchMessagesOptions {
   query?: string;
@@ -729,7 +731,14 @@ export interface SearchMessagesOptions {
   before?: string;
   hasAttachments?: boolean;
   hasForwards?: boolean;
+  hasUrl?: boolean;
+  isArchived?: boolean;
+  crawlPolicy?: CrawlPolicy | string;
+  isSelf?: boolean;
+  mentionsSelf?: boolean;
+  authorIsBot?: boolean;
   includeDeleted?: boolean;
+  includeTotalCount?: boolean;
   sort?: SearchSortOrder;
   limit?: number;
   offset?: number;
@@ -748,10 +757,13 @@ export interface SearchMessageHit {
 export interface SearchMessagesResult {
   queryMeta: {
     effectiveQuery: string;
-    mode: 'filter_only' | 'fts5_trigram' | 'like_fallback' | 'hybrid';
+    mode: SearchQueryMode;
     ftsTerms: string[];
+    bigramTerms: string[];
     likeTerms: string[];
-    totalMatched: number;
+    excludeTerms: string[];
+    totalCount: number | null;
+    totalMatched: number | null;
     returnedCount: number;
     hasMore: boolean;
   };

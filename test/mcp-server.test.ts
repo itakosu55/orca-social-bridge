@@ -181,7 +181,7 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
 
       const server = new McpHistoryServer(createSqliteDataProvider(reader));
 
-      // 1) search_messages (FTS5)
+      // 1) search_messages (FTS5 + 既定 totalCount: null + includeTotalCount: true + bigram + hybrid)
       const searchCall = await server.handleMessage({
         jsonrpc: '2.0',
         id: 20,
@@ -192,14 +192,35 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
         (searchCall?.result as { content: Array<{ text: string }> }).content[0]!.text,
       ) as {
         note: string;
-        queryMeta: { mode: string; totalMatched: number };
+        queryMeta: { mode: string; totalCount: number | null; totalMatched: number | null; hasMore: boolean };
         results: Array<{ message: { id: string } }>;
         coverageNotice: { disclaimer: string };
       };
       expect(searchData.note).toContain('自動送信は禁止');
       expect(searchData.queryMeta.mode).toBe('fts5_trigram');
+      expect(searchData.queryMeta.totalCount).toBeNull();
+      expect(searchData.queryMeta.hasMore).toBe(false);
       expect(searchData.results.map((r) => r.message.id)).toEqual([sf2]);
       expect(searchData.coverageNotice.disclaimer).toContain('受動記録済み');
+
+      const searchCountCall = await server.handleMessage({
+        jsonrpc: '2.0',
+        id: 201,
+        method: 'tools/call',
+        params: {
+          name: 'search_messages',
+          arguments: { query: '予算', sort: 'hybrid', includeTotalCount: true, isArchived: false },
+        },
+      });
+      const searchCountData = JSON.parse(
+        (searchCountCall?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as {
+        queryMeta: { mode: string; totalCount: number | null };
+        results: Array<{ message: { id: string } }>;
+      };
+      expect(searchCountData.queryMeta.mode).toBe('fts5_bigram');
+      expect(searchCountData.queryMeta.totalCount).toBe(1);
+      expect(searchCountData.results.map((r) => r.message.id)).toEqual([sf2]);
 
       // 2) get_message_context（検索単発なので前後ギャップあり＋suggestedJumpUrl 返却）
       const ctxBeforeCall = await server.handleMessage({

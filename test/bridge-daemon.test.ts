@@ -574,8 +574,28 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
       headers: { Authorization: `Bearer ${bridgeToken}` },
     });
     expect(searchRes.status).toBe(200);
-    const searchJson = (await searchRes.json()) as { results: Array<{ message: { id: string } }> };
+    const searchJson = (await searchRes.json()) as {
+      queryMeta: { totalCount: number | null; hasMore: boolean };
+      results: Array<{ message: { id: string } }>;
+    };
+    expect(searchJson.queryMeta.totalCount).toBeNull();
+    expect(searchJson.queryMeta.hasMore).toBe(false);
     expect(searchJson.results.map((r) => r.message.id)).toEqual(['1310000000000000601']);
+
+    const searchCountRes = await fetch(
+      `${url}/v1/search?q=${encodeURIComponent('設計')}&sort=hybrid&includeTotalCount=1&hasUrl=0&isSelf=0&mentionsSelf=0&authorIsBot=0&isArchived=0&crawlPolicy=default`,
+      {
+        headers: { Authorization: `Bearer ${bridgeToken}` },
+      },
+    );
+    expect(searchCountRes.status).toBe(200);
+    const searchCountJson = (await searchCountRes.json()) as {
+      queryMeta: { mode: string; totalCount: number | null };
+      results: Array<{ message: { id: string } }>;
+    };
+    expect(searchCountJson.queryMeta.mode).toBe('fts5_bigram');
+    expect(searchCountJson.queryMeta.totalCount).toBe(1);
+    expect(searchCountJson.results.map((r) => r.message.id)).toEqual(['1310000000000000601']);
 
     const covRes = await fetch(`${url}/v1/coverage?conversationKey=${encodeURIComponent('discord:channel:ch-p2')}`, {
       headers: { Authorization: `Bearer ${bridgeToken}` },

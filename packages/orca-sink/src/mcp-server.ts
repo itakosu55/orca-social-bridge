@@ -189,17 +189,36 @@ export function createStoreDataProvider(store: LocalHistoryStore): McpDataProvid
           if (opts.hasAttachments === false && ev.message.attachments.length > 0) continue;
           if (opts.hasForwards === true && ev.message.forwards.length === 0) continue;
           if (opts.hasForwards === false && ev.message.forwards.length > 0) continue;
+          if (opts.isSelf === true && !ev.message.isSelf) continue;
+          if (opts.isSelf === false && ev.message.isSelf) continue;
+          if (opts.mentionsSelf === true && !ev.message.mentionsSelf) continue;
+          if (opts.mentionsSelf === false && ev.message.mentionsSelf) continue;
+          if (opts.authorIsBot === true && !ev.message.authorIsBot) continue;
+          if (opts.authorIsBot === false && ev.message.authorIsBot) continue;
+          if (opts.isArchived === true) continue;
+          if (opts.crawlPolicy && opts.crawlPolicy !== 'default') continue;
+          if (opts.hasUrl !== undefined) {
+            const urlHay = `${ev.message.content} ${ev.message.forwards.map((f) => f.content).join(' ')}`;
+            const hasUrlVal = /https?:\/\//i.test(urlHay);
+            if (opts.hasUrl !== hasUrlVal) continue;
+          }
 
           const hay = [
             ev.message.content,
             ...ev.message.forwards.map((f) => f.content),
             ...ev.message.attachments.map((a) => a.filename),
             ev.message.authorName,
+            ev.message.replyTo?.authorName ?? '',
+            ev.message.replyTo?.contentPreview ?? '',
           ]
             .join(' ')
             .toLowerCase();
 
-          if (parsed.terms.every((t) => hay.includes(t.toLowerCase()))) {
+          const posOk =
+            parsed.orClauses.length === 0 ||
+            parsed.orClauses.some((cl) => cl.terms.every((t) => hay.includes(t.text.toLowerCase())));
+          const exOk = parsed.excludeTerms.every((t) => !hay.includes(t.toLowerCase()));
+          if (posOk && exOk) {
             hits.push({
               conversationKey: ev.conversationKey,
               platform: ev.platform,
@@ -227,14 +246,18 @@ export function createStoreDataProvider(store: LocalHistoryStore): McpDataProvid
       const offset = Math.max(0, opts.offset ?? 0);
       const sliced = hits.slice(offset, offset + limit);
       const stats = store.getStats();
+      const totalCount = opts.includeTotalCount ? hits.length : null;
 
       return {
         queryMeta: {
           effectiveQuery: parsed.effectiveQuery,
-          mode: parsed.terms.length > 0 ? 'like_fallback' : 'filter_only',
+          mode: parsed.terms.length > 0 || parsed.excludeTerms.length > 0 ? 'like_fallback' : 'filter_only',
           ftsTerms: [],
+          bigramTerms: [],
           likeTerms: parsed.terms,
-          totalMatched: hits.length,
+          excludeTerms: parsed.excludeTerms,
+          totalCount,
+          totalMatched: totalCount,
           returnedCount: sliced.length,
           hasMore: offset + sliced.length < hits.length,
         },
@@ -526,7 +549,14 @@ export function createHttpBridgeDataProvider(opts: {
       if (params.before) qs.set('before', params.before);
       if (params.hasAttachments !== undefined) qs.set('hasAttachments', params.hasAttachments ? '1' : '0');
       if (params.hasForwards !== undefined) qs.set('hasForwards', params.hasForwards ? '1' : '0');
+      if (params.hasUrl !== undefined) qs.set('hasUrl', params.hasUrl ? '1' : '0');
+      if (params.isArchived !== undefined) qs.set('isArchived', params.isArchived ? '1' : '0');
+      if (params.crawlPolicy) qs.set('crawlPolicy', params.crawlPolicy);
+      if (params.isSelf !== undefined) qs.set('isSelf', params.isSelf ? '1' : '0');
+      if (params.mentionsSelf !== undefined) qs.set('mentionsSelf', params.mentionsSelf ? '1' : '0');
+      if (params.authorIsBot !== undefined) qs.set('authorIsBot', params.authorIsBot ? '1' : '0');
       if (params.includeDeleted !== undefined) qs.set('includeDeleted', params.includeDeleted ? '1' : '0');
+      if (params.includeTotalCount !== undefined) qs.set('includeTotalCount', params.includeTotalCount ? '1' : '0');
       if (params.sort) qs.set('sort', params.sort);
       if (params.limit !== undefined) qs.set('limit', String(params.limit));
       if (params.offset !== undefined) qs.set('offset', String(params.offset));
@@ -703,14 +733,14 @@ export const MCP_TOOLS = [
   {
     name: 'search_messages',
     description:
-      'ローカル SQLite + FTS5 に受動保存された全サーバー・全 DM のメッセージを横断検索します（3文字以上は FTS5 trigram、1〜2文字は LIKE 自動フォールバック、読み取り専用）。',
+      'ローカル SQLite + FTS5 に受動保存された全サーバー・全 DM のメッセージを横断検索します（3文字以上は FTS5 trigram、2文字英数・CJK は bigram FTS5、1文字・記号混在は LIKE 自動フォールバック、OR / -除外 / hybrid ランキング対応、読み取り専用）。',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
           maxLength: 200,
-          description: '検索キーワード（スペース区切り AND・"フレーズ"対応。フィルタのみ指定時は省略可）',
+          description: '検索キーワード（スペース区切り AND・"フレーズ"・OR・-除外語/-"除外フレーズ"対応。フィルタのみ指定時は省略可）',
         },
         platform: {
           type: 'string',
@@ -759,14 +789,43 @@ export const MCP_TOOLS = [
         hasForwards: {
           type: 'boolean',
         },
+        hasUrl: {
+          type: 'boolean',
+          description: 'http:// または https:// URL を含むメッセージで絞り込み',
+        },
+        isArchived: {
+          type: 'boolean',
+          description: 'アーカイブ済みチャンネルで絞り込み',
+        },
+        crawlPolicy: {
+          type: 'string',
+          enum: ['default', 'priority', 'excluded'],
+          description: 'クロール優先度ポリシー（有効値）で絞り込み',
+        },
+        isSelf: {
+          type: 'boolean',
+          description: 'オーナー自身のメッセージで絞り込み',
+        },
+        mentionsSelf: {
+          type: 'boolean',
+          description: 'オーナー宛てメンションを含むメッセージで絞り込み',
+        },
+        authorIsBot: {
+          type: 'boolean',
+          description: 'Bot 送信者のメッセージで絞り込み',
+        },
         includeDeleted: {
           type: 'boolean',
           description: '論理削除済みメッセージを含めるか（既定 false）',
         },
+        includeTotalCount: {
+          type: 'boolean',
+          description: '総一致件数 totalCount を COUNT(*) で厳密集計するか（既定 false: totalCount=null、hasMore のみ返却）',
+        },
         sort: {
           type: 'string',
-          enum: ['newest', 'oldest', 'relevance'],
-          description: '並び順（既定 newest、関連度順は relevance）',
+          enum: ['newest', 'oldest', 'relevance', 'hybrid'],
+          description: '並び順（既定 newest、関連度順は relevance、BM25+新しさ複合は hybrid）',
         },
         limit: {
           type: 'integer',
@@ -1125,7 +1184,9 @@ export class McpHistoryServer {
           : undefined;
       const sortRaw = optString(args.sort);
       const sort: SearchSortOrder =
-        sortRaw === 'oldest' || sortRaw === 'relevance' || sortRaw === 'newest' ? sortRaw : 'newest';
+        sortRaw === 'oldest' || sortRaw === 'relevance' || sortRaw === 'hybrid' || sortRaw === 'newest'
+          ? sortRaw
+          : 'newest';
 
       const result = await this.provider.searchMessages({
         query: optString(args.query),
@@ -1142,7 +1203,14 @@ export class McpHistoryServer {
         before: optString(args.before),
         hasAttachments: optBool(args.hasAttachments),
         hasForwards: optBool(args.hasForwards),
+        hasUrl: optBool(args.hasUrl),
+        isArchived: optBool(args.isArchived),
+        crawlPolicy: optString(args.crawlPolicy),
+        isSelf: optBool(args.isSelf),
+        mentionsSelf: optBool(args.mentionsSelf),
+        authorIsBot: optBool(args.authorIsBot),
         includeDeleted: optBool(args.includeDeleted) ?? false,
+        includeTotalCount: optBool(args.includeTotalCount) ?? false,
         sort,
         limit: optInt(args.limit, 20),
         offset: optInt(args.offset, 0),

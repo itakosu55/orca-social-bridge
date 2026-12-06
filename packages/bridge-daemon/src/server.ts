@@ -1734,31 +1734,44 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
               : undefined;
           const sortRaw = url.searchParams.get('sort');
           const sort: SearchSortOrder =
-            sortRaw === 'oldest' || sortRaw === 'relevance' || sortRaw === 'newest' ? sortRaw : 'newest';
+            sortRaw === 'oldest' || sortRaw === 'relevance' || sortRaw === 'hybrid' || sortRaw === 'newest'
+              ? sortRaw
+              : 'newest';
           const limitRaw = Number(url.searchParams.get('limit') ?? '20');
           const offsetRaw = Number(url.searchParams.get('offset') ?? '0');
 
-          const result = store.searchMessages({
-            query: url.searchParams.get('q') ?? undefined,
-            platform: url.searchParams.get('platform') ?? undefined,
-            scope,
-            guildId: url.searchParams.get('guildId') ?? undefined,
-            guildName: url.searchParams.get('guildName') ?? undefined,
-            channelId: url.searchParams.get('channelId') ?? undefined,
-            channelName: url.searchParams.get('channelName') ?? undefined,
-            conversationKey: url.searchParams.get('conversationKey') ?? undefined,
-            authorId: url.searchParams.get('authorId') ?? undefined,
-            authorName: url.searchParams.get('authorName') ?? undefined,
-            after: url.searchParams.get('after') ?? undefined,
-            before: url.searchParams.get('before') ?? undefined,
-            hasAttachments: parseOptionalBoolParam(url.searchParams.get('hasAttachments')),
-            hasForwards: parseOptionalBoolParam(url.searchParams.get('hasForwards')),
-            includeDeleted: parseOptionalBoolParam(url.searchParams.get('includeDeleted')) ?? false,
-            sort,
-            limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 20,
-            offset: Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0,
-          });
-          sendJson(res, 200, { ok: true, ...result });
+          try {
+            const result = store.searchMessages({
+              query: url.searchParams.get('q') ?? undefined,
+              platform: url.searchParams.get('platform') ?? undefined,
+              scope,
+              guildId: url.searchParams.get('guildId') ?? undefined,
+              guildName: url.searchParams.get('guildName') ?? undefined,
+              channelId: url.searchParams.get('channelId') ?? undefined,
+              channelName: url.searchParams.get('channelName') ?? undefined,
+              conversationKey: url.searchParams.get('conversationKey') ?? undefined,
+              authorId: url.searchParams.get('authorId') ?? undefined,
+              authorName: url.searchParams.get('authorName') ?? undefined,
+              after: url.searchParams.get('after') ?? undefined,
+              before: url.searchParams.get('before') ?? undefined,
+              hasAttachments: parseOptionalBoolParam(url.searchParams.get('hasAttachments')),
+              hasForwards: parseOptionalBoolParam(url.searchParams.get('hasForwards')),
+              hasUrl: parseOptionalBoolParam(url.searchParams.get('hasUrl')),
+              isArchived: parseOptionalBoolParam(url.searchParams.get('isArchived')),
+              crawlPolicy: url.searchParams.get('crawlPolicy') ?? undefined,
+              isSelf: parseOptionalBoolParam(url.searchParams.get('isSelf')),
+              mentionsSelf: parseOptionalBoolParam(url.searchParams.get('mentionsSelf')),
+              authorIsBot: parseOptionalBoolParam(url.searchParams.get('authorIsBot')),
+              includeDeleted: parseOptionalBoolParam(url.searchParams.get('includeDeleted')) ?? false,
+              includeTotalCount: parseOptionalBoolParam(url.searchParams.get('includeTotalCount')) ?? false,
+              sort,
+              limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 20,
+              offset: Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0,
+            });
+            sendJson(res, 200, { ok: true, ...result });
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: (err as Error).message });
+          }
           return;
         }
 
