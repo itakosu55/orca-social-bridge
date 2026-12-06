@@ -12,7 +12,7 @@
 ```text
 [Google Workspace Studio (Send a webhook)]
    │  HTTPS POST /webhooks/google-chat/<GOOGLE_CHAT_WEBHOOK_PATH_SECRET>
-   │  Body: { "token": "<GOOGLE_CHAT_WEBHOOK_BODY_TOKEN>", "spaceName": ..., "message": ... }
+   │  Body: { "token": "<GOOGLE_CHAT_WEBHOOK_BODY_TOKEN>", "mode": "ping" }（または互換本文付き JSON）
    ▼
 [Tailscale Funnel (パス限定公開)]
    │  --set-path /webhooks/google-chat -> http://127.0.0.1:48732/webhooks/google-chat
@@ -22,6 +22,7 @@
    │  ・二重認証（パスシークレット + ボディ token/secret 定数時間照合）
    │  ・64KB 上限 / application/json 必須 / レート制限 (60 req/min)
    │  ・token / secret を即時剥離（SQLite 非保存）
+   │  ・ping 受信時は即 202 返却 -> GoogleChatMentionFetcher が REST API からメンション/DM を正確取得
    ▼
 [GoogleChatPendingQueue (メモリ上のみ・30 分 Sliding Window)]
    │  ・同一 conversationKey（space + thread）を集約（最大 20 件 / 最大待機 2 時間）
@@ -109,7 +110,23 @@ Google Workspace Studio はカスタム HTTP ヘッダーを設定できない�
   `https://<your-node>.<your-tailnet>.ts.net/webhooks/google-chat/<GOOGLE_CHAT_WEBHOOK_PATH_SECRET>`
 - **Method**: `POST`
 - **Content-Type**: `application/json`
-- **JSON Body テンプレート例**:
+- **JSON Body（推奨: 最小 Body / ping モード）**:
+
+本文変数をテンプレートへ埋め込むとメッセージ内の改行・引用符等で JSON が破損するリスクがあるため、**変数ゼロの固定 JSON** を推奨します（事前セットアップとしてセクション 6 の `pnpm run gchat:auth` を完了させておいてください）。
+
+```json
+{
+  "token": "<GOOGLE_CHAT_WEBHOOK_BODY_TOKEN>",
+  "mode": "ping"
+}
+```
+
+- `mode` を省略した `{ "token": "<GOOGLE_CHAT_WEBHOOK_BODY_TOKEN>" }` のみでも、OAuth トークン設定済み時は自動的に ping モードとして動作します（OAuth 未設定時は `mode: "ping"` で `503`、本文なし＋`mode` なしで `400` を返します）。
+- ping 受信時は即座に `202 Accepted` を返し、バックグラウンドで `GoogleChatMentionFetcher` がアクティブスペース（`lastActiveTime` 順・最大 `GOOGLE_CHAT_PING_MAX_SPACES` 件）から自分宛てメンション（`USER_MENTION` / `@all`）と DM を取得し、正確な `message.name` / `thread.name` 付きで 30 分待機キューへ投入します。
+
+- **JSON Body（後方互換: 本文付きテンプレート）**:
+
+`message` / `text` / `content` のいずれかが含まれる従来の JSON ペイロードも引き続きそのまま受理します（手動 `curl` テスト等に利用できます）。
 
 ```json
 {
@@ -128,7 +145,7 @@ Google Workspace Studio はカスタム HTTP ヘッダーを設定できない�
 ```
 
 > [!NOTE]
-> テンプレート変数が空文字になる場合でも、`sender` → `"Unknown"`、`spaceName` → `"Google Chat"`、`sentAt` → 受信時刻 ISO 文字列へ自動補完されます（ただし本文 `message` / `text` / `content` がすべて空の場合は `400` になります）。`messageUrl` は `https://chat.google.com/...` または `https://mail.google.com/...` のみ保持され、それ以外のスキーム・ドメインは破棄されます。
+> 本文付き互換モードでテンプレート変数が空文字になる場合、`sender` → `"Unknown"`、`spaceName` → `"Google Chat"`、`sentAt` → 受信時刻 ISO 文字列へ自動補完されます（OAuth 未設定かつ `message` / `text` / `content` がすべて空の場合は `400` になります）。`messageUrl` は `https://chat.google.com/...` または `https://mail.google.com/...` のみ保持され、それ以外のスキーム・ドメインは破棄されます。
 
 ---
 

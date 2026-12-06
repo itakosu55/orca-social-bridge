@@ -20,7 +20,7 @@ const DEFAULT_MAX_REACTION_CHECKS = 5;
 const DEFAULT_ANCHOR_SKEW_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 
-const SPACE_RESOURCE_PATTERN = /^spaces\/[A-Za-z0-9_-]+$/;
+export const SPACE_RESOURCE_PATTERN = /^spaces\/[A-Za-z0-9_-]+$/;
 const FULL_THREAD_PATTERN = /^spaces\/[A-Za-z0-9_-]+\/threads\/[A-Za-z0-9._-]+$/;
 const SHORT_THREAD_PREFIX_PATTERN = /^threads\/[A-Za-z0-9._-]+$/;
 const SAFE_SHORT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
@@ -86,7 +86,7 @@ class GoogleChatApiHttpError extends Error {
   }
 }
 
-function normalizeOwnerUserId(raw: string | null | undefined): string | null {
+export function normalizeOwnerUserId(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -95,13 +95,13 @@ function normalizeOwnerUserId(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
-function normalizeOwnerEmail(raw: string | null | undefined): string | null {
+export function normalizeOwnerEmail(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim().toLowerCase();
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function isOwnerPrincipal(
+export function isOwnerPrincipal(
   principal: { name?: unknown; email?: unknown } | undefined,
   ownerUserId: string | null,
   ownerEmail: string | null,

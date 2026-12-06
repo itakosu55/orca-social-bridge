@@ -53,6 +53,12 @@ export interface GoogleChatWebhookConfig {
   ownerUserId?: string;
   /** オーナーのメールアドレス上書き */
   ownerEmail?: string;
+  /** ping モード時の過去遡りウィンドウ（ms、既定 300,000 = 5 分） */
+  pingLookbackMs: number;
+  /** 1 回の ping で messages.list を照会するアクティブスペース数上限（既定 20） */
+  pingMaxSpaces: number;
+  /** ping モード時に @all / MENTION_ALL をメンション対象に含めるか（既定 true） */
+  includeMentionAll: boolean;
 }
 
 export interface BridgeDaemonConfig {
@@ -582,6 +588,16 @@ export function loadBridgeConfig(
   const googleChatOwnerEmail = hasEnvValue(merged.GOOGLE_CHAT_OWNER_EMAIL)
     ? merged.GOOGLE_CHAT_OWNER_EMAIL.trim()
     : undefined;
+  const googleChatPingLookbackMs = parseNonNegInt(
+    merged.GOOGLE_CHAT_PING_LOOKBACK_MS,
+    300_000,
+    'GOOGLE_CHAT_PING_LOOKBACK_MS',
+  );
+  const googleChatPingMaxSpaces = Math.max(
+    1,
+    parseNonNegInt(merged.GOOGLE_CHAT_PING_MAX_SPACES, 20, 'GOOGLE_CHAT_PING_MAX_SPACES'),
+  );
+  const googleChatIncludeMentionAll = parseBool(merged.GOOGLE_CHAT_INCLUDE_MENTION_ALL, true);
 
   return {
     host: '127.0.0.1',
@@ -650,6 +666,9 @@ export function loadBridgeConfig(
       ...(googleChatOAuthClientFile ? { oauthClientFile: googleChatOAuthClientFile } : {}),
       ...(googleChatOwnerUserId ? { ownerUserId: googleChatOwnerUserId } : {}),
       ...(googleChatOwnerEmail ? { ownerEmail: googleChatOwnerEmail } : {}),
+      pingLookbackMs: googleChatPingLookbackMs,
+      pingMaxSpaces: googleChatPingMaxSpaces,
+      includeMentionAll: googleChatIncludeMentionAll,
     },
   };
 }

@@ -17,7 +17,9 @@ import {
   type WebhookDeliverer,
 } from '@orca-social-bridge/orca-sink';
 import { ConfigError } from './config.js';
+import type { GoogleChatMentionFetcher } from './google-chat-mention-fetcher.js';
 import {
+  firstNonEmptyString,
   GoogleChatPendingQueue,
   normalizeGoogleChatPayload,
   type GoogleChatPendingQueueOptions,
@@ -134,6 +136,7 @@ export interface GoogleChatWebhookServerOptions {
   fetch?: typeof fetch;
   beforeDispatch?: GoogleChatPendingQueueOptions['beforeDispatch'];
   precheckEnabled?: boolean;
+  mentionFetcher?: GoogleChatMentionFetcher;
   onWebhookPayload?: (payload: GoogleChatOrcaWebhookPayload) => void;
 }
 
@@ -154,6 +157,11 @@ export interface GoogleChatWebhookServerStats {
   cancelledByOwnerReply: number;
   cancelledByOwnerReaction: number;
   precheckErrors: number;
+  pingEnabled: boolean;
+  pingRequests: number;
+  pingFetchedMessages: number;
+  pingEnqueuedMessages: number;
+  pingErrors: number;
 }
 
 export interface GoogleChatWebhookServerHandle {
@@ -162,6 +170,7 @@ export interface GoogleChatWebhookServerHandle {
   readonly logger: SafeLogger;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
+  whenIdle(): Promise<void>;
   getStats(): GoogleChatWebhookServerStats;
 }
 
@@ -335,6 +344,49 @@ export function createGoogleChatWebhookServer(
           }
         }
 
+        const hasText =
+          firstNonEmptyString(
+            [sanitizedRaw.message, sanitizedRaw.text, sanitizedRaw.content],
+            4000,
+          ) !== null;
+        const explicitMode =
+          typeof sanitizedRaw.mode === 'string'
+            ? sanitizedRaw.mode.trim().toLowerCase()
+            : undefined;
+        const isPingMode =
+          explicitMode === 'ping' || (!hasText && Boolean(opts.mentionFetcher));
+
+        if (isPingMode) {
+          if (!opts.mentionFetcher) {
+            sendJson(res, 503, { ok: false, error: 'google_chat_oauth_not_configured' });
+            return;
+          }
+          const spaceObj =
+            sanitizedRaw.space &&
+            typeof sanitizedRaw.space === 'object' &&
+            !Array.isArray(sanitizedRaw.space)
+              ? (sanitizedRaw.space as Record<string, unknown>)
+              : null;
+          const hintSpaceId =
+            firstNonEmptyString([sanitizedRaw.spaceId, spaceObj?.id], 200) ?? undefined;
+          const hintSpaceName =
+            firstNonEmptyString(
+              [sanitizedRaw.spaceName, spaceObj?.displayName, spaceObj?.name],
+              200,
+            ) ?? undefined;
+          const hint =
+            hintSpaceId || hintSpaceName
+              ? { spaceId: hintSpaceId, spaceName: hintSpaceName }
+              : undefined;
+          void opts.mentionFetcher.triggerPing(hint, (event) => queue.enqueue(event));
+          sendJson(res, 202, {
+            ok: true,
+            mode: 'ping',
+            accepted: true,
+          });
+          return;
+        }
+
         const normalized = normalizeGoogleChatPayload(sanitizedRaw, now);
         if (!normalized.ok) {
           sendJson(res, 400, { ok: false, error: normalized.error });
@@ -359,6 +411,12 @@ export function createGoogleChatWebhookServer(
 
   function getStats(): GoogleChatWebhookServerStats {
     const qStats = queue.getStats();
+    const pingStats = opts.mentionFetcher?.getStats() ?? {
+      pingRequests: 0,
+      pingFetchedMessages: 0,
+      pingEnqueuedMessages: 0,
+      pingErrors: 0,
+    };
     return {
       enabled: true,
       host,
@@ -376,7 +434,22 @@ export function createGoogleChatWebhookServer(
       cancelledByOwnerReply: qStats.cancelledByOwnerReply,
       cancelledByOwnerReaction: qStats.cancelledByOwnerReaction,
       precheckErrors: qStats.precheckErrors,
+      pingEnabled: Boolean(opts.mentionFetcher),
+      pingRequests: pingStats.pingRequests,
+      pingFetchedMessages: pingStats.pingFetchedMessages,
+      pingEnqueuedMessages: pingStats.pingEnqueuedMessages,
+      pingErrors: pingStats.pingErrors,
     };
+  }
+
+  async function whenIdle(): Promise<void> {
+    while (true) {
+      await opts.mentionFetcher?.whenIdle();
+      await queue.whenIdle();
+      if ((!opts.mentionFetcher || opts.mentionFetcher.isIdle()) && queue.isIdle()) {
+        break;
+      }
+    }
   }
 
   return {
@@ -408,7 +481,7 @@ export function createGoogleChatWebhookServer(
     },
     async stop() {
       queue.stop();
-      await queue.whenIdle();
+      await whenIdle();
       server.closeAllConnections?.();
       if (server.listening) {
         await new Promise<void>((resolveClose) => {
@@ -416,6 +489,7 @@ export function createGoogleChatWebhookServer(
         });
       }
     },
+    whenIdle,
     getStats,
   };
 }

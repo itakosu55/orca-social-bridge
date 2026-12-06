@@ -75,6 +75,7 @@ import {
 } from '@orca-social-bridge/orca-sink';
 import { AttachmentManager } from './attachment-manager.js';
 import type { BridgeDaemonConfig } from './config.js';
+import { GoogleChatMentionFetcher } from './google-chat-mention-fetcher.js';
 import { GoogleChatOAuthClient } from './google-chat-oauth.js';
 import type { GoogleChatPendingQueueOptions } from './google-chat-pending-queue.js';
 import { GoogleChatReplyChecker } from './google-chat-reply-checker.js';
@@ -165,7 +166,9 @@ export interface BridgeServerDeps {
   googleChatDeliver?: WebhookDeliverer<GoogleChatOrcaWebhookPayload>;
   googleChatFetch?: typeof fetch;
   googleChatPrecheckFetch?: typeof fetch;
+  googleChatPingFetch?: typeof fetch;
   googleChatBeforeDispatch?: GoogleChatPendingQueueOptions['beforeDispatch'];
+  googleChatMentionFetcher?: GoogleChatMentionFetcher;
   onGoogleChatWebhookPayload?: (payload: GoogleChatOrcaWebhookPayload) => void;
 }
 
@@ -314,17 +317,23 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     });
 
   const precheckFetch = deps.googleChatPrecheckFetch ?? deps.googleChatFetch;
+  const pingFetch = deps.googleChatPingFetch ?? precheckFetch;
+  const oauthTokenAvailable = gcConfig ? existsSync(gcConfig.oauthTokenFile) : false;
+  const sharedOAuthClient =
+    gcConfig?.enabled && (gcConfig.precheckEnabled || oauthTokenAvailable)
+      ? new GoogleChatOAuthClient({
+          tokenFilePath: gcConfig.oauthTokenFile,
+          fetch: precheckFetch,
+          clock: deps.clock,
+          logger,
+        })
+      : null;
+
   const googleChatPrecheckEnabled = Boolean(gcConfig?.precheckEnabled || deps.googleChatBeforeDispatch);
   let googleChatBeforeDispatch = deps.googleChatBeforeDispatch;
-  if (!googleChatBeforeDispatch && gcConfig?.enabled && gcConfig.precheckEnabled) {
-    const oauthClient = new GoogleChatOAuthClient({
-      tokenFilePath: gcConfig.oauthTokenFile,
-      fetch: precheckFetch,
-      clock: deps.clock,
-      logger,
-    });
+  if (!googleChatBeforeDispatch && gcConfig?.enabled && gcConfig.precheckEnabled && sharedOAuthClient) {
     const replyChecker = new GoogleChatReplyChecker({
-      oauthClient,
+      oauthClient: sharedOAuthClient,
       ownerUserId: gcConfig.ownerUserId,
       ownerEmail: gcConfig.ownerEmail,
       fetch: precheckFetch,
@@ -333,6 +342,22 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     });
     googleChatBeforeDispatch = (payload) => replyChecker.check(payload);
   }
+
+  const googleChatMentionFetcher =
+    deps.googleChatMentionFetcher ??
+    (gcConfig?.enabled && sharedOAuthClient && oauthTokenAvailable
+      ? new GoogleChatMentionFetcher({
+          oauthClient: sharedOAuthClient,
+          ownerUserId: gcConfig.ownerUserId,
+          ownerEmail: gcConfig.ownerEmail,
+          lookbackMs: gcConfig.pingLookbackMs,
+          maxSpaces: gcConfig.pingMaxSpaces,
+          includeMentionAll: gcConfig.includeMentionAll,
+          fetch: pingFetch,
+          clock: deps.clock,
+          logger,
+        })
+      : undefined);
 
   const googleChatWebhook = gcConfig?.enabled
     ? createGoogleChatWebhookServer({
@@ -352,6 +377,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         fetch: deps.googleChatFetch,
         precheckEnabled: googleChatPrecheckEnabled,
         beforeDispatch: googleChatBeforeDispatch,
+        mentionFetcher: googleChatMentionFetcher,
         onWebhookPayload: deps.onGoogleChatWebhookPayload,
       })
     : null;
@@ -1169,6 +1195,11 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             cancelledByOwnerReply: 0,
             cancelledByOwnerReaction: 0,
             precheckErrors: 0,
+            pingEnabled: false,
+            pingRequests: 0,
+            pingFetchedMessages: 0,
+            pingEnqueuedMessages: 0,
+            pingErrors: 0,
           },
     };
   }

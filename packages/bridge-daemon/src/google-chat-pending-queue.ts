@@ -42,7 +42,7 @@ export interface NormalizedGoogleChatEvent {
   scope: string;
 }
 
-function firstNonEmptyString(candidates: readonly unknown[], maxLength = 500): string | null {
+export function firstNonEmptyString(candidates: readonly unknown[], maxLength = 500): string | null {
   for (const val of candidates) {
     if (typeof val !== 'string') continue;
     const trimmed = val.trim();
@@ -346,6 +346,10 @@ export class GoogleChatPendingQueue {
       this.clock.clearTimeout(this.timer);
       this.timer = undefined;
     }
+  }
+
+  isIdle(): boolean {
+    return this.inFlight.size === 0;
   }
 
   async whenIdle(): Promise<void> {
