@@ -270,6 +270,12 @@ interface PendingGoogleChatEntry {
   messages: GoogleChatOrcaWebhookMessageItem[];
 }
 
+export type GoogleChatPrecheckReason = 'owner_reply' | 'owner_reaction';
+
+export type PrecheckDecision =
+  | { action: 'cancel'; reason: GoogleChatPrecheckReason }
+  | { action: 'dispatch'; reason?: string };
+
 export interface GoogleChatPendingQueueOptions {
   debounceMs?: number;
   maxWaitMs?: number;
@@ -278,6 +284,9 @@ export interface GoogleChatPendingQueueOptions {
   dedupeMaxEntries?: number;
   clock?: Clock;
   logger?: SafeLogger;
+  beforeDispatch?: (
+    payload: GoogleChatOrcaWebhookPayload,
+  ) => Promise<PrecheckDecision> | PrecheckDecision;
   onDispatch: (payload: GoogleChatOrcaWebhookPayload) => Promise<void> | void;
 }
 
@@ -293,6 +302,7 @@ export class GoogleChatPendingQueue {
   private readonly dedupeMaxEntries: number;
   private readonly clock: Clock;
   private readonly logger?: SafeLogger;
+  private readonly beforeDispatch?: GoogleChatPendingQueueOptions['beforeDispatch'];
   private readonly onDispatch: GoogleChatPendingQueueOptions['onDispatch'];
 
   private readonly pending = new Map<string, PendingGoogleChatEntry>();
@@ -306,6 +316,9 @@ export class GoogleChatPendingQueue {
     deduplicated: 0,
     dispatchedBatches: 0,
     dispatchErrors: 0,
+    cancelledByOwnerReply: 0,
+    cancelledByOwnerReaction: 0,
+    precheckErrors: 0,
   };
 
   constructor(opts: GoogleChatPendingQueueOptions) {
@@ -316,6 +329,7 @@ export class GoogleChatPendingQueue {
     this.dedupeMaxEntries = Math.max(10, opts.dedupeMaxEntries ?? DEFAULT_DEDUPE_MAX_ENTRIES);
     this.clock = opts.clock ?? systemClock;
     this.logger = opts.logger;
+    this.beforeDispatch = opts.beforeDispatch;
     this.onDispatch = opts.onDispatch;
   }
 
@@ -508,8 +522,34 @@ export class GoogleChatPendingQueue {
   }
 
   private dispatch(payload: GoogleChatOrcaWebhookPayload): void {
-    this.stats.dispatchedBatches += 1;
     const task = (async () => {
+      if (this.beforeDispatch) {
+        try {
+          const decision = await this.beforeDispatch(payload);
+          if (decision.action === 'cancel') {
+            if (decision.reason === 'owner_reply') {
+              this.stats.cancelledByOwnerReply += 1;
+            } else {
+              this.stats.cancelledByOwnerReaction += 1;
+            }
+            this.logger?.info(
+              `Google Chat オーナー対応済み (${decision.reason}) を検知し Orca Webhook 配送をキャンセルしました (conv=${payload.conversationKey})`,
+            );
+            return;
+          }
+          if (decision.reason === 'precheck_error') {
+            this.stats.precheckErrors += 1;
+          }
+        } catch (err) {
+          this.stats.precheckErrors += 1;
+          this.logger?.warn(
+            `Google Chat 事前確認で例外が発生したためフェイルオープンで配送を継続します (conv=${payload.conversationKey})`,
+            err,
+          );
+        }
+      }
+
+      this.stats.dispatchedBatches += 1;
       try {
         await this.onDispatch(payload);
       } catch (err) {

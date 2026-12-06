@@ -11,7 +11,9 @@ export * from './config.js';
 export * from './server.js';
 export * from './cli-spaces.js';
 export * from './attachment-manager.js';
+export * from './google-chat-oauth.js';
 export * from './google-chat-pending-queue.js';
+export * from './google-chat-reply-checker.js';
 export * from './google-chat-webhook-server.js';
 
 async function main(): Promise<void> {
@@ -45,7 +47,7 @@ async function main(): Promise<void> {
     const gcUrl = config.googleChatWebhook.orcaWebhookUrl ?? config.orcaWebhookUrl;
     const gcSecret = config.googleChatWebhook.orcaWebhookSecret ?? config.orcaWebhookSecret;
     handle.logger.info(
-      `Google Chat 外部 Webhook リスナーを起動しました (http://${gcDisplayHost}:${gcStats.port}, dryRun=${config.dryRun || !gcUrl}, webhookSigned=${gcSecret.length > 0}, bodyTokenConfigured=${Boolean(config.googleChatWebhook.bodyToken)}, debounceMs=${config.googleChatWebhook.debounceMs}, maxWaitMs=${config.googleChatWebhook.maxWaitMs})`,
+      `Google Chat 外部 Webhook リスナーを起動しました (http://${gcDisplayHost}:${gcStats.port}, dryRun=${config.dryRun || !gcUrl}, webhookSigned=${gcSecret.length > 0}, bodyTokenConfigured=${Boolean(config.googleChatWebhook.bodyToken)}, precheckEnabled=${gcStats.precheckEnabled}, debounceMs=${config.googleChatWebhook.debounceMs}, maxWaitMs=${config.googleChatWebhook.maxWaitMs})`,
     );
   }
 

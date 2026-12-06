@@ -20,6 +20,7 @@ import { ConfigError } from './config.js';
 import {
   GoogleChatPendingQueue,
   normalizeGoogleChatPayload,
+  type GoogleChatPendingQueueOptions,
 } from './google-chat-pending-queue.js';
 
 const WEBHOOK_PATH_PREFIX = '/webhooks/google-chat/';
@@ -131,6 +132,8 @@ export interface GoogleChatWebhookServerOptions {
   logger?: SafeLogger;
   deliver?: WebhookDeliverer<GoogleChatOrcaWebhookPayload>;
   fetch?: typeof fetch;
+  beforeDispatch?: GoogleChatPendingQueueOptions['beforeDispatch'];
+  precheckEnabled?: boolean;
   onWebhookPayload?: (payload: GoogleChatOrcaWebhookPayload) => void;
 }
 
@@ -147,6 +150,10 @@ export interface GoogleChatWebhookServerStats {
   failed: number;
   rateLimited: number;
   authRejected: number;
+  precheckEnabled: boolean;
+  cancelledByOwnerReply: number;
+  cancelledByOwnerReaction: number;
+  precheckErrors: number;
 }
 
 export interface GoogleChatWebhookServerHandle {
@@ -224,6 +231,7 @@ export function createGoogleChatWebhookServer(
     dedupeTtlMs: opts.dedupeTtlMs,
     clock,
     logger,
+    beforeDispatch: opts.beforeDispatch,
     onDispatch: async (payload) => {
       opts.onWebhookPayload?.(payload);
       const result = await deliver(payload);
@@ -364,6 +372,10 @@ export function createGoogleChatWebhookServer(
       failed,
       rateLimited,
       authRejected,
+      precheckEnabled: Boolean(opts.precheckEnabled ?? opts.beforeDispatch),
+      cancelledByOwnerReply: qStats.cancelledByOwnerReply,
+      cancelledByOwnerReaction: qStats.cancelledByOwnerReaction,
+      precheckErrors: qStats.precheckErrors,
     };
   }
 

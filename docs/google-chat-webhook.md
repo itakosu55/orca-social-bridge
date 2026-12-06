@@ -26,11 +26,16 @@
 [GoogleChatPendingQueue (メモリ上のみ・30 分 Sliding Window)]
    │  ・同一 conversationKey（space + thread）を集約（最大 20 件 / 最大待機 2 時間）
    ▼
+[GoogleChatReplyChecker (30 分後の事前返信・リアクション確認)]
+   │  ・bridge-daemon 専用 OAuth トークン (data/google-chat-oauth.json) で Google Chat REST API 照会
+   │  ・オーナー返信あり / バッチ内メッセージへのオーナーリアクションあり -> キャンセル（Bot 未起動！）
+   │  ・API 障害 / トークン未配置 / スペース未解決 -> 警告ログのみ出してフェイルオープン配送
+   ▼
 [OrcaWebhookClient (Standard Webhooks 署名 + 指数バックオフリトライ)]
    │  HTTPS POST (GOOGLE_CHAT_ORCA_WEBHOOK_URL または ORCA_WEBHOOK_URL)
    ▼
 [Orca Automation: Inbox Router (webhook.call, where="body.platform = google_chat")]
-   └─ 公式 Google Chat MCP (chatmcp.googleapis.com/mcp/v1self) で返信済み確認・前後文脈取得
+   └─ 未対応案件のみ起動し、公式 Google Chat MCP (chatmcp.googleapis.com/mcp/v1self) で前後文脈取得
 ```
 
 ---
@@ -156,4 +161,48 @@ curl -i http://127.0.0.1:48732/health
 curl -i -X POST "http://127.0.0.1:48732/webhooks/google-chat/${GOOGLE_CHAT_WEBHOOK_PATH_SECRET}" \
   -H "Content-Type: application/json" \
   -d '{"token":"wrong","message":"test"}'
+```
+
+---
+
+## 6. 30 分後事前返信・リアクション確認（Bot 未起動キャンセル）
+
+30 分の Sliding Window 待機後、Orca Webhook を呼び出す直前にオーナー個人の読み取り専用 OAuth トークンで Google Chat REST API を照会し、すでにオーナー本人が返信またはリアクション済みであれば **Orca Webhook を送信せずにキャンセル（Bot 未起動）** できます。
+
+### 仕組みと安全性
+
+1. **専用 OAuth トークン管理（Antigravity MCP と完全分離）**:
+   - `~/.gemini/antigravity-cli/mcp_oauth_tokens.json` には一切アクセスしません。
+   - `bridge-daemon` 専用の読み取り専用トークンを `data/google-chat-oauth.json`（パーミッション `0600`、`.gitignore` 対象）に保存し、期限切れ 60 秒前に自動リフレッシュします。
+2. **SQLite 非保存・シークレット非漏洩**:
+   - Google Chat のメッセージ・履歴・スペース一覧は SQLite や `pending.json` に一切保存しません（スペース解決キャッシュもメモリ上 10 分のみ）。
+   - `client_secret` / `access_token` / `refresh_token` およびメッセージ本文はログや `/v1/health` ステータス API に出力しません。
+3. **判定ルールとフェイルオープン**:
+   - バッチ内最新メッセージ時刻（`anchorMs`）より **後** のオーナー返信（`spaces.messages.list`、同一スレッド限定）があれば `owner_reply` でキャンセルします。そのため「メンション 1 → オーナー返信 → 追加メンション 2」のケースはキャンセルせず配送します。
+   - バッチ内メッセージ（直近最大 5 件）へのオーナーリアクション（`spaces.messages.reactions.list`）があれば `owner_reaction` でキャンセルします。
+   - 他人・Bot の返信や別スレッドへの返信ではキャンセルしません。
+   - API エラー・トークン失効・ネットワーク障害・スペース ID 解決不能時は警告ログのみ出し、取りこぼし防止のため従来通り Orca Webhook へ配送します（フェイルオープン）。
+
+### セットアップ手順（デスクトップアプリ用 OAuth クライアント）
+
+1. Google Cloud Console で **デスクトップ アプリ（Desktop app）** 用の OAuth 2.0 クライアントを作成し、JSON（`client_secret_*.json`）をダウンロードします。
+2. 以下のコマンドでビルドおよび初期 OAuth 認可を実行します（PKCE + `127.0.0.1` 一時コールバック）：
+
+```bash
+pnpm run build
+pnpm run gchat:auth -- --client-file /path/to/client_secret.json
+```
+
+3. 表示された認可 URL をブラウザで開き、オーナーの Google アカウントで承認すると、`./data/google-chat-oauth.json`（`0600`）へトークンと `ownerUserId` / `ownerEmail` が保存されます。
+4. デフォルトでは `GOOGLE_CHAT_OAUTH_TOKEN_FILE`（`./data/google-chat-oauth.json`）が存在すれば事前確認が自動有効化されます。必要に応じて `.env` で調整できます：
+
+```env
+# auto（未設定時と同じ: トークンファイルが存在すれば有効）/ true / false
+GOOGLE_CHAT_PRECHECK_ENABLED=auto
+GOOGLE_CHAT_OAUTH_TOKEN_FILE=./data/google-chat-oauth.json
+# gchat:auth 用のクライアント JSON パスを .env に控えておく場合（任意）
+# GOOGLE_CHAT_OAUTH_CLIENT_FILE=/path/to/client_secret.json
+# オーナー本人判定を上書きしたい場合のみ設定（通常は不要）
+# GOOGLE_CHAT_OWNER_USER_ID=users/123456789012345678901
+# GOOGLE_CHAT_OWNER_EMAIL=owner@example.com
 ```

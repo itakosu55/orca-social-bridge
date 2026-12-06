@@ -43,6 +43,16 @@ export interface GoogleChatWebhookConfig {
   orcaWebhookUrl?: string;
   /** Google Chat 専用 Orca Webhook 署名シークレット（未設定時は ORCA_WEBHOOK_SECRET にフォールバック） */
   orcaWebhookSecret?: string;
+  /** 30 分後事前返信・リアクション確認の有効/無効（未設定・auto時はトークンファイル存在で自動判定） */
+  precheckEnabled: boolean;
+  /** Google Chat 読み取り専用 OAuth トークンファイルパス */
+  oauthTokenFile: string;
+  /** gchat:auth CLI 用デスクトップアプリ OAuth クライアント JSON パス */
+  oauthClientFile?: string;
+  /** オーナーの Google Chat User ID 上書き（例: users/123...） */
+  ownerUserId?: string;
+  /** オーナーのメールアドレス上書き */
+  ownerEmail?: string;
 }
 
 export interface BridgeDaemonConfig {
@@ -147,6 +157,12 @@ function parseBool(value: string | undefined, defaultValue: boolean): boolean {
   if (['1', 'true', 'yes', 'on'].includes(lower)) return true;
   if (['0', 'false', 'no', 'off'].includes(lower)) return false;
   throw new ConfigError(`真偽値として解釈できません: ${value}`);
+}
+
+function parseAutoBool(value: string | undefined, autoValue: boolean): boolean {
+  if (value === undefined || value.trim() === '') return autoValue;
+  if (value.trim().toLowerCase() === 'auto') return autoValue;
+  return parseBool(value, autoValue);
 }
 
 function parseNonNegInt(value: string | undefined, defaultValue: number, name: string): number {
@@ -548,6 +564,25 @@ export function loadBridgeConfig(
   }
   const googleChatOrcaWebhookSecret = rawGoogleChatOrcaSecret || orcaWebhookSecret || undefined;
 
+  const rawGoogleChatTokenFile = (merged.GOOGLE_CHAT_OAUTH_TOKEN_FILE ?? './data/google-chat-oauth.json').trim();
+  const googleChatOAuthTokenFile = resolve(
+    cwd,
+    rawGoogleChatTokenFile || './data/google-chat-oauth.json',
+  );
+  const googleChatPrecheckEnabled = parseAutoBool(
+    merged.GOOGLE_CHAT_PRECHECK_ENABLED,
+    existsSync(googleChatOAuthTokenFile),
+  );
+  const googleChatOAuthClientFile = hasEnvValue(merged.GOOGLE_CHAT_OAUTH_CLIENT_FILE)
+    ? resolve(cwd, merged.GOOGLE_CHAT_OAUTH_CLIENT_FILE.trim())
+    : undefined;
+  const googleChatOwnerUserId = hasEnvValue(merged.GOOGLE_CHAT_OWNER_USER_ID)
+    ? merged.GOOGLE_CHAT_OWNER_USER_ID.trim()
+    : undefined;
+  const googleChatOwnerEmail = hasEnvValue(merged.GOOGLE_CHAT_OWNER_EMAIL)
+    ? merged.GOOGLE_CHAT_OWNER_EMAIL.trim()
+    : undefined;
+
   return {
     host: '127.0.0.1',
     port,
@@ -610,6 +645,11 @@ export function loadBridgeConfig(
       maxWaitMs: googleChatMaxWaitMs,
       ...(googleChatOrcaWebhookUrl ? { orcaWebhookUrl: googleChatOrcaWebhookUrl } : {}),
       ...(googleChatOrcaWebhookSecret ? { orcaWebhookSecret: googleChatOrcaWebhookSecret } : {}),
+      precheckEnabled: googleChatPrecheckEnabled,
+      oauthTokenFile: googleChatOAuthTokenFile,
+      ...(googleChatOAuthClientFile ? { oauthClientFile: googleChatOAuthClientFile } : {}),
+      ...(googleChatOwnerUserId ? { ownerUserId: googleChatOwnerUserId } : {}),
+      ...(googleChatOwnerEmail ? { ownerEmail: googleChatOwnerEmail } : {}),
     },
   };
 }

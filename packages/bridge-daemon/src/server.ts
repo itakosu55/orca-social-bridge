@@ -75,6 +75,9 @@ import {
 } from '@orca-social-bridge/orca-sink';
 import { AttachmentManager } from './attachment-manager.js';
 import type { BridgeDaemonConfig } from './config.js';
+import { GoogleChatOAuthClient } from './google-chat-oauth.js';
+import type { GoogleChatPendingQueueOptions } from './google-chat-pending-queue.js';
+import { GoogleChatReplyChecker } from './google-chat-reply-checker.js';
 import {
   createGoogleChatWebhookServer,
   type GoogleChatWebhookServerHandle,
@@ -161,6 +164,8 @@ export interface BridgeServerDeps {
   onWebhookPayload?: (payload: OrcaWebhookPayload) => void;
   googleChatDeliver?: WebhookDeliverer<GoogleChatOrcaWebhookPayload>;
   googleChatFetch?: typeof fetch;
+  googleChatPrecheckFetch?: typeof fetch;
+  googleChatBeforeDispatch?: GoogleChatPendingQueueOptions['beforeDispatch'];
   onGoogleChatWebhookPayload?: (payload: GoogleChatOrcaWebhookPayload) => void;
 }
 
@@ -308,6 +313,27 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       logger,
     });
 
+  const precheckFetch = deps.googleChatPrecheckFetch ?? deps.googleChatFetch;
+  const googleChatPrecheckEnabled = Boolean(gcConfig?.precheckEnabled || deps.googleChatBeforeDispatch);
+  let googleChatBeforeDispatch = deps.googleChatBeforeDispatch;
+  if (!googleChatBeforeDispatch && gcConfig?.enabled && gcConfig.precheckEnabled) {
+    const oauthClient = new GoogleChatOAuthClient({
+      tokenFilePath: gcConfig.oauthTokenFile,
+      fetch: precheckFetch,
+      clock: deps.clock,
+      logger,
+    });
+    const replyChecker = new GoogleChatReplyChecker({
+      oauthClient,
+      ownerUserId: gcConfig.ownerUserId,
+      ownerEmail: gcConfig.ownerEmail,
+      fetch: precheckFetch,
+      clock: deps.clock,
+      logger,
+    });
+    googleChatBeforeDispatch = (payload) => replyChecker.check(payload);
+  }
+
   const googleChatWebhook = gcConfig?.enabled
     ? createGoogleChatWebhookServer({
         host: gcConfig.host,
@@ -324,6 +350,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         logger,
         deliver: deps.googleChatDeliver,
         fetch: deps.googleChatFetch,
+        precheckEnabled: googleChatPrecheckEnabled,
+        beforeDispatch: googleChatBeforeDispatch,
         onWebhookPayload: deps.onGoogleChatWebhookPayload,
       })
     : null;
@@ -1137,6 +1165,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             host: gcConfig?.host ?? '127.0.0.1',
             port: gcConfig?.port ?? 48732,
             pendingCount: 0,
+            precheckEnabled: Boolean(gcConfig?.precheckEnabled),
+            cancelledByOwnerReply: 0,
+            cancelledByOwnerReaction: 0,
+            precheckErrors: 0,
           },
     };
   }
