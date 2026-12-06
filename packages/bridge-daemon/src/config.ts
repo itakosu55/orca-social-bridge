@@ -61,6 +61,34 @@ export interface GoogleChatWebhookConfig {
   includeMentionAll: boolean;
 }
 
+export interface GoogleChatPollerConfig {
+  enabled: boolean;
+  /** ポーリング間隔（ms、既定 180,000 = 3 分、最小安全下限 10,000） */
+  intervalMs: number;
+  /** 過去どこまでのアクティブスペース・メッセージを走査するか（ms、既定 7,200,000 = 2 時間） */
+  windowMs: number;
+  /** 1 回のポーリングで走査するアクティブスペース数上限（既定 20） */
+  maxSpaces: number;
+  /** 処理済みメッセージ ID カーソル保存先 JSON ファイルパス */
+  stateFile: string;
+  /** Sliding Window 未返信待機時間（ms、既定 1,800,000 = 30 分） */
+  debounceMs: number;
+  /** 連続メンション時の最大待機上限（ms、既定 7,200,000 = 2 時間） */
+  maxWaitMs: number;
+  /** @all / MENTION_ALL をメンション対象に含めるか（既定 true） */
+  includeMentionAll: boolean;
+  /** Google Chat 読み取り専用 OAuth トークンファイルパス */
+  oauthTokenFile: string;
+  /** オーナーの Google Chat User ID 上書き（例: users/123...） */
+  ownerUserId?: string;
+  /** オーナーのメールアドレス上書き */
+  ownerEmail?: string;
+  /** Google Chat 専用 Orca Webhook URL（未設定時は ORCA_WEBHOOK_URL にフォールバック） */
+  orcaWebhookUrl?: string;
+  /** Google Chat 専用 Orca Webhook 署名シークレット（未設定時は ORCA_WEBHOOK_SECRET にフォールバック） */
+  orcaWebhookSecret?: string;
+}
+
 export interface BridgeDaemonConfig {
   /** セキュリティ上 127.0.0.1 に固定 */
   host: '127.0.0.1';
@@ -123,6 +151,8 @@ export interface BridgeDaemonConfig {
   attachmentMaxTotalBytes: number;
   /** Google Chat 外部 Webhook 受信＆未返信待機設定（既定 OFF） */
   googleChatWebhook?: GoogleChatWebhookConfig;
+  /** Google Chat REST API 定期ポーリング設定（既定 OFF） */
+  googleChatPoller?: GoogleChatPollerConfig;
 }
 
 /**
@@ -599,6 +629,29 @@ export function loadBridgeConfig(
   );
   const googleChatIncludeMentionAll = parseBool(merged.GOOGLE_CHAT_INCLUDE_MENTION_ALL, true);
 
+  // Google Chat REST API 定期ポーリング設定（既定 OFF・外部 Webhook ポート不要）
+  const googleChatPollEnabled = parseBool(merged.GOOGLE_CHAT_POLL_ENABLED, false);
+  const googleChatPollIntervalMs = Math.max(
+    10_000,
+    parseNonNegInt(merged.GOOGLE_CHAT_POLL_INTERVAL_MS, 180_000, 'GOOGLE_CHAT_POLL_INTERVAL_MS'),
+  );
+  const googleChatPollWindowMs = parseNonNegInt(
+    merged.GOOGLE_CHAT_POLL_WINDOW_MS,
+    7_200_000,
+    'GOOGLE_CHAT_POLL_WINDOW_MS',
+  );
+  const googleChatPollMaxSpaces = Math.max(
+    1,
+    parseNonNegInt(merged.GOOGLE_CHAT_POLL_MAX_SPACES, 20, 'GOOGLE_CHAT_POLL_MAX_SPACES'),
+  );
+  const rawPollerStateFile = (
+    merged.GOOGLE_CHAT_POLLER_STATE_FILE ?? './data/google-chat-poller-state.json'
+  ).trim();
+  const googleChatPollerStateFile = resolve(
+    cwd,
+    rawPollerStateFile || './data/google-chat-poller-state.json',
+  );
+
   return {
     host: '127.0.0.1',
     port,
@@ -669,6 +722,21 @@ export function loadBridgeConfig(
       pingLookbackMs: googleChatPingLookbackMs,
       pingMaxSpaces: googleChatPingMaxSpaces,
       includeMentionAll: googleChatIncludeMentionAll,
+    },
+    googleChatPoller: {
+      enabled: googleChatPollEnabled,
+      intervalMs: googleChatPollIntervalMs,
+      windowMs: googleChatPollWindowMs,
+      maxSpaces: googleChatPollMaxSpaces,
+      stateFile: googleChatPollerStateFile,
+      debounceMs: googleChatDebounceMs,
+      maxWaitMs: googleChatMaxWaitMs,
+      includeMentionAll: googleChatIncludeMentionAll,
+      oauthTokenFile: googleChatOAuthTokenFile,
+      ...(googleChatOwnerUserId ? { ownerUserId: googleChatOwnerUserId } : {}),
+      ...(googleChatOwnerEmail ? { ownerEmail: googleChatOwnerEmail } : {}),
+      ...(googleChatOrcaWebhookUrl ? { orcaWebhookUrl: googleChatOrcaWebhookUrl } : {}),
+      ...(googleChatOrcaWebhookSecret ? { orcaWebhookSecret: googleChatOrcaWebhookSecret } : {}),
     },
   };
 }

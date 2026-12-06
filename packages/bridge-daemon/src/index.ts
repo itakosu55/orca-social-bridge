@@ -14,6 +14,7 @@ export * from './attachment-manager.js';
 export * from './google-chat-mention-fetcher.js';
 export * from './google-chat-oauth.js';
 export * from './google-chat-pending-queue.js';
+export * from './google-chat-poller.js';
 export * from './google-chat-reply-checker.js';
 export * from './google-chat-webhook-server.js';
 
@@ -49,6 +50,15 @@ async function main(): Promise<void> {
     const gcSecret = config.googleChatWebhook.orcaWebhookSecret ?? config.orcaWebhookSecret;
     handle.logger.info(
       `Google Chat 外部 Webhook リスナーを起動しました (http://${gcDisplayHost}:${gcStats.port}, dryRun=${config.dryRun || !gcUrl}, webhookSigned=${gcSecret.length > 0}, bodyTokenConfigured=${Boolean(config.googleChatWebhook.bodyToken)}, precheckEnabled=${gcStats.precheckEnabled}, pingEnabled=${gcStats.pingEnabled}, debounceMs=${config.googleChatWebhook.debounceMs}, maxWaitMs=${config.googleChatWebhook.maxWaitMs})`,
+    );
+  }
+
+  if (handle.googleChatPoller && config.googleChatPoller?.enabled) {
+    const gpStats = handle.googleChatPoller.getStats();
+    const gpUrl = config.googleChatPoller.orcaWebhookUrl ?? config.orcaWebhookUrl;
+    const gpSecret = config.googleChatPoller.orcaWebhookSecret ?? config.orcaWebhookSecret;
+    handle.logger.info(
+      `Google Chat 定期ポーラーを起動しました (intervalMs=${gpStats.intervalMs}, windowMs=${gpStats.windowMs}, debounceMs=${gpStats.debounceMs}, maxWaitMs=${config.googleChatPoller.maxWaitMs}, maxSpaces=${config.googleChatPoller.maxSpaces}, dryRun=${config.dryRun || !gpUrl}, webhookSigned=${gpSecret.length > 0})`,
     );
   }
 

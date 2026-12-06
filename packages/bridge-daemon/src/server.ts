@@ -78,6 +78,7 @@ import type { BridgeDaemonConfig } from './config.js';
 import { GoogleChatMentionFetcher } from './google-chat-mention-fetcher.js';
 import { GoogleChatOAuthClient } from './google-chat-oauth.js';
 import type { GoogleChatPendingQueueOptions } from './google-chat-pending-queue.js';
+import { GoogleChatPoller } from './google-chat-poller.js';
 import { GoogleChatReplyChecker } from './google-chat-reply-checker.js';
 import {
   createGoogleChatWebhookServer,
@@ -167,6 +168,7 @@ export interface BridgeServerDeps {
   googleChatFetch?: typeof fetch;
   googleChatPrecheckFetch?: typeof fetch;
   googleChatPingFetch?: typeof fetch;
+  googleChatPollerFetch?: typeof fetch;
   googleChatBeforeDispatch?: GoogleChatPendingQueueOptions['beforeDispatch'];
   googleChatMentionFetcher?: GoogleChatMentionFetcher;
   onGoogleChatWebhookPayload?: (payload: GoogleChatOrcaWebhookPayload) => void;
@@ -197,6 +199,7 @@ export interface BridgeServerHandle {
   readonly tracker: PendingTracker;
   readonly attachmentManager: AttachmentManager;
   readonly googleChatWebhook: GoogleChatWebhookServerHandle | null;
+  readonly googleChatPoller: GoogleChatPoller | null;
   readonly logger: SafeLogger;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
@@ -211,12 +214,15 @@ export interface BridgeServerHandle {
 export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const { config } = deps;
   const gcConfig = config.googleChatWebhook;
+  const gcPollerConfig = config.googleChatPoller;
   const secretRedactions = [
     ...extractSecretValuesForRedaction(config.orcaWebhookSecret),
     ...(gcConfig?.pathSecret ? [gcConfig.pathSecret] : []),
     ...(gcConfig?.bodyToken ? [gcConfig.bodyToken] : []),
     ...(gcConfig?.orcaWebhookUrl ? [gcConfig.orcaWebhookUrl] : []),
     ...extractSecretValuesForRedaction(gcConfig?.orcaWebhookSecret),
+    ...(gcPollerConfig?.orcaWebhookUrl ? [gcPollerConfig.orcaWebhookUrl] : []),
+    ...extractSecretValuesForRedaction(gcPollerConfig?.orcaWebhookSecret),
   ];
   const logger =
     deps.logger ??
@@ -318,6 +324,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
 
   const precheckFetch = deps.googleChatPrecheckFetch ?? deps.googleChatFetch;
   const pingFetch = deps.googleChatPingFetch ?? precheckFetch;
+  const pollerFetch = deps.googleChatPollerFetch ?? pingFetch;
   const oauthTokenAvailable = gcConfig ? existsSync(gcConfig.oauthTokenFile) : false;
   const sharedOAuthClient =
     gcConfig?.enabled && (gcConfig.precheckEnabled || oauthTokenAvailable)
@@ -326,6 +333,45 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           fetch: precheckFetch,
           clock: deps.clock,
           logger,
+        })
+      : null;
+
+  const pollerOAuthClient = gcPollerConfig?.enabled
+    ? sharedOAuthClient &&
+      gcConfig?.oauthTokenFile === gcPollerConfig.oauthTokenFile &&
+      pollerFetch === precheckFetch
+      ? sharedOAuthClient
+      : new GoogleChatOAuthClient({
+          tokenFilePath: gcPollerConfig.oauthTokenFile,
+          fetch: pollerFetch,
+          clock: deps.clock,
+          logger,
+        })
+    : null;
+
+  const googleChatPoller =
+    gcPollerConfig?.enabled && pollerOAuthClient
+      ? new GoogleChatPoller({
+          oauthClient: pollerOAuthClient,
+          deliver: deps.googleChatDeliver,
+          orcaWebhookUrl: gcPollerConfig.orcaWebhookUrl ?? config.orcaWebhookUrl,
+          orcaWebhookSecret: gcPollerConfig.orcaWebhookSecret ?? config.orcaWebhookSecret,
+          dryRun: config.dryRun,
+          webhookMaxAttempts: config.webhookMaxAttempts,
+          pollIntervalMs: gcPollerConfig.intervalMs,
+          pollWindowMs: gcPollerConfig.windowMs,
+          pollMaxSpaces: gcPollerConfig.maxSpaces,
+          debounceMs: gcPollerConfig.debounceMs,
+          maxWaitMs: gcPollerConfig.maxWaitMs,
+          includeMentionAll: gcPollerConfig.includeMentionAll,
+          ownerUserId: gcPollerConfig.ownerUserId,
+          ownerEmail: gcPollerConfig.ownerEmail,
+          stateFilePath: gcPollerConfig.stateFile,
+          fetch: pollerFetch,
+          webhookFetch: deps.googleChatFetch ?? globalThis.fetch,
+          clock: deps.clock,
+          logger,
+          onWebhookPayload: deps.onGoogleChatWebhookPayload,
         })
       : null;
 
@@ -1201,6 +1247,21 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             pingEnqueuedMessages: 0,
             pingErrors: 0,
           },
+      googleChatPoller: googleChatPoller
+        ? googleChatPoller.getStats()
+        : {
+            enabled: false,
+            intervalMs: gcPollerConfig?.intervalMs ?? 180_000,
+            debounceMs: gcPollerConfig?.debounceMs ?? 1_800_000,
+            windowMs: gcPollerConfig?.windowMs ?? 7_200_000,
+            pollCycles: 0,
+            activeSpacesScanned: 0,
+            dispatchedBatches: 0,
+            skippedByOwnerReply: 0,
+            skippedByOwnerReaction: 0,
+            errors: 0,
+            lastPollAt: null,
+          },
     };
   }
 
@@ -1665,6 +1726,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     tracker,
     attachmentManager,
     googleChatWebhook,
+    googleChatPoller,
     logger,
     async start() {
       attachmentManager.start();
@@ -1680,7 +1742,18 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         if (googleChatWebhook) {
           await googleChatWebhook.start();
         }
+        if (googleChatPoller) {
+          if (gcPollerConfig && !existsSync(gcPollerConfig.oauthTokenFile)) {
+            logger.warn(
+              `GOOGLE_CHAT_POLL_ENABLED=true ですが OAuth トークンファイルが見つかりません (${gcPollerConfig.oauthTokenFile})。先に pnpm run gchat:auth を実行してください。`,
+            );
+          }
+          googleChatPoller.start();
+        }
       } catch (err) {
+        if (googleChatPoller) {
+          await googleChatPoller.stop();
+        }
         if (googleChatWebhook) {
           await googleChatWebhook.stop();
         }
@@ -1704,6 +1777,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       };
     },
     async stop() {
+      if (googleChatPoller) {
+        await googleChatPoller.stop();
+      }
       if (googleChatWebhook) {
         await googleChatWebhook.stop();
       }

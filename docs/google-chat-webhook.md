@@ -1,13 +1,85 @@
-# Google Chat 外部 Webhook 受信＆30分未返信待機ガイド
+# Google Chat 連携ガイド（ローカル定期ポーリング方式 / 外部 Webhook 方式）
 
-オーナーの個人 Google Chat 宛てメンション通知を **Google Workspace Studio（Send a webhook）** からローカル PC の `orca-social-bridge` へ連携し、30 分の未返信待機後に **Orca Webhook（`Inbox Router`）** へ配送する手順です。
+オーナーの個人 Google Chat 宛てメンションおよび DM 通知をローカル PC の `orca-social-bridge` で検知し、30 分の未返信待機後に **Orca Webhook（`Inbox Router`）** へ配送する手順です。
 
 > [!IMPORTANT]
-> Google Chat の履歴検索・前後文脈取得・オーナー返信済み確認は Antigravity / Orca に接続した公式 Google Chat MCP（`chatmcp.googleapis.com/mcp/v1self`）で行うため、**Google Chat のメッセージは SQLite（`bridge.sqlite`）および `pending.json` に一切保存しません**（完全インメモリ処理）。
+> Google Chat の履歴検索・前後文脈取得・オーナー返信済み確認は Antigravity / Orca に接続した公式 Google Chat MCP（`chatmcp.googleapis.com/mcp/v1self`）で行うため、**Google Chat のメッセージ本文・履歴・スペース一覧は SQLite（`bridge.sqlite`）および `pending.json` に一切保存しません**。
 
 ---
 
-## 1. アーキテクチャ
+## 0. ローカル定期ポーリング方式（推奨：3 分間隔・外部公開＆GWS Studio 不要）
+
+個人 Google アカウントでは Google Workspace Studio の Webhook ステップが承認制約により利用できない場合があるため、**Tailscale Funnel による外部ポート公開（`48732`）や Google Workspace Studio を一切使わず、`bridge-daemon` 内から Google Chat REST API を 3 分おきに定期ポーリングする方式**を推奨します。
+
+### アーキテクチャ
+
+```text
+[bridge-daemon: GoogleChatPoller (既定 3 分間隔 / GOOGLE_CHAT_POLL_INTERVAL_MS=180000)]
+   │  ※ GOOGLE_CHAT_WEBHOOK_ENABLED=false（外部ポート 48732 未起動）で単独稼働
+   │  1. bridge-daemon 専用 OAuth (data/google-chat-oauth.json) で REST API 照会
+   │     - GET /v1/spaces (lastActiveTime >= now - 2時間、降順最大 20 スペース)
+   │     - GET /v1/{space}/messages (createTime > windowStart, 昇順)
+   │  2. スレッド単位 (thread.name) で createTime 基準判定
+   │     - DM (DIRECT_MESSAGE) 全投稿 / SPACE・GROUP_CHAT のオーナー宛 USER_MENTION・@all
+   │     - オーナー最新返信 (createTime <= latestOwnerReplyMs) は即除外（Bot 未起動）
+   │     - 30 分 Sliding Window 判定 (debounceMs=1800000 / maxWaitMs=7200000)
+   │  3. 発火対象のみ直近最大 5 件の reactions.list を照会
+   │     - オーナーリアクションあり -> スキップ（Bot 未起動）
+   │     - API 障害時はフェイルオープンで配送継続
+   │  4. 重複防止カーソル: message.name と有効期限のみ軽量 JSON (0o600) に保存（本文非保存）
+   ▼
+[OrcaWebhookClient (Standard Webhooks 署名 + 指数バックオフリトライ)]
+   │  HTTPS POST (GOOGLE_CHAT_ORCA_WEBHOOK_URL または ORCA_WEBHOOK_URL)
+   ▼
+[Orca Automation: Inbox Router (webhook.call, where="body.platform = google_chat")]
+   └─ 未対応案件のみ起動し、公式 Google Chat MCP (chatmcp.googleapis.com/mcp/v1self) で前後文脈取得
+```
+
+### `.env` 設定手順（ポーリング方式）
+
+1. 先にセクション 6 の手順（`pnpm run build && pnpm run gchat:auth -- --client-file /path/to/client_secret.json`）で `data/google-chat-oauth.json` を作成します。
+2. リポジトリ直下の `.env` に以下を設定します（`GOOGLE_CHAT_WEBHOOK_ENABLED=false` のままで動作します）：
+
+```env
+# 既存のメイン管理ポート（127.0.0.1 のみ）
+HOST=127.0.0.1
+PORT=48731
+
+# 外部 Webhook リスナーは無効のまま（ポート 48732 非起動・Tailscale Funnel 不要）
+GOOGLE_CHAT_WEBHOOK_ENABLED=false
+
+# Google Chat 定期ポーリング方式（推奨）
+GOOGLE_CHAT_POLL_ENABLED=true
+# ポーリング間隔（ms、既定 180000 = 3 分、最小安全下限 10000）
+GOOGLE_CHAT_POLL_INTERVAL_MS=180000
+# 走査対象ウィンドウ（ms、既定 7200000 = 2 時間）
+GOOGLE_CHAT_POLL_WINDOW_MS=7200000
+# 1 回のポーリングで走査するアクティブスペース数上限（既定 20）
+GOOGLE_CHAT_POLL_MAX_SPACES=20
+# 重複防止用軽量メッセージ ID カーソル（本文非保存・権限 0600・Git 管理対象外）
+GOOGLE_CHAT_POLLER_STATE_FILE=./data/google-chat-poller-state.json
+
+# 未返信判定待機時間（既定: 30 分 = 1800000ms、連続メンション上限: 2 時間 = 7200000ms）
+GOOGLE_CHAT_DEBOUNCE_MS=1800000
+GOOGLE_CHAT_MAX_WAIT_MS=7200000
+GOOGLE_CHAT_INCLUDE_MENTION_ALL=true
+
+# 専用読み取り専用 OAuth トークンファイル
+GOOGLE_CHAT_OAUTH_TOKEN_FILE=./data/google-chat-oauth.json
+
+# 配送先 Orca Webhook（ORCA_WEBHOOK_URL / ORCA_WEBHOOK_SECRET にフォールバック）
+ORCA_WEBHOOK_URL=https://...
+ORCA_WEBHOOK_SECRET=whsec_...
+# Google Chat 専用の配送先を使う場合のみ上書き
+# GOOGLE_CHAT_ORCA_WEBHOOK_URL=
+# GOOGLE_CHAT_ORCA_WEBHOOK_SECRET=
+```
+
+3. `pnpm run build && pnpm run daemon` で起動し、`GET http://127.0.0.1:48731/v1/health` の `stats.googleChatPoller` でポーリング状況（`pollCycles`, `activeSpacesScanned`, `dispatchedBatches`, `skippedByOwnerReply`, `skippedByOwnerReaction`, `errors`, `lastPollAt`）を確認できます。
+
+---
+
+## 1. 外部 Webhook 方式のアーキテクチャ（Google Workspace Studio 利用時）
 
 ```text
 [Google Workspace Studio (Send a webhook)]
