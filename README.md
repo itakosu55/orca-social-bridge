@@ -106,6 +106,18 @@ pnpm run daemon
 node orca/scripts/install-to-bot.mjs --bot "連絡対応" --dry-run
 ```
 
+### 5. Gmail ローカルポーラー連携（任意・既定 OFF）
+
+3 層ノイズ対策・未返信／未アーカイブ 30 分遅延（または即時ラベル発火）付きで対象メールのみを Orca Webhook (`platform="gmail"`) へ送信できます（メール本文は SQLite に保存しません）。
+
+1. `orca/templates/gmail-filter-config.example.json` を `./data/gmail-filter-config.json` へコピーし、許可送信元・ドメイン・転送宛先・ラベルを編集します（実行中ホットリロード対応）。
+2. Gmail 読み取り専用 OAuth トークンを取得します（`./data/google-chat-oauth.json` が既にあれば `client_id` / `client_secret` を自動引き継ぎします）：
+   ```bash
+   pnpm run build
+   pnpm run gmail:auth
+   ```
+3. `.env` に `GMAIL_POLL_ENABLED=true` と `ORCA_GMAIL_WEBHOOK_URL`（および必要に応じ `ORCA_GMAIL_WEBHOOK_SECRET`、`GMAIL_DELAY_MINUTES=30`）を設定して `pnpm run daemon` を起動し、`GET http://127.0.0.1:48731/v1/health` の `stats.gmailPoller` で状態を確認します。
+
 ---
 
 ## 開発・検証コマンド
@@ -119,4 +131,6 @@ node orca/scripts/install-to-bot.mjs --bot "連絡対応" --dry-run
 | `pnpm run test:e2e` | 実 Chromium（Playwright）による拡張 → ローカルブリッジ → モック Orca Webhook 一気通貫 E2E |
 | `pnpm run daemon` | ローカル常駐ブリッジの起動（`127.0.0.1` 限定） |
 | `pnpm run spaces` | 観測済み Discord サーバー・チャンネル ID とオプトイン状態の読み取り専用一覧表示 |
+| `pnpm run gchat:auth` | Google Chat 読み取り専用 OAuth 認可 CLI |
+| `pnpm run gmail:auth` | Gmail 読み取り専用 OAuth 認可 CLI（`gmail-oauth` でも実行可） |
 | `pnpm run mcp` | 読み取り専用 MCP サーバー（stdio / JSON-RPC）の単体起動 |

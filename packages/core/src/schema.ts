@@ -460,7 +460,60 @@ export interface GoogleChatOrcaWebhookPayload {
   jumpUrl: string | null;
 }
 
-export type AnyOrcaWebhookPayload = OrcaWebhookPayload | GoogleChatOrcaWebhookPayload;
+export type GmailForwardReason =
+  | 'gmail_allowlist'
+  | 'gmail_label'
+  | 'gmail_immediate'
+  | 'gmail_personal';
+
+export interface GmailOrcaWebhookAttachmentItem {
+  filename: string;
+  mimeType: string;
+  size: number;
+}
+
+export interface GmailOrcaWebhookMessageItem {
+  messageId: string;
+  from: {
+    name: string;
+    email: string;
+  };
+  to: string[];
+  cc: string[];
+  date: string;
+  snippet: string;
+  bodyText: string;
+  attachments: GmailOrcaWebhookAttachmentItem[];
+}
+
+export interface GmailOrcaWebhookTimingMeta {
+  firstReceivedAt: string;
+  triggeredAt: string;
+  waitingMinutes: number;
+  immediate: boolean;
+}
+
+/**
+ * Gmail ローカルポーラーから Orca `webhook.call` へ配送するトップレベルペイロード。
+ */
+export interface GmailOrcaWebhookPayload {
+  platform: 'gmail';
+  conversationKey: string;
+  scope: 'email';
+  reason: GmailForwardReason;
+  threadId: string;
+  subject: string;
+  matchedRules: string[];
+  labels: string[];
+  messages: GmailOrcaWebhookMessageItem[];
+  timing: GmailOrcaWebhookTimingMeta;
+  jumpUrl: string;
+}
+
+export type AnyOrcaWebhookPayload =
+  | OrcaWebhookPayload
+  | GoogleChatOrcaWebhookPayload
+  | GmailOrcaWebhookPayload;
 
 /**
  * 観測済みサーバー／スペースの集計サマリ（読み取り専用 API・CLI・MCP 用）。

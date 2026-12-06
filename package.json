@@ -18,6 +18,8 @@
     "daemon": "node packages/bridge-daemon/dist/index.js",
     "spaces": "node packages/bridge-daemon/dist/cli-spaces.js",
     "gchat:auth": "node packages/bridge-daemon/dist/google-chat-auth-cli.js",
+    "gmail:auth": "node packages/bridge-daemon/dist/gmail-auth-cli.js",
+    "gmail-oauth": "node packages/bridge-daemon/dist/gmail-auth-cli.js",
     "mcp": "node packages/orca-sink/dist/mcp-cli.js"
   },
   "devDependencies": {

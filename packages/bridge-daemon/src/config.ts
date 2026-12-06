@@ -89,6 +89,32 @@ export interface GoogleChatPollerConfig {
   orcaWebhookSecret?: string;
 }
 
+export interface GmailPollerConfig {
+  enabled: boolean;
+  /** ポーリング間隔（ms、既定 180,000 = 3 分、最小安全下限 10,000） */
+  intervalMs: number;
+  /** 未返信・未アーカイブ遅延時間（分、既定 30） */
+  delayMinutes: number;
+  /** 続報時の最大待機上限（ms、既定 7,200,000 = 2 時間、0 で無制限） */
+  maxWaitMs: number;
+  /** 1 メッセージあたり bodyText 上限文字数（既定 4000） */
+  bodyMaxChars: number;
+  /** Gmail 読み取り専用 OAuth トークンファイルパス */
+  oauthTokenFile: string;
+  /** gmail:auth CLI 用デスクトップアプリ OAuth クライアント JSON パス */
+  oauthClientFile?: string;
+  /** カーソル（historyId・処理済み messageId・保留スレッド）保存先 JSON パス */
+  stateFile: string;
+  /** 3 層フィルタ設定 JSON ファイルパス */
+  filterConfigFile: string;
+  /** オーナーメールアドレス上書き */
+  ownerEmail?: string;
+  /** Gmail 専用 Orca Webhook URL（未設定時は安全にスキップ・既存 ORCA_WEBHOOK_URL へは誤送信しない） */
+  orcaWebhookUrl?: string;
+  /** Gmail 専用 Orca Webhook 署名シークレット */
+  orcaWebhookSecret?: string;
+}
+
 export interface BridgeDaemonConfig {
   /** セキュリティ上 127.0.0.1 に固定 */
   host: '127.0.0.1';
@@ -153,6 +179,8 @@ export interface BridgeDaemonConfig {
   googleChatWebhook?: GoogleChatWebhookConfig;
   /** Google Chat REST API 定期ポーリング設定（既定 OFF） */
   googleChatPoller?: GoogleChatPollerConfig;
+  /** Gmail REST API ローカル定期ポーリング設定（既定 OFF） */
+  gmailPoller?: GmailPollerConfig;
 }
 
 /**
@@ -652,6 +680,61 @@ export function loadBridgeConfig(
     rawPollerStateFile || './data/google-chat-poller-state.json',
   );
 
+  // Gmail REST API ローカル定期ポーリング設定（既定 OFF・SQLite 非保存）
+  const gmailPollEnabled = parseBool(merged.GMAIL_POLL_ENABLED, false);
+  const gmailPollIntervalMs = Math.max(
+    10_000,
+    parseNonNegInt(merged.GMAIL_POLL_INTERVAL_MS, 180_000, 'GMAIL_POLL_INTERVAL_MS'),
+  );
+  const gmailDelayMinutes = parseNonNegInt(merged.GMAIL_DELAY_MINUTES, 30, 'GMAIL_DELAY_MINUTES');
+  const gmailMaxWaitMs = parseNonNegInt(merged.GMAIL_MAX_WAIT_MS, 7_200_000, 'GMAIL_MAX_WAIT_MS');
+  const gmailBodyMaxChars = Math.max(
+    100,
+    parseNonNegInt(merged.GMAIL_BODY_MAX_CHARS, 4000, 'GMAIL_BODY_MAX_CHARS'),
+  );
+  const rawGmailTokenFile = (merged.GMAIL_OAUTH_TOKEN_FILE ?? './data/gmail-oauth.json').trim();
+  const gmailOAuthTokenFile = resolve(cwd, rawGmailTokenFile || './data/gmail-oauth.json');
+  const gmailOAuthClientFile = hasEnvValue(merged.GMAIL_OAUTH_CLIENT_FILE)
+    ? resolve(cwd, merged.GMAIL_OAUTH_CLIENT_FILE.trim())
+    : undefined;
+  const rawGmailStateFile = (merged.GMAIL_POLLER_STATE_FILE ?? './data/gmail-poller-state.json').trim();
+  const gmailPollerStateFile = resolve(cwd, rawGmailStateFile || './data/gmail-poller-state.json');
+  const rawGmailFilterConfigFile = (
+    merged.GMAIL_FILTER_CONFIG_FILE ?? './data/gmail-filter-config.json'
+  ).trim();
+  const gmailFilterConfigFile = resolve(
+    cwd,
+    rawGmailFilterConfigFile || './data/gmail-filter-config.json',
+  );
+  const gmailOwnerEmail = hasEnvValue(merged.GMAIL_OWNER_EMAIL)
+    ? merged.GMAIL_OWNER_EMAIL.trim().toLowerCase()
+    : undefined;
+
+  const rawGmailOrcaUrl = (merged.ORCA_GMAIL_WEBHOOK_URL ?? '').trim();
+  if (rawGmailOrcaUrl) {
+    try {
+      const parsed = new URL(rawGmailOrcaUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('http/https 以外');
+      }
+    } catch {
+      throw new ConfigError('ORCA_GMAIL_WEBHOOK_URL が有効な http(s) URL ではありません');
+    }
+  }
+  const gmailOrcaWebhookUrl = rawGmailOrcaUrl || undefined;
+
+  const rawGmailOrcaSecret = (merged.ORCA_GMAIL_WEBHOOK_SECRET ?? '').trim();
+  if (rawGmailOrcaSecret) {
+    try {
+      decodeWebhookSecret(rawGmailOrcaSecret);
+    } catch {
+      throw new ConfigError(
+        'ORCA_GMAIL_WEBHOOK_SECRET の形式が不正です（whsec_ プレフィックス付きの有効な Base64 文字列を指定してください）',
+      );
+    }
+  }
+  const gmailOrcaWebhookSecret = rawGmailOrcaSecret || undefined;
+
   return {
     host: '127.0.0.1',
     port,
@@ -737,6 +820,20 @@ export function loadBridgeConfig(
       ...(googleChatOwnerEmail ? { ownerEmail: googleChatOwnerEmail } : {}),
       ...(googleChatOrcaWebhookUrl ? { orcaWebhookUrl: googleChatOrcaWebhookUrl } : {}),
       ...(googleChatOrcaWebhookSecret ? { orcaWebhookSecret: googleChatOrcaWebhookSecret } : {}),
+    },
+    gmailPoller: {
+      enabled: gmailPollEnabled,
+      intervalMs: gmailPollIntervalMs,
+      delayMinutes: gmailDelayMinutes,
+      maxWaitMs: gmailMaxWaitMs,
+      bodyMaxChars: gmailBodyMaxChars,
+      oauthTokenFile: gmailOAuthTokenFile,
+      ...(gmailOAuthClientFile ? { oauthClientFile: gmailOAuthClientFile } : {}),
+      stateFile: gmailPollerStateFile,
+      filterConfigFile: gmailFilterConfigFile,
+      ...(gmailOwnerEmail ? { ownerEmail: gmailOwnerEmail } : {}),
+      ...(gmailOrcaWebhookUrl ? { orcaWebhookUrl: gmailOrcaWebhookUrl } : {}),
+      ...(gmailOrcaWebhookSecret ? { orcaWebhookSecret: gmailOrcaWebhookSecret } : {}),
     },
   };
 }

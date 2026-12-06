@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "allowedSenders": [
+    "advisor@example.ac.jp"
+  ],
+  "allowedDomains": [
+    "osaka-u.ac.jp"
+  ],
+  "allowedRecipients": [
+    "osaka-u.ac.jp"
+  ],
+  "allowedLabels": [
+    "Orca/Inbox"
+  ],
+  "immediateLabels": [
+    "Orca/Urgent"
+  ],
+  "immediateSenders": [],
+  "immediateDomains": [],
+  "includePersonalDirect": false,
+  "blockedSenders": [],
+  "blockedDomains": [],
+  "blockedLabels": [
+    "Orca/Ignore"
+  ],
+  "noReplyPrefixes": [
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "mailer-daemon",
+    "notifications",
+    "notification",
+    "bounce",
+    "bounces",
+    "postmaster"
+  ],
+  "blockedCategories": [
+    "CATEGORY_PROMOTIONS",
+    "CATEGORY_SOCIAL",
+    "CATEGORY_FORUMS"
+  ],
+  "allowlistSendersBypassNoise": true,
+  "excludeNoiseOnDomainOrRecipientMatch": true,
+  "delayMinutes": 30,
+  "cancelOnArchive": true,
+  "cancelOnRead": false,
+  "ownerEmails": [
+    "ita.kosu55@gmail.com"
+  ]
+}

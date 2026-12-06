@@ -54,6 +54,8 @@ import {
   type FilterConfig,
   type FiltersFileSchema,
   type ForwardReason,
+  type GmailFilterConfig,
+  type GmailOrcaWebhookPayload,
   type GoogleChatOrcaWebhookPayload,
   type MemberRoleUpdateEvent,
   type NormalizedActivityEvent,
@@ -77,6 +79,8 @@ import {
 } from '@orca-social-bridge/orca-sink';
 import { AttachmentManager } from './attachment-manager.js';
 import type { BridgeDaemonConfig } from './config.js';
+import { GmailOAuthClient } from './gmail-oauth.js';
+import { GmailPoller } from './gmail-poller.js';
 import { GoogleChatMentionFetcher } from './google-chat-mention-fetcher.js';
 import { GoogleChatOAuthClient } from './google-chat-oauth.js';
 import type { GoogleChatPendingQueueOptions } from './google-chat-pending-queue.js';
@@ -174,6 +178,11 @@ export interface BridgeServerDeps {
   googleChatBeforeDispatch?: GoogleChatPendingQueueOptions['beforeDispatch'];
   googleChatMentionFetcher?: GoogleChatMentionFetcher;
   onGoogleChatWebhookPayload?: (payload: GoogleChatOrcaWebhookPayload) => void;
+  gmailDeliver?: WebhookDeliverer<GmailOrcaWebhookPayload>;
+  gmailFetch?: typeof fetch;
+  gmailWebhookFetch?: typeof fetch;
+  gmailFilterConfig?: GmailFilterConfig;
+  onGmailWebhookPayload?: (payload: GmailOrcaWebhookPayload) => void;
 }
 
 export interface IngestSummary {
@@ -202,6 +211,7 @@ export interface BridgeServerHandle {
   readonly attachmentManager: AttachmentManager;
   readonly googleChatWebhook: GoogleChatWebhookServerHandle | null;
   readonly googleChatPoller: GoogleChatPoller | null;
+  readonly gmailPoller: GmailPoller | null;
   readonly logger: SafeLogger;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
@@ -217,6 +227,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const { config } = deps;
   const gcConfig = config.googleChatWebhook;
   const gcPollerConfig = config.googleChatPoller;
+  const gmailPollerConfig = config.gmailPoller;
   const secretRedactions = [
     ...extractSecretValuesForRedaction(config.orcaWebhookSecret),
     ...(gcConfig?.pathSecret ? [gcConfig.pathSecret] : []),
@@ -225,6 +236,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     ...extractSecretValuesForRedaction(gcConfig?.orcaWebhookSecret),
     ...(gcPollerConfig?.orcaWebhookUrl ? [gcPollerConfig.orcaWebhookUrl] : []),
     ...extractSecretValuesForRedaction(gcPollerConfig?.orcaWebhookSecret),
+    ...(gmailPollerConfig?.orcaWebhookUrl ? [gmailPollerConfig.orcaWebhookUrl] : []),
+    ...extractSecretValuesForRedaction(gmailPollerConfig?.orcaWebhookSecret),
   ];
   const logger =
     deps.logger ??
@@ -429,6 +442,41 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         onWebhookPayload: deps.onGoogleChatWebhookPayload,
       })
     : null;
+
+  const gmailOAuthClient = gmailPollerConfig?.enabled
+    ? new GmailOAuthClient({
+        tokenFilePath: gmailPollerConfig.oauthTokenFile,
+        fetch: deps.gmailFetch,
+        clock: deps.clock,
+        logger,
+      })
+    : null;
+
+  const gmailPoller =
+    gmailPollerConfig?.enabled && gmailOAuthClient
+      ? new GmailPoller({
+          oauthClient: gmailOAuthClient,
+          deliver: deps.gmailDeliver,
+          orcaWebhookUrl: gmailPollerConfig.orcaWebhookUrl ?? '',
+          orcaWebhookSecret: gmailPollerConfig.orcaWebhookSecret ?? '',
+          dryRun: config.dryRun || !gmailPollerConfig.orcaWebhookUrl,
+          webhookMaxAttempts: config.webhookMaxAttempts,
+          pollIntervalMs: gmailPollerConfig.intervalMs,
+          delayMinutes: gmailPollerConfig.delayMinutes,
+          maxWaitMs: gmailPollerConfig.maxWaitMs,
+          maxBodyChars: gmailPollerConfig.bodyMaxChars,
+          ownerEmail: gmailPollerConfig.ownerEmail,
+          oauthTokenFilePath: gmailPollerConfig.oauthTokenFile,
+          stateFilePath: gmailPollerConfig.stateFile,
+          filterConfigFilePath: gmailPollerConfig.filterConfigFile,
+          filterConfig: deps.gmailFilterConfig,
+          fetch: deps.gmailFetch,
+          webhookFetch: deps.gmailWebhookFetch,
+          clock: deps.clock,
+          logger,
+          onWebhookPayload: deps.onGmailWebhookPayload,
+        })
+      : null;
 
   let webhookDelivered = 0;
   let webhookFailed = 0;
@@ -1264,6 +1312,25 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             errors: 0,
             lastPollAt: null,
           },
+      gmailPoller: gmailPoller
+        ? gmailPoller.getStats()
+        : {
+            enabled: false,
+            authenticated: gmailPollerConfig ? existsSync(gmailPollerConfig.oauthTokenFile) : false,
+            lastPollAt: null,
+            pendingCount: 0,
+            intervalMs: gmailPollerConfig?.intervalMs ?? 180_000,
+            delayMinutes: gmailPollerConfig?.delayMinutes ?? 30,
+            pollCycles: 0,
+            messagesEvaluated: 0,
+            dispatchedBatches: 0,
+            skippedByNoiseFilter: 0,
+            skippedByOwnerReply: 0,
+            skippedByArchive: 0,
+            skippedByRead: 0,
+            errors: 0,
+            historyId: null,
+          },
     };
   }
 
@@ -1827,6 +1894,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     attachmentManager,
     googleChatWebhook,
     googleChatPoller,
+    gmailPoller,
     logger,
     async start() {
       attachmentManager.start();
@@ -1850,7 +1918,23 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           }
           googleChatPoller.start();
         }
+        if (gmailPoller) {
+          if (gmailPollerConfig && !existsSync(gmailPollerConfig.oauthTokenFile)) {
+            logger.warn(
+              `GMAIL_POLL_ENABLED=true ですが OAuth トークンファイルが見つかりません (${gmailPollerConfig.oauthTokenFile})。先に pnpm run gmail:auth を実行してください。`,
+            );
+          }
+          if (gmailPollerConfig && !gmailPollerConfig.orcaWebhookUrl) {
+            logger.warn(
+              'GMAIL_POLL_ENABLED=true ですが ORCA_GMAIL_WEBHOOK_URL が未設定のため Webhook 送信はドライラン（スキップ）で動作します。',
+            );
+          }
+          gmailPoller.start();
+        }
       } catch (err) {
+        if (gmailPoller) {
+          await gmailPoller.stop();
+        }
         if (googleChatPoller) {
           await googleChatPoller.stop();
         }
@@ -1877,6 +1961,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       };
     },
     async stop() {
+      if (gmailPoller) {
+        await gmailPoller.stop();
+      }
       if (googleChatPoller) {
         await googleChatPoller.stop();
       }

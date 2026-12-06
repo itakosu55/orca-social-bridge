@@ -443,6 +443,8 @@ export async function exchangeGoogleChatAuthCode(params: {
 export async function runGoogleChatInteractiveOAuth(opts: {
   client: GoogleOAuthClientCredentials;
   tokenFilePath: string;
+  scopes?: readonly string[];
+  serviceLabel?: string;
   fetch?: typeof fetch;
   clock?: Clock;
   logger?: SafeLogger;
@@ -450,6 +452,7 @@ export async function runGoogleChatInteractiveOAuth(opts: {
   userinfoUri?: string;
   onAuthUrl?: (authUrl: string) => void;
 }): Promise<GoogleChatOAuthTokenData> {
+  const serviceLabel = opts.serviceLabel ?? 'Google Chat';
   const { codeVerifier, codeChallenge } = createPkcePair();
   const state = randomBytes(24).toString('base64url');
   const timeoutMs = Math.max(5_000, opts.timeoutMs ?? 5 * 60 * 1000);
@@ -476,7 +479,7 @@ export async function runGoogleChatInteractiveOAuth(opts: {
 
     if (oauthError) {
       res.writeHead(400, { 'content-type': 'text/html; charset=utf-8' });
-      res.end('<html><body><h2>Google Chat 認可がキャンセルまたは拒否されました</h2></body></html>');
+      res.end(`<html><body><h2>${serviceLabel} 認可がキャンセルまたは拒否されました</h2></body></html>`);
       if (!settled) {
         settled = true;
         rejectCallback(new GoogleChatOAuthError('auth_failed', `OAuth 認可エラー: ${oauthError}`));
@@ -502,7 +505,7 @@ export async function runGoogleChatInteractiveOAuth(opts: {
 
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(
-      '<html><body><h2>Google Chat 読み取り専用 OAuth 認可が完了しました</h2><p>このタブを閉じてターミナルに戻ってください。</p></body></html>',
+      `<html><body><h2>${serviceLabel} 読み取り専用 OAuth 認可が完了しました</h2><p>このタブを閉じてターミナルに戻ってください。</p></body></html>`,
     );
     if (!settled) {
       settled = true;
@@ -526,6 +529,7 @@ export async function runGoogleChatInteractiveOAuth(opts: {
     redirectUri,
     state,
     codeChallenge,
+    scopes: opts.scopes,
   });
 
   const timer = setTimeout(() => {

@@ -10,6 +10,9 @@ node_modules/
 data/
 data/google-chat-oauth.json
 data/google-chat-poller-state.json
+data/gmail-oauth.json
+data/gmail-poller-state.json
+data/gmail-filter-config.json
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

@@ -17,6 +17,9 @@ export * from './google-chat-pending-queue.js';
 export * from './google-chat-poller.js';
 export * from './google-chat-reply-checker.js';
 export * from './google-chat-webhook-server.js';
+export * from './gmail-mime.js';
+export * from './gmail-oauth.js';
+export * from './gmail-poller.js';
 
 async function main(): Promise<void> {
   const config = loadBridgeConfig();
@@ -59,6 +62,15 @@ async function main(): Promise<void> {
     const gpSecret = config.googleChatPoller.orcaWebhookSecret ?? config.orcaWebhookSecret;
     handle.logger.info(
       `Google Chat 定期ポーラーを起動しました (intervalMs=${gpStats.intervalMs}, windowMs=${gpStats.windowMs}, debounceMs=${gpStats.debounceMs}, maxWaitMs=${config.googleChatPoller.maxWaitMs}, maxSpaces=${config.googleChatPoller.maxSpaces}, dryRun=${config.dryRun || !gpUrl}, webhookSigned=${gpSecret.length > 0})`,
+    );
+  }
+
+  if (handle.gmailPoller && config.gmailPoller?.enabled) {
+    const gmStats = handle.gmailPoller.getStats();
+    const gmUrl = config.gmailPoller.orcaWebhookUrl ?? '';
+    const gmSecret = config.gmailPoller.orcaWebhookSecret ?? '';
+    handle.logger.info(
+      `Gmail 定期ポーラーを起動しました (intervalMs=${gmStats.intervalMs}, delayMinutes=${gmStats.delayMinutes}, authenticated=${gmStats.authenticated}, dryRun=${config.dryRun || !gmUrl}, webhookSigned=${gmSecret.length > 0})`,
     );
   }
 
