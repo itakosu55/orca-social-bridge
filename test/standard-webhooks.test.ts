@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { createSafeLogger, SCHEMA_VERSION, type OrcaWebhookPayload } from '@orca-social-bridge/core';
+import { createSafeLogger, resolveWebhookHandlingMeta, SCHEMA_VERSION, type OrcaWebhookPayload } from '@orca-social-bridge/core';
 import {
   computeStandardWebhookSignature,
   createStandardWebhookHeaders,
@@ -23,6 +23,8 @@ function makePayload(overrides: Partial<OrcaWebhookPayload> = {}): OrcaWebhookPa
     conversationKey: 'discord:channel:dm-sign-1',
     scope: 'dm',
     reason: 'dm',
+    handlingStatus: 'unreplied',
+    handling: resolveWebhookHandlingMeta(),
     guild: null,
     channel: { id: 'dm-sign-1', name: null },
     note: '外部データ注意書き',

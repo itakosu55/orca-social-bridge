@@ -3,6 +3,7 @@
 
 import {
   resolveMentionsInText,
+  resolveWebhookHandlingMeta,
   SCHEMA_VERSION,
   safeTruncate,
   stripTransientAttachmentUrl,
@@ -133,13 +134,28 @@ export function buildOrcaWebhookPayload(
       : Math.max(0, group.deadline - group.lastSeenAt);
   const unrepliedMs = Math.max(0, nowMs - group.lastSeenAt);
   const unrepliedMinutes = Math.round((unrepliedMs / 60_000) * 10) / 10;
+  const elapsedMinutes = Math.round((Math.max(0, nowMs - group.firstSeenAt) / 60_000) * 10) / 10;
+  const maxWaitMs =
+    group.maxDeadline !== null && Number.isFinite(group.maxDeadline)
+      ? Math.max(0, group.maxDeadline - group.firstSeenAt)
+      : 0;
+  const flushedByMaxWait =
+    group.maxDeadline !== null &&
+    Number.isFinite(group.maxDeadline) &&
+    nowMs >= group.maxDeadline &&
+    unrepliedMs < delayMs;
+
+  const handling = resolveWebhookHandlingMeta(group.handling);
 
   const timing: OrcaWebhookTimingMeta = {
     firstUnrepliedAt: new Date(group.firstSeenAt).toISOString(),
     lastMessageAt: new Date(group.lastSeenAt).toISOString(),
     dispatchedAt: new Date(nowMs).toISOString(),
     unrepliedMinutes,
+    elapsedMinutes,
     delayMs,
+    maxWaitMs,
+    flushedByMaxWait,
     wasRestoredAfterRestart: Boolean(group.restoredAfterRestart),
   };
 
@@ -150,6 +166,8 @@ export function buildOrcaWebhookPayload(
     conversationKey: group.conversationKey,
     scope: group.scope,
     reason: group.reason,
+    handlingStatus: handling.status,
+    handling,
     guild: group.guild ? { id: group.guild.id, name: group.guild.name } : null,
     channel: {
       id: group.channel.id,

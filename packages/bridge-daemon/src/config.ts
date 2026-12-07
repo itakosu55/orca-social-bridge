@@ -37,7 +37,7 @@ export interface GoogleChatWebhookConfig {
   bodyToken?: string;
   /** Sliding Window 未返信待機時間（ms、既定 1,800,000 = 30 分） */
   debounceMs: number;
-  /** 連続メンション時の最大待機上限（ms、既定 7,200,000 = 2 時間） */
+  /** 連続メンション・会話継続時の最大待機上限（ms、既定 5,400,000 = 90 分） */
   maxWaitMs: number;
   /** Google Chat 専用 Orca Webhook URL（未設定時は ORCA_WEBHOOK_URL にフォールバック） */
   orcaWebhookUrl?: string;
@@ -73,8 +73,10 @@ export interface GoogleChatPollerConfig {
   stateFile: string;
   /** Sliding Window 未返信待機時間（ms、既定 1,800,000 = 30 分） */
   debounceMs: number;
-  /** 連続メンション時の最大待機上限（ms、既定 7,200,000 = 2 時間） */
+  /** 連続メンション・会話継続時の最大待機上限（ms、既定 5,400,000 = 90 分） */
   maxWaitMs: number;
+  /** Plan A: オーナー返信・リアクション済みスレッドも handlingStatus 付きで配送するか（既定 true） */
+  deliverHandled: boolean;
   /** @all / MENTION_ALL をメンション対象に含めるか（既定 true） */
   includeMentionAll: boolean;
   /** Google Chat 読み取り専用 OAuth トークンファイルパス */
@@ -95,8 +97,10 @@ export interface GmailPollerConfig {
   intervalMs: number;
   /** 未返信・未アーカイブ遅延時間（分、既定 30） */
   delayMinutes: number;
-  /** 続報時の最大待機上限（ms、既定 7,200,000 = 2 時間、0 で無制限） */
+  /** 続報・会話継続時の最大待機上限（ms、既定 5,400,000 = 90 分、0 で無制限） */
   maxWaitMs: number;
+  /** Plan A: オーナー返信・アーカイブ済みスレッドも handlingStatus 付きで配送するか（既定 true） */
+  deliverHandled: boolean;
   /** 1 メッセージあたり bodyText 上限文字数（既定 4000） */
   bodyMaxChars: number;
   /** Gmail 読み取り専用 OAuth トークンファイルパス */
@@ -140,6 +144,8 @@ export interface BridgeDaemonConfig {
   startupGraceMs: number;
   /** 複数保留時の部分リアクション／スレッド作成キャンセル範囲 */
   reactionCancelScope: ReactionCancelScope;
+  /** Plan A: 対応済み会話も handlingStatus 付きで配送するか（既定 true） */
+  deliverHandled: boolean;
   /** チャンネル／サーバー／通知理由ごとの待機時間オーバーライド */
   timingOverrides: TimingOverridesConfig;
   /** レガシー DEBOUNCE_MS 経由で待機時間が解決されたか（起動時移行案内用） */
@@ -489,6 +495,10 @@ export function loadBridgeConfig(
     envTimingOverrides.reactionCancelScope = parseReactionCancelScope(merged.REACTION_CANCEL_SCOPE);
     overriddenByEnv.push('timing.reactionCancelScope');
   }
+  if (hasEnvValue(merged.DELIVER_HANDLED)) {
+    envTimingOverrides.deliverHandled = parseBool(merged.DELIVER_HANDLED, true);
+    overriddenByEnv.push('timing.deliverHandled');
+  }
 
   const effectiveTiming = mergeTimingConfig(parsedFilters.timing, envTimingOverrides);
 
@@ -599,9 +609,10 @@ export function loadBridgeConfig(
   );
   const googleChatMaxWaitMs = parseNonNegInt(
     merged.GOOGLE_CHAT_MAX_WAIT_MS,
-    7_200_000,
+    5_400_000,
     'GOOGLE_CHAT_MAX_WAIT_MS',
   );
+  const googleChatPollerDeliverHandled = parseBool(merged.GOOGLE_CHAT_DELIVER_HANDLED, true);
 
   const rawGoogleChatOrcaUrl = (merged.GOOGLE_CHAT_ORCA_WEBHOOK_URL ?? '').trim();
   if (rawGoogleChatOrcaUrl) {
@@ -687,7 +698,10 @@ export function loadBridgeConfig(
     parseNonNegInt(merged.GMAIL_POLL_INTERVAL_MS, 180_000, 'GMAIL_POLL_INTERVAL_MS'),
   );
   const gmailDelayMinutes = parseNonNegInt(merged.GMAIL_DELAY_MINUTES, 30, 'GMAIL_DELAY_MINUTES');
-  const gmailMaxWaitMs = parseNonNegInt(merged.GMAIL_MAX_WAIT_MS, 7_200_000, 'GMAIL_MAX_WAIT_MS');
+  const gmailMaxWaitMs = hasEnvValue(merged.GMAIL_MAX_WAIT_MINUTES)
+    ? parseNonNegInt(merged.GMAIL_MAX_WAIT_MINUTES, 90, 'GMAIL_MAX_WAIT_MINUTES') * 60_000
+    : parseNonNegInt(merged.GMAIL_MAX_WAIT_MS, 5_400_000, 'GMAIL_MAX_WAIT_MS');
+  const gmailDeliverHandled = parseBool(merged.GMAIL_DELIVER_HANDLED, true);
   const gmailBodyMaxChars = Math.max(
     100,
     parseNonNegInt(merged.GMAIL_BODY_MAX_CHARS, 4000, 'GMAIL_BODY_MAX_CHARS'),
@@ -751,6 +765,7 @@ export function loadBridgeConfig(
     pendingMaxAgeMs: effectiveTiming.pendingMaxAgeMs,
     startupGraceMs: effectiveTiming.startupGraceMs,
     reactionCancelScope: effectiveTiming.reactionCancelScope,
+    deliverHandled: effectiveTiming.deliverHandled,
     timingOverrides: effectiveTiming.overrides ?? {},
     usedLegacyDebounce,
     filtersFilePath,
@@ -814,6 +829,7 @@ export function loadBridgeConfig(
       stateFile: googleChatPollerStateFile,
       debounceMs: googleChatDebounceMs,
       maxWaitMs: googleChatMaxWaitMs,
+      deliverHandled: googleChatPollerDeliverHandled,
       includeMentionAll: googleChatIncludeMentionAll,
       oauthTokenFile: googleChatOAuthTokenFile,
       ...(googleChatOwnerUserId ? { ownerUserId: googleChatOwnerUserId } : {}),
@@ -826,6 +842,7 @@ export function loadBridgeConfig(
       intervalMs: gmailPollIntervalMs,
       delayMinutes: gmailDelayMinutes,
       maxWaitMs: gmailMaxWaitMs,
+      deliverHandled: gmailDeliverHandled,
       bodyMaxChars: gmailBodyMaxChars,
       oauthTokenFile: gmailOAuthTokenFile,
       ...(gmailOAuthClientFile ? { oauthClientFile: gmailOAuthClientFile } : {}),

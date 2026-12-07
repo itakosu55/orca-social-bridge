@@ -42,10 +42,11 @@
   },
   "timing": {
     "unrepliedDelayMs": 1800000,
-    "maxWaitMs": 0,
+    "maxWaitMs": 5400000,
     "pendingMaxAgeMs": 86400000,
     "startupGraceMs": 15000,
     "reactionCancelScope": "up_to_message",
+    "deliverHandled": true,
     "overrides": {
       "byReason": {
         "dm": 1800000,

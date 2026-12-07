@@ -57,6 +57,7 @@ export interface FiltersFileSchema {
     pendingMaxAgeMs?: number;
     startupGraceMs?: number;
     reactionCancelScope?: ReactionCancelScope;
+    deliverHandled?: boolean;
     overrides?: {
       byReason?: Partial<Record<ForwardReason, number>>;
       byGuildId?: Record<string, number>;
@@ -289,6 +290,8 @@ export function parseFiltersObject(raw: unknown): ParsedFiltersFile {
     if (pendingMaxAgeMs !== undefined) timing.pendingMaxAgeMs = pendingMaxAgeMs;
     const startupGraceMs = parseOptionalNonNegInt(t.startupGraceMs, 'timing.startupGraceMs');
     if (startupGraceMs !== undefined) timing.startupGraceMs = startupGraceMs;
+    const deliverHandled = parseOptionalBool(t.deliverHandled, 'timing.deliverHandled');
+    if (deliverHandled !== undefined) timing.deliverHandled = deliverHandled;
 
     if (t.reactionCancelScope !== undefined) {
       if (
@@ -409,6 +412,7 @@ export function createDefaultFiltersFileSchema(): FiltersFileSchema {
       pendingMaxAgeMs: DEFAULT_TIMING_CONFIG.pendingMaxAgeMs,
       startupGraceMs: DEFAULT_TIMING_CONFIG.startupGraceMs,
       reactionCancelScope: DEFAULT_TIMING_CONFIG.reactionCancelScope,
+      deliverHandled: DEFAULT_TIMING_CONFIG.deliverHandled,
       overrides: {
         byReason: {},
         byGuildId: {},
@@ -517,6 +521,7 @@ export function sanitizeFiltersFileSchema(raw: unknown): FiltersFileSchema {
     if (t.pendingMaxAgeMs !== undefined) tOut.pendingMaxAgeMs = t.pendingMaxAgeMs as number;
     if (t.startupGraceMs !== undefined) tOut.startupGraceMs = t.startupGraceMs as number;
     if (t.reactionCancelScope !== undefined) tOut.reactionCancelScope = t.reactionCancelScope as ReactionCancelScope;
+    if (t.deliverHandled !== undefined) tOut.deliverHandled = t.deliverHandled as boolean;
     if (t.overrides !== undefined) {
       const ov = t.overrides as Record<string, unknown>;
       const ovOut: NonNullable<NonNullable<FiltersFileSchema['timing']>['overrides']> = {};

@@ -18,9 +18,9 @@ export interface TimingOverridesConfig {
 }
 
 export interface TimingConfig {
-  /** 最後の通知対象メッセージから Webhook 発火までの待機時間（ms）。既定 1,800,000（30 分） */
+  /** 最後の通知対象メッセージ／アクティビティから Webhook 発火までの待機時間（ms）。既定 1,800,000（30 分） */
   unrepliedDelayMs: number;
-  /** 連投時の強制上限（ms）。0 は上限なし（純粋 Sliding Window） */
+  /** 連投・会話継続時の強制上限（ms）。既定 5,400,000（90 分）。0 は上限なし（純粋 Sliding Window） */
   maxWaitMs: number;
   /** 再起動・スリープ復帰時にこれ以上古い保留を破棄する上限（ms）。0 は無制限。既定 24 時間 */
   pendingMaxAgeMs: number;
@@ -28,15 +28,18 @@ export interface TimingConfig {
   startupGraceMs: number;
   /** 複数保留時の部分リアクション／スレッド作成キャンセル範囲 */
   reactionCancelScope: ReactionCancelScope;
+  /** Plan A: オーナー返信・リアクション・同ロール他者対応済みの会話も handlingStatus 付きで配送する（既定: true） */
+  deliverHandled: boolean;
   overrides?: TimingOverridesConfig;
 }
 
 export const DEFAULT_TIMING_CONFIG: TimingConfig = {
   unrepliedDelayMs: 1_800_000,
-  maxWaitMs: 0,
+  maxWaitMs: 5_400_000,
   pendingMaxAgeMs: 86_400_000,
   startupGraceMs: 15_000,
   reactionCancelScope: 'up_to_message',
+  deliverHandled: true,
   overrides: {},
 };
 

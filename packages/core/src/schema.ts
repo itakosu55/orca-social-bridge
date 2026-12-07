@@ -381,6 +381,83 @@ export interface OrcaWebhookContextItem {
   timestamp: string | null;
 }
 
+export type HandlingStatus =
+  | 'unreplied'
+  | 'owner_replied'
+  | 'owner_reacted'
+  | 'peer_handled'
+  | 'archived';
+
+export interface WebhookHandlingMeta {
+  status: HandlingStatus;
+  requiresReplyDraft: boolean;
+  ownerReplied: boolean;
+  ownerReacted: boolean;
+  peerHandled: boolean;
+  archived: boolean;
+  handledAt: string | null;
+  signals?: string[];
+}
+
+export interface ResolveWebhookHandlingInput {
+  ownerReplied?: boolean;
+  ownerReacted?: boolean;
+  peerHandled?: boolean;
+  archived?: boolean;
+  handledAt?: string | number | null;
+  signals?: readonly string[];
+}
+
+/**
+ * 複数の対応シグナルから統一 `handlingStatus` および `handling` メタを優先順位に従って解決する。
+ * 優先順位: `owner_replied` > `owner_reacted` > `archived` > `peer_handled` > `unreplied`
+ */
+export function resolveWebhookHandlingMeta(input: ResolveWebhookHandlingInput = {}): WebhookHandlingMeta {
+  const ownerReplied = Boolean(input.ownerReplied);
+  const ownerReacted = Boolean(input.ownerReacted);
+  const archived = Boolean(input.archived);
+  const peerHandled = Boolean(input.peerHandled);
+
+  let status: HandlingStatus = 'unreplied';
+  if (ownerReplied) {
+    status = 'owner_replied';
+  } else if (ownerReacted) {
+    status = 'owner_reacted';
+  } else if (archived) {
+    status = 'archived';
+  } else if (peerHandled) {
+    status = 'peer_handled';
+  }
+
+  let handledAt: string | null = null;
+  if (status !== 'unreplied' && input.handledAt !== undefined && input.handledAt !== null) {
+    if (typeof input.handledAt === 'number') {
+      if (Number.isFinite(input.handledAt) && input.handledAt > 0) {
+        handledAt = new Date(input.handledAt).toISOString();
+      }
+    } else if (typeof input.handledAt === 'string' && input.handledAt.trim().length > 0) {
+      const parsed = Date.parse(input.handledAt);
+      handledAt = Number.isFinite(parsed) ? new Date(parsed).toISOString() : input.handledAt;
+    }
+  }
+
+  const signals =
+    input.signals && input.signals.length > 0
+      ? [...new Set(input.signals.filter((s) => typeof s === 'string' && s.trim().length > 0))]
+      : undefined;
+
+  return {
+    status,
+    requiresReplyDraft: status === 'unreplied',
+    ownerReplied,
+    ownerReacted,
+    peerHandled,
+    archived,
+    handledAt,
+    ...(signals && signals.length > 0 ? { signals } : {}),
+  };
+}
+
 export interface OrcaWebhookCapabilities {
   canAutoReply: false;
   canDraftInBrowser: false;
@@ -392,14 +469,20 @@ export interface OrcaWebhookCapabilities {
 export interface OrcaWebhookTimingMeta {
   /** 最初の未反応トリガーメッセージ受信時刻 (ISO-8601) */
   firstUnrepliedAt: string;
-  /** 最後の未反応トリガーメッセージ受信時刻 (ISO-8601) */
+  /** 最後の会話アクティビティ（メッセージ/返信/反応）時刻 (ISO-8601) */
   lastMessageAt: string;
   /** Webhook 発火時刻 (ISO-8601) */
   dispatchedAt: string;
-  /** 最後の未反応メッセージからの経過分数 */
+  /** 最後のアクティビティからの経過分数 */
   unrepliedMinutes: number;
+  /** 最初のトリガー受信からの総経過分数 */
+  elapsedMinutes?: number;
   /** 適用された待機時間（ms） */
   delayMs: number;
+  /** 最大待機時間上限（ms、0 は無制限） */
+  maxWaitMs?: number;
+  /** 最大待機上限到達により強制フラッシュされたか */
+  flushedByMaxWait?: boolean;
   /** 再起動・スリープ復帰後の遅延確認を経由したか */
   wasRestoredAfterRestart: boolean;
 }
@@ -415,6 +498,8 @@ export interface OrcaWebhookPayload {
   conversationKey: string;
   scope: ConversationScope;
   reason: ForwardReason;
+  handlingStatus: HandlingStatus;
+  handling: WebhookHandlingMeta;
   guild: GuildRef | null;
   channel: { id: string; name: string | null };
   note: string;
@@ -428,6 +513,7 @@ export interface GoogleChatOrcaWebhookMessageItem {
   eventId: string;
   senderName: string;
   senderEmail: string | null;
+  isSelf?: boolean;
   text: string;
   sentAt: string;
   receivedAt: string;
@@ -439,16 +525,22 @@ export interface GoogleChatOrcaWebhookTimingMeta {
   lastReceivedAt: string;
   dispatchedAt: string;
   elapsedMs: number;
+  debounceMs?: number;
+  maxWaitMs?: number;
+  quietMs?: number;
+  flushedByMaxWait?: boolean;
 }
 
 /**
- * Google Chat 外部 Webhook 受信・未返信待機後に Orca `webhook.call` へ配送するトップレベルペイロード。
+ * Google Chat 外部 Webhook 受信・定期ポーリング後に Orca `webhook.call` へ配送するトップレベルペイロード。
  */
 export interface GoogleChatOrcaWebhookPayload {
   schemaVersion: typeof SCHEMA_VERSION;
   platform: 'google_chat';
   scope: string;
   reason: string;
+  handlingStatus: HandlingStatus;
+  handling: WebhookHandlingMeta;
   conversationKey: string;
   space: {
     id: string;
@@ -480,6 +572,7 @@ export interface GmailOrcaWebhookMessageItem {
   };
   to: string[];
   cc: string[];
+  isSelf?: boolean;
   date: string;
   snippet: string;
   bodyText: string;
@@ -488,8 +581,14 @@ export interface GmailOrcaWebhookMessageItem {
 
 export interface GmailOrcaWebhookTimingMeta {
   firstReceivedAt: string;
+  lastActivityAt?: string;
   triggeredAt: string;
+  dispatchedAt?: string;
   waitingMinutes: number;
+  quietMinutes?: number;
+  delayMinutes?: number;
+  maxWaitMinutes?: number;
+  flushedByMaxWait?: boolean;
   immediate: boolean;
 }
 
@@ -501,6 +600,8 @@ export interface GmailOrcaWebhookPayload {
   conversationKey: string;
   scope: 'email';
   reason: GmailForwardReason;
+  handlingStatus: HandlingStatus;
+  handling: WebhookHandlingMeta;
   threadId: string;
   subject: string;
   matchedRules: string[];

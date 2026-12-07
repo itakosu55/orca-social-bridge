@@ -25,6 +25,8 @@ export interface GmailFilterConfig {
 
   // 3. タイミング・キャンセル判定
   delayMinutes?: number;
+  maxWaitMinutes?: number;
+  deliverHandled?: boolean;
   cancelOnArchive: boolean;
   cancelOnRead: boolean;
   ownerEmails: string[];
@@ -128,6 +130,16 @@ export function parseGmailFilterConfig(raw: unknown): GmailFilterConfig {
     delayMinutes = obj.delayMinutes;
   }
 
+  let maxWaitMinutes: number | undefined;
+  if (obj.maxWaitMinutes !== undefined) {
+    if (typeof obj.maxWaitMinutes !== 'number' || !Number.isFinite(obj.maxWaitMinutes) || obj.maxWaitMinutes < 0) {
+      throw new Error('maxWaitMinutes は 0 以上の数値で指定してください');
+    }
+    maxWaitMinutes = obj.maxWaitMinutes;
+  }
+
+  const deliverHandled = parseOptionalBool(obj.deliverHandled, 'deliverHandled');
+
   return {
     version: 1,
     allowedSenders: (parseStringArray(obj.allowedSenders, 'allowedSenders') ?? defaults.allowedSenders).map(
@@ -171,6 +183,8 @@ export function parseGmailFilterConfig(raw: unknown): GmailFilterConfig {
         'excludeNoiseOnDomainOrRecipientMatch',
       ) ?? defaults.excludeNoiseOnDomainOrRecipientMatch,
     ...(delayMinutes !== undefined ? { delayMinutes } : {}),
+    ...(maxWaitMinutes !== undefined ? { maxWaitMinutes } : {}),
+    ...(deliverHandled !== undefined ? { deliverHandled } : {}),
     cancelOnArchive: parseOptionalBool(obj.cancelOnArchive, 'cancelOnArchive') ?? defaults.cancelOnArchive,
     cancelOnRead: parseOptionalBool(obj.cancelOnRead, 'cancelOnRead') ?? defaults.cancelOnRead,
     ownerEmails: (parseStringArray(obj.ownerEmails, 'ownerEmails') ?? defaults.ownerEmails).map((s) =>

@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import { dirname } from 'node:path';
 import {
+  resolveWebhookHandlingMeta,
   SCHEMA_VERSION,
   systemClock,
   type Clock,
@@ -45,7 +46,7 @@ const DEFAULT_POLL_INTERVAL_MS = 180_000; // 3 分
 const DEFAULT_POLL_WINDOW_MS = 7_200_000; // 2 時間
 const DEFAULT_POLL_MAX_SPACES = 20;
 const DEFAULT_DEBOUNCE_MS = 1_800_000; // 30 分
-const DEFAULT_MAX_WAIT_MS = 7_200_000; // 2 時間
+const DEFAULT_MAX_WAIT_MS = 5_400_000; // 90 分
 const DEFAULT_MAX_MESSAGES_PER_BATCH = 20;
 const DEFAULT_MAX_SPACES_PAGES = 5;
 const DEFAULT_MAX_MESSAGES_PAGES = 3;
@@ -143,6 +144,7 @@ export interface GoogleChatPollerOptions {
   pollMaxSpaces?: number;
   debounceMs?: number;
   maxWaitMs?: number;
+  deliverHandled?: boolean;
   maxMessagesPerBatch?: number;
   includeMentionAll?: boolean;
   ownerUserId?: string;
@@ -166,10 +168,17 @@ export interface GoogleChatPollerStats {
   enabled: true;
   intervalMs: number;
   debounceMs: number;
+  maxWaitMs: number;
+  deliverHandled: boolean;
   windowMs: number;
   pollCycles: number;
   activeSpacesScanned: number;
   dispatchedBatches: number;
+  dispatchedUnreplied: number;
+  dispatchedHandled: number;
+  flushedByMaxWait: number;
+  handledByOwnerReply: number;
+  handledByOwnerReaction: number;
   skippedByOwnerReply: number;
   skippedByOwnerReaction: number;
   errors: number;
@@ -181,6 +190,11 @@ export interface PollOnceResult {
   skippedBecauseBusy: boolean;
   activeSpacesScanned: number;
   dispatchedBatches: number;
+  dispatchedUnreplied: number;
+  dispatchedHandled: number;
+  flushedByMaxWait: number;
+  handledByOwnerReply: number;
+  handledByOwnerReaction: number;
   skippedByOwnerReply: number;
   skippedByOwnerReaction: number;
   errors: number;
@@ -227,6 +241,7 @@ export class GoogleChatPoller {
   private readonly pollMaxSpaces: number;
   private readonly debounceMs: number;
   private readonly maxWaitMs: number;
+  private readonly deliverHandled: boolean;
   private readonly maxMessagesPerBatch: number;
   private readonly includeMentionAll: boolean;
   private readonly configuredOwnerUserId: string | null;
@@ -253,6 +268,11 @@ export class GoogleChatPoller {
     pollCycles: 0,
     activeSpacesScanned: 0,
     dispatchedBatches: 0,
+    dispatchedUnreplied: 0,
+    dispatchedHandled: 0,
+    flushedByMaxWait: 0,
+    handledByOwnerReply: 0,
+    handledByOwnerReaction: 0,
     skippedByOwnerReply: 0,
     skippedByOwnerReaction: 0,
     errors: 0,
@@ -266,6 +286,7 @@ export class GoogleChatPoller {
     this.pollMaxSpaces = Math.max(1, opts.pollMaxSpaces ?? DEFAULT_POLL_MAX_SPACES);
     this.debounceMs = Math.max(0, opts.debounceMs ?? DEFAULT_DEBOUNCE_MS);
     this.maxWaitMs = Math.max(0, opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
+    this.deliverHandled = opts.deliverHandled ?? true;
     this.maxMessagesPerBatch = Math.max(
       1,
       opts.maxMessagesPerBatch ?? DEFAULT_MAX_MESSAGES_PER_BATCH,
@@ -356,6 +377,8 @@ export class GoogleChatPoller {
       enabled: true,
       intervalMs: this.pollIntervalMs,
       debounceMs: this.debounceMs,
+      maxWaitMs: this.maxWaitMs,
+      deliverHandled: this.deliverHandled,
       windowMs: this.pollWindowMs,
       ...this.stats,
     };
@@ -368,6 +391,11 @@ export class GoogleChatPoller {
         skippedBecauseBusy: true,
         activeSpacesScanned: 0,
         dispatchedBatches: 0,
+        dispatchedUnreplied: 0,
+        dispatchedHandled: 0,
+        flushedByMaxWait: 0,
+        handledByOwnerReply: 0,
+        handledByOwnerReaction: 0,
         skippedByOwnerReply: 0,
         skippedByOwnerReaction: 0,
         errors: 0,
@@ -613,29 +641,30 @@ export class GoogleChatPoller {
     return false;
   }
 
-  private async hasOwnerReactionOnBatch(params: {
+  private async checkOwnerReactionOnBatch(params: {
     accessToken: string;
     targets: readonly UnrepliedTarget[];
     ownerUserId: string | null;
     ownerEmail: string | null;
     conversationKey: string;
-  }): Promise<boolean> {
-    const candidateNames: string[] = [];
+  }): Promise<{ reacted: boolean; latestReactedCreateTimeMs: number | null }> {
+    const candidateTargets: UnrepliedTarget[] = [];
     const seen = new Set<string>();
 
     for (let i = params.targets.length - 1; i >= 0; i -= 1) {
-      const name = params.targets[i]!.messageName;
+      const target = params.targets[i]!;
+      const name = target.messageName;
       if (!FULL_MESSAGE_PATTERN.test(name) || seen.has(name)) continue;
       seen.add(name);
-      candidateNames.push(name);
-      if (candidateNames.length >= this.maxReactionChecks) break;
+      candidateTargets.push(target);
+      if (candidateTargets.length >= this.maxReactionChecks) break;
     }
 
     try {
-      for (const messageName of candidateNames) {
+      for (const target of candidateTargets) {
         let pageToken: string | undefined;
         for (let page = 0; page < 2; page += 1) {
-          const url = new URL(`${this.apiBaseUrl}/${messageName}/reactions`);
+          const url = new URL(`${this.apiBaseUrl}/${target.messageName}/reactions`);
           url.searchParams.set('pageSize', '100');
           if (pageToken) {
             url.searchParams.set('pageToken', pageToken);
@@ -653,7 +682,7 @@ export class GoogleChatPoller {
           for (const reaction of reactions) {
             if (reaction.user?.type === 'BOT') continue;
             if (isOwnerPrincipal(reaction.user, params.ownerUserId, params.ownerEmail)) {
-              return true;
+              return { reacted: true, latestReactedCreateTimeMs: target.createTimeMs };
             }
           }
 
@@ -661,13 +690,13 @@ export class GoogleChatPoller {
           pageToken = res.data.nextPageToken;
         }
       }
-      return false;
+      return { reacted: false, latestReactedCreateTimeMs: null };
     } catch (err) {
       this.logger?.warn(
         `Google Chat リアクション確認に失敗したためフェイルオープンで配送を継続します (conv=${params.conversationKey})`,
         err instanceof Error ? err.message : String(err),
       );
-      return false;
+      return { reacted: false, latestReactedCreateTimeMs: null };
     }
   }
 
@@ -682,9 +711,29 @@ export class GoogleChatPoller {
     let stateDirty = this.pruneExpiredHandled(now);
     let cycleActiveSpacesScanned = 0;
     let cycleDispatchedBatches = 0;
+    let cycleDispatchedUnreplied = 0;
+    let cycleDispatchedHandled = 0;
+    let cycleFlushedByMaxWait = 0;
+    let cycleHandledByOwnerReply = 0;
+    let cycleHandledByOwnerReaction = 0;
     let cycleSkippedByOwnerReply = 0;
     let cycleSkippedByOwnerReaction = 0;
     let cycleErrors = 0;
+
+    const emptyErrorResult = (): PollOnceResult => ({
+      executed: true,
+      skippedBecauseBusy: false,
+      activeSpacesScanned: 0,
+      dispatchedBatches: 0,
+      dispatchedUnreplied: 0,
+      dispatchedHandled: 0,
+      flushedByMaxWait: 0,
+      handledByOwnerReply: 0,
+      handledByOwnerReaction: 0,
+      skippedByOwnerReply: 0,
+      skippedByOwnerReaction: 0,
+      errors: cycleErrors,
+    });
 
     try {
       let accessToken: string;
@@ -708,15 +757,7 @@ export class GoogleChatPoller {
             err instanceof Error ? err.message : String(err),
           );
         }
-        return {
-          executed: true,
-          skippedBecauseBusy: false,
-          activeSpacesScanned: 0,
-          dispatchedBatches: 0,
-          skippedByOwnerReply: 0,
-          skippedByOwnerReaction: 0,
-          errors: cycleErrors,
-        };
+        return emptyErrorResult();
       }
 
       const ownerUserId = this.configuredOwnerUserId ?? normalizeOwnerUserId(tokenOwnerUserId);
@@ -727,15 +768,7 @@ export class GoogleChatPoller {
         this.logger?.warn(
           'Google Chat ポーラーのオーナー識別情報（ownerUserId / ownerEmail）が未設定のためスキップします',
         );
-        return {
-          executed: true,
-          skippedBecauseBusy: false,
-          activeSpacesScanned: 0,
-          dispatchedBatches: 0,
-          skippedByOwnerReply: 0,
-          skippedByOwnerReaction: 0,
-          errors: cycleErrors,
-        };
+        return emptyErrorResult();
       }
 
       let targetSpaces: GoogleChatSpaceItem[];
@@ -748,15 +781,7 @@ export class GoogleChatPoller {
           'Google Chat ポーリングのスペース一覧取得に失敗しました',
           err instanceof Error ? err.message : String(err),
         );
-        return {
-          executed: true,
-          skippedBecauseBusy: false,
-          activeSpacesScanned: 0,
-          dispatchedBatches: 0,
-          skippedByOwnerReply: 0,
-          skippedByOwnerReaction: 0,
-          errors: cycleErrors,
-        };
+        return emptyErrorResult();
       }
 
       for (const space of targetSpaces) {
@@ -839,7 +864,7 @@ export class GoogleChatPoller {
             const messageName = firstNonEmptyString([msg.name], 300);
             if (!messageName) continue;
 
-            if (item.createTimeMs <= latestOwnerReplyMs) {
+            if (!this.deliverHandled && item.createTimeMs <= latestOwnerReplyMs) {
               if (!this.isHandled(messageName, now)) {
                 this.markHandled(messageName, item.createTimeMs, now);
                 stateDirty = true;
@@ -878,18 +903,33 @@ export class GoogleChatPoller {
 
           const firstTargetMs = unrepliedTargets[0]!.createTimeMs;
           const lastTargetMs = unrepliedTargets[unrepliedTargets.length - 1]!.createTimeMs;
-          const isDue =
-            now - lastTargetMs >= this.debounceMs ||
-            (this.maxWaitMs > 0 && now - firstTargetMs >= this.maxWaitMs);
 
-          if (!isDue) {
+          let lastActivityMs = lastTargetMs;
+          if (this.deliverHandled) {
+            for (const item of items) {
+              if (item.createTimeMs < firstTargetMs) continue;
+              if (item.msg.sender?.type !== 'HUMAN') continue;
+              const isOwner = isOwnerPrincipal(item.msg.sender, ownerUserId, ownerEmail);
+              if (isOwner || threadKey !== 'default' || spaceType === 'DIRECT_MESSAGE') {
+                if (item.createTimeMs > lastActivityMs) {
+                  lastActivityMs = item.createTimeMs;
+                }
+              }
+            }
+          }
+
+          const effectiveMaxWaitMs = this.maxWaitMs > 0 ? Math.max(this.debounceMs, this.maxWaitMs) : 0;
+          const quietDue = now - lastActivityMs >= this.debounceMs;
+          const maxWaitDue = effectiveMaxWaitMs > 0 && now - firstTargetMs >= effectiveMaxWaitMs;
+          if (!quietDue && !maxWaitDue) {
             continue;
           }
+          const flushedByMaxWait = maxWaitDue && !quietDue;
 
           const threadId = threadKey === 'default' ? null : threadKey;
           const conversationKey = buildGoogleChatConversationKey(spaceName, threadId);
 
-          const hasReaction = await this.hasOwnerReactionOnBatch({
+          const reactionResult = await this.checkOwnerReactionOnBatch({
             accessToken,
             targets: unrepliedTargets,
             ownerUserId,
@@ -897,7 +937,7 @@ export class GoogleChatPoller {
             conversationKey,
           });
 
-          if (hasReaction) {
+          if (!this.deliverHandled && reactionResult.reacted) {
             for (const target of unrepliedTargets) {
               this.markHandled(target.messageName, target.createTimeMs, now);
             }
@@ -910,26 +950,84 @@ export class GoogleChatPoller {
             continue;
           }
 
-          const batchTargets = unrepliedTargets.slice(0, this.maxMessagesPerBatch);
-          const hasDm = batchTargets.some((t) => t.reason === 'dm');
+          const ownerReplied = this.deliverHandled && latestOwnerReplyMs >= lastTargetMs;
+          const ownerReacted =
+            this.deliverHandled &&
+            reactionResult.latestReactedCreateTimeMs !== null &&
+            reactionResult.latestReactedCreateTimeMs >= lastTargetMs;
+          const signals: string[] = [];
+          if (ownerReplied) signals.push('owner_reply');
+          if (ownerReacted) signals.push('owner_reaction');
+
+          const handling = resolveWebhookHandlingMeta({
+            ownerReplied,
+            ownerReacted,
+            handledAt: ownerReplied ? latestOwnerReplyMs : null,
+            signals,
+          });
+
+          const hasDm = unrepliedTargets.some((t) => t.reason === 'dm');
           const batchReason = hasDm ? 'dm' : 'mention';
           const batchScope = hasDm ? 'dm' : 'mention';
 
-          const payloadMessages: GoogleChatOrcaWebhookMessageItem[] = batchTargets.map((t) => ({
-            eventId: t.messageName,
-            senderName: t.senderName,
-            senderEmail: t.senderEmail,
-            text: t.text,
-            sentAt: new Date(t.createTimeMs).toISOString(),
-            receivedAt: new Date(t.createTimeMs).toISOString(),
-            jumpUrl: t.jumpUrl,
-          }));
+          let payloadMessages: GoogleChatOrcaWebhookMessageItem[];
+          if (this.deliverHandled) {
+            const triggerByName = new Map(unrepliedTargets.map((t) => [t.messageName, t]));
+            const collected: GoogleChatOrcaWebhookMessageItem[] = [];
+            for (const item of items) {
+              const msg = item.msg;
+              if (msg.sender?.type !== 'HUMAN') continue;
+              const msgName = firstNonEmptyString([msg.name], 300);
+              if (!msgName) continue;
+              const trigger = triggerByName.get(msgName);
+              const isOwner = isOwnerPrincipal(msg.sender, ownerUserId, ownerEmail);
+              const includeThreadMsg =
+                Boolean(trigger) ||
+                (item.createTimeMs >= firstTargetMs &&
+                  (isOwner || threadKey !== 'default' || spaceType === 'DIRECT_MESSAGE'));
+              if (!includeThreadMsg) continue;
+
+              const text = trigger?.text ?? firstNonEmptyString([msg.text, msg.formattedText], 4000);
+              if (!text) continue;
+              const senderName =
+                trigger?.senderName ??
+                (firstNonEmptyString([msg.sender.displayName, msg.sender.email, msg.sender.name], 120) ??
+                  'Unknown');
+              const senderEmail = trigger?.senderEmail ?? firstNonEmptyString([msg.sender.email], 200);
+
+              collected.push({
+                eventId: msgName,
+                senderName,
+                senderEmail,
+                isSelf: isOwner,
+                text,
+                sentAt: new Date(item.createTimeMs).toISOString(),
+                receivedAt: new Date(item.createTimeMs).toISOString(),
+                jumpUrl: trigger?.jumpUrl ?? jumpUrl,
+              });
+            }
+            payloadMessages = collected.slice(-this.maxMessagesPerBatch);
+          } else {
+            const batchTargets = unrepliedTargets.slice(0, this.maxMessagesPerBatch);
+            payloadMessages = batchTargets.map((t) => ({
+              eventId: t.messageName,
+              senderName: t.senderName,
+              senderEmail: t.senderEmail,
+              isSelf: false,
+              text: t.text,
+              sentAt: new Date(t.createTimeMs).toISOString(),
+              receivedAt: new Date(t.createTimeMs).toISOString(),
+              jumpUrl: t.jumpUrl,
+            }));
+          }
 
           const payload: GoogleChatOrcaWebhookPayload = {
             schemaVersion: SCHEMA_VERSION,
             platform: 'google_chat',
             scope: batchScope,
             reason: batchReason,
+            handlingStatus: handling.status,
+            handling,
             conversationKey,
             space: {
               id: spaceName,
@@ -939,9 +1037,13 @@ export class GoogleChatPoller {
             messages: payloadMessages,
             timing: {
               firstReceivedAt: new Date(firstTargetMs).toISOString(),
-              lastReceivedAt: new Date(lastTargetMs).toISOString(),
+              lastReceivedAt: new Date(lastActivityMs).toISOString(),
               dispatchedAt: new Date(now).toISOString(),
               elapsedMs: Math.max(0, now - firstTargetMs),
+              debounceMs: this.debounceMs,
+              maxWaitMs: effectiveMaxWaitMs,
+              quietMs: Math.max(0, now - lastActivityMs),
+              flushedByMaxWait,
             },
             jumpUrl,
           };
@@ -956,6 +1058,25 @@ export class GoogleChatPoller {
               stateDirty = true;
               this.stats.dispatchedBatches += 1;
               cycleDispatchedBatches += 1;
+              if (handling.status === 'unreplied') {
+                this.stats.dispatchedUnreplied += 1;
+                cycleDispatchedUnreplied += 1;
+              } else {
+                this.stats.dispatchedHandled += 1;
+                cycleDispatchedHandled += 1;
+              }
+              if (flushedByMaxWait) {
+                this.stats.flushedByMaxWait += 1;
+                cycleFlushedByMaxWait += 1;
+              }
+              if (ownerReplied) {
+                this.stats.handledByOwnerReply += 1;
+                cycleHandledByOwnerReply += 1;
+              }
+              if (ownerReacted) {
+                this.stats.handledByOwnerReaction += 1;
+                cycleHandledByOwnerReaction += 1;
+              }
             } else {
               cycleErrors += 1;
               this.stats.errors += 1;
@@ -976,6 +1097,11 @@ export class GoogleChatPoller {
         skippedBecauseBusy: false,
         activeSpacesScanned: cycleActiveSpacesScanned,
         dispatchedBatches: cycleDispatchedBatches,
+        dispatchedUnreplied: cycleDispatchedUnreplied,
+        dispatchedHandled: cycleDispatchedHandled,
+        flushedByMaxWait: cycleFlushedByMaxWait,
+        handledByOwnerReply: cycleHandledByOwnerReply,
+        handledByOwnerReaction: cycleHandledByOwnerReaction,
         skippedByOwnerReply: cycleSkippedByOwnerReply,
         skippedByOwnerReaction: cycleSkippedByOwnerReaction,
         errors: cycleErrors,

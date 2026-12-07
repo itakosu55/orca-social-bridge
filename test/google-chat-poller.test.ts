@@ -147,7 +147,8 @@ describe('Google Chat 定期ポーラー: 設定・30分判定・Sliding Window�
     expect(defCfg.googleChatPoller?.windowMs).toBe(7_200_000);
     expect(defCfg.googleChatPoller?.maxSpaces).toBe(20);
     expect(defCfg.googleChatPoller?.debounceMs).toBe(1_800_000);
-    expect(defCfg.googleChatPoller?.maxWaitMs).toBe(7_200_000);
+    expect(defCfg.googleChatPoller?.maxWaitMs).toBe(5_400_000);
+    expect(defCfg.googleChatPoller?.deliverHandled).toBe(true);
     expect(defCfg.googleChatPoller?.includeMentionAll).toBe(true);
     expect(defCfg.googleChatPoller?.stateFile).toBe(
       join(dir, 'data', 'google-chat-poller-state.json'),
@@ -574,26 +575,45 @@ describe('Google Chat 定期ポーラー: 設定・30分判定・Sliding Window�
     });
     pollers.push(poller);
 
-    // 10:35: th_3 は 30 分経過で配送、th_2 はオーナー返信済みスキップ、th_1 は t1_m1 スキップ・t1_m2 待機中(25分)
+    // 10:35: th_3 は unreplied で配送、th_2 は owner_replied（t2_owner 同梱）で配送、th_1 は t1_m2(10:10) から 25 分なので待機中
     clock.setNow(t0 + 35 * 60_000);
     const res1 = await poller.pollOnce();
-    expect(res1.skippedByOwnerReply).toBe(2); // t1_m1 と t2_m1
-    expect(res1.dispatchedBatches).toBe(1);
-    expect(delivered).toHaveLength(1);
-    expect(delivered[0]!.threadId).toBe('spaces/ROOM_R/threads/th_3');
+    expect(res1.skippedByOwnerReply).toBe(0);
+    expect(res1.handledByOwnerReply).toBe(1);
+    expect(res1.dispatchedBatches).toBe(2);
+    expect(delivered).toHaveLength(2);
+    const th3Hook = delivered.find((p) => p.threadId === 'spaces/ROOM_R/threads/th_3')!;
+    expect(th3Hook.handlingStatus).toBe('unreplied');
+    expect(th3Hook.handling.requiresReplyDraft).toBe(true);
+    const th2Hook = delivered.find((p) => p.threadId === 'spaces/ROOM_R/threads/th_2')!;
+    expect(th2Hook.handlingStatus).toBe('owner_replied');
+    expect(th2Hook.handling).toMatchObject({
+      status: 'owner_replied',
+      requiresReplyDraft: false,
+      ownerReplied: true,
+    });
+    expect(th2Hook.messages.map((m) => ({ id: m.eventId, isSelf: m.isSelf }))).toEqual([
+      { id: 'spaces/ROOM_R/messages/t2_m1', isSelf: false },
+      { id: 'spaces/ROOM_R/messages/t2_owner', isSelf: true },
+    ]);
 
-    // 10:40: th_1 の追加メンション t1_m2 のみ 30 分経過で配送（t1_m1 は二重計上も再送もされない）
+    // 10:40: th_1 は t1_m2(10:10) が t1_owner(10:05) より後のため unreplied として全経緯 (t1_m1, t1_owner, t1_m2) を配送
     clock.setNow(t0 + 40 * 60_000);
     const res2 = await poller.pollOnce();
-    expect(res2.skippedByOwnerReply).toBe(0);
     expect(res2.dispatchedBatches).toBe(1);
-    expect(delivered).toHaveLength(2);
-    expect(delivered[1]!.threadId).toBe('spaces/ROOM_R/threads/th_1');
-    expect(delivered[1]!.messages).toHaveLength(1);
-    expect(delivered[1]!.messages[0]!.eventId).toBe('spaces/ROOM_R/messages/t1_m2');
+    expect(delivered).toHaveLength(3);
+    const th1Hook = delivered[2]!;
+    expect(th1Hook.threadId).toBe('spaces/ROOM_R/threads/th_1');
+    expect(th1Hook.handlingStatus).toBe('unreplied');
+    expect(th1Hook.handling.requiresReplyDraft).toBe(true);
+    expect(th1Hook.messages.map((m) => ({ id: m.eventId, isSelf: m.isSelf }))).toEqual([
+      { id: 'spaces/ROOM_R/messages/t1_m1', isSelf: false },
+      { id: 'spaces/ROOM_R/messages/t1_owner', isSelf: true },
+      { id: 'spaces/ROOM_R/messages/t1_m2', isSelf: false },
+    ]);
   });
 
-  it('30分経過時の reactions.list でオーナーリアクションがあればスキップし、API エラー時はフェイルオープンで配送すること', async () => {
+  it('30分経過時の reactions.list でオーナーリアクションがあれば owner_reacted で配送し、API エラー時はフェイルオープン unreplied で配送すること', async () => {
     const dir = makeTempDir(tempDirs);
     const tokenFile = join(dir, 'oauth.json');
     const t0 = Date.parse('2026-12-06T01:00:00.000Z');
@@ -688,26 +708,30 @@ describe('Google Chat 定期ポーラー: 設定・30分判定・Sliding Window�
     await poller.pollOnce();
     expect(reactionCalls).toHaveLength(0);
 
-    // 30分経過後: rx_skip はスキップ、rx_err は 500 エラーでもフェイルオープン配送
+    // 30分経過後: rx_skip は owner_reacted、rx_err は 500 エラーでもフェイルオープン unreplied で配送
     clock.setNow(t0 + 30 * 60_000);
     const res = await poller.pollOnce();
     expect(reactionCalls).toEqual(['rx_skip', 'rx_err']);
-    expect(res.skippedByOwnerReaction).toBe(1);
-    expect(res.dispatchedBatches).toBe(1);
-    expect(delivered).toHaveLength(1);
-    expect(delivered[0]!.messages[0]!.eventId).toBe('spaces/ROOM_RX/messages/rx_err');
-    expect(
-      logs.some((l) =>
-        l.includes('[INFO] Google Chat オーナー対応済み (owner_reaction) を検知し Orca Webhook 配送をスキップしました'),
-      ),
-    ).toBe(true);
+    expect(res.skippedByOwnerReaction).toBe(0);
+    expect(res.handledByOwnerReaction).toBe(1);
+    expect(res.dispatchedBatches).toBe(2);
+    expect(delivered).toHaveLength(2);
+    const reactedHook = delivered.find((p) => p.threadId === 'spaces/ROOM_RX/threads/th_skip')!;
+    expect(reactedHook.handlingStatus).toBe('owner_reacted');
+    expect(reactedHook.handling).toMatchObject({
+      status: 'owner_reacted',
+      requiresReplyDraft: false,
+      ownerReacted: true,
+    });
+    const errHook = delivered.find((p) => p.threadId === 'spaces/ROOM_RX/threads/th_err')!;
+    expect(errHook.handlingStatus).toBe('unreplied');
+    expect(errHook.handling.requiresReplyDraft).toBe(true);
 
-    // 次回ポーリングでリアクションスキップ済みメッセージが再判定されないこと
+    // 次回ポーリングで配送済みメッセージが再判定されないこと
     clock.setNow(t0 + 33 * 60_000);
     const res2 = await poller.pollOnce();
-    expect(res2.skippedByOwnerReaction).toBe(0);
     expect(res2.dispatchedBatches).toBe(0);
-    expect(delivered).toHaveLength(1);
+    expect(delivered).toHaveLength(2);
   });
 
   it('DM (DIRECT_MESSAGE) の他人発メッセージが30分後に reason="dm" で配送され、Bot・空本文・他者メンションは無視されること', async () => {

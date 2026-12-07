@@ -896,13 +896,18 @@ describe('Phase 3: bridge-daemon + SQLite + MCP + CLI 結合テスト', () => {
 
     expect(receivedWebhooks).toHaveLength(2);
     const bfHook = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:dm-bf');
-    expect(bfHook?.messages.map((m) => m.id)).toEqual([idDmBackfillNewer]);
+    expect(bfHook?.handlingStatus).toBe('unreplied');
+    expect(bfHook?.handling.requiresReplyDraft).toBe(true);
+    expect(bfHook?.messages.map((m) => m.id)).toEqual([idDmBackfillOld, idDmBackfillNewer]);
+    expect(bfHook?.recentContext.some((c) => c.id === idDmBackfillSelf && c.isSelf)).toBe(true);
     expect(bfHook?.timing).toMatchObject({
       delayMs: 120,
       wasRestoredAfterRestart: false,
     });
     const optinHook = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:ch-optin');
-    expect(optinHook?.messages.map((m) => m.id)).toEqual([idOptInMention]);
+    expect(optinHook?.handlingStatus).toBe('unreplied');
+    expect(optinHook?.messages.map((m) => m.id)).toEqual([idStarter, idOptInMention]);
+    expect(optinHook?.recentContext.some((c) => c.id === idThreadReply && c.isSelf)).toBe(true);
 
     // オプトイン外サーバーは /v1/search でヒットする
     const searchRes = await fetch(`${url}/v1/search?q=${encodeURIComponent('オプトイン外サーバー')}`, {

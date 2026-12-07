@@ -1019,16 +1019,33 @@ describe('Phase 4: bridge-daemon + SQLite + Webhook + CLI 結合テスト', () =
       peerCancelable: true,
     });
 
-    expect(receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:ch-cancel-normal')).toBeUndefined();
-    expect(receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:ch-cancel-thread')).toBeUndefined();
+    const normalHandledHook = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:ch-cancel-normal');
+    expect(normalHandledHook?.handlingStatus).toBe('peer_handled');
+    expect(normalHandledHook?.handling).toMatchObject({
+      status: 'peer_handled',
+      requiresReplyDraft: false,
+      peerHandled: true,
+    });
+
+    const threadHandledHook = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:ch-cancel-thread');
+    expect(threadHandledHook?.handlingStatus).toBe('peer_handled');
+    expect(threadHandledHook?.handling).toMatchObject({
+      status: 'peer_handled',
+      requiresReplyDraft: false,
+      peerHandled: true,
+    });
 
     const replyHook = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:ch-cancel-reply');
-    expect(replyHook?.messages.map((m) => m.id)).toEqual([idOtherRequester]);
+    expect(replyHook?.handlingStatus).toBe('unreplied');
+    expect(replyHook?.handling.requiresReplyDraft).toBe(true);
+    expect(replyHook?.messages.map((m) => m.id)).toEqual([idReplyTarget, idOtherRequester]);
 
     const handoffHook = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:ch-handoff');
     expect(handoffHook?.reason).toBe('mention');
-    expect(handoffHook?.messages.map((m) => m.id)).toEqual([idHandoffMsg]);
-    expect(handoffHook?.messages[0]?.peerCancelable).toBe(false);
+    expect(handoffHook?.handlingStatus).toBe('unreplied');
+    expect(handoffHook?.handling.requiresReplyDraft).toBe(true);
+    expect(handoffHook?.messages.map((m) => m.id)).toEqual([sf(40), idHandoffMsg]);
+    expect(handoffHook?.messages[1]?.peerCancelable).toBe(false);
 
     // CLI --roles 出力検証
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});

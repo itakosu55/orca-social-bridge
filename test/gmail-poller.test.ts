@@ -145,7 +145,8 @@ describe('Gmail ローカルポーラー: 設定・OAuth引き継ぎ・初回暴
     expect(defCfg.gmailPoller?.enabled).toBe(false);
     expect(defCfg.gmailPoller?.intervalMs).toBe(180_000);
     expect(defCfg.gmailPoller?.delayMinutes).toBe(30);
-    expect(defCfg.gmailPoller?.maxWaitMs).toBe(7_200_000);
+    expect(defCfg.gmailPoller?.maxWaitMs).toBe(5_400_000);
+    expect(defCfg.gmailPoller?.deliverHandled).toBe(true);
     expect(defCfg.gmailPoller?.bodyMaxChars).toBe(4000);
     expect(defCfg.gmailPoller?.oauthTokenFile).toBe(join(dir, 'data', 'gmail-oauth.json'));
     expect(defCfg.gmailPoller?.stateFile).toBe(join(dir, 'data', 'gmail-poller-state.json'));
@@ -230,6 +231,7 @@ describe('Gmail ローカルポーラー: 設定・OAuth引き継ぎ・初回暴
       oauthClient: new GmailOAuthClient({ tokenFilePath: tokenFile, clock }),
       stateFilePath: stateFile,
       oauthTokenFilePath: tokenFile,
+      deliverHandled: false,
       clock,
       deliver: async (payload) => {
         delivered.push(payload);
@@ -573,7 +575,7 @@ describe('Gmail ローカルポーラー: 設定・OAuth引き継ぎ・初回暴
     ]);
   });
 
-  it('発火直前 Precheck により返信済み・アーカイブ済み・ゴミ箱移動・既読（cancelOnRead=true時）をキャンセルすること', async () => {
+  it('レガシーモード (deliverHandled=false) で返信済み・アーカイブ済み・既読（cancelOnRead=true時）をキャンセルすること', async () => {
     const dir = makeTempDir(tempDirs);
     const tokenFile = join(dir, 'gmail-oauth.json');
     const stateFile = join(dir, 'gmail-poller-state.json');
@@ -629,6 +631,7 @@ describe('Gmail ローカルポーラー: 設定・OAuth引き継ぎ・初回暴
       oauthClient: new GmailOAuthClient({ tokenFilePath: tokenFile, clock }),
       stateFilePath: stateFile,
       oauthTokenFilePath: tokenFile,
+      deliverHandled: false,
       filterConfig: parseGmailFilterConfig({
         cancelOnArchive: true,
         cancelOnRead: true,

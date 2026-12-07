@@ -81,7 +81,7 @@ describe('Google Chat Webhook: 設定ロードとセキュリティ制約', () =
     expect(defaultCfg.googleChatWebhook?.host).toBe('127.0.0.1');
     expect(defaultCfg.googleChatWebhook?.port).toBe(48732);
     expect(defaultCfg.googleChatWebhook?.debounceMs).toBe(1_800_000);
-    expect(defaultCfg.googleChatWebhook?.maxWaitMs).toBe(7_200_000);
+    expect(defaultCfg.googleChatWebhook?.maxWaitMs).toBe(5_400_000);
 
     // ループバック以外のホストを拒否
     expect(() =>

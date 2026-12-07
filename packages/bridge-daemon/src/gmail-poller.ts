@@ -20,6 +20,7 @@ import {
   evaluateGmailMessage,
   parseEmailAddresses,
   parseGmailFilterConfig,
+  resolveWebhookHandlingMeta,
   safeTruncate,
   systemClock,
   type Clock,
@@ -49,7 +50,7 @@ import type { GoogleChatTokenProvider } from './google-chat-reply-checker.js';
 const DEFAULT_GMAIL_API_BASE_URL = 'https://gmail.googleapis.com/gmail/v1';
 const DEFAULT_POLL_INTERVAL_MS = 180_000; // 3 分
 const DEFAULT_DELAY_MINUTES = 30;
-const DEFAULT_MAX_WAIT_MS = 7_200_000; // 2 時間
+const DEFAULT_MAX_WAIT_MS = 5_400_000; // 90 分
 const DEFAULT_MAX_MESSAGES_PER_BATCH = 20;
 const DEFAULT_MAX_HISTORY_PAGES = 10;
 const DEFAULT_MAX_PROCESSED_ENTRIES = 10_000;
@@ -180,7 +181,9 @@ export interface GmailPollerOptions {
   webhookMaxAttempts?: number;
   pollIntervalMs?: number;
   delayMinutes?: number;
+  maxWaitMinutes?: number;
   maxWaitMs?: number;
+  deliverHandled?: boolean;
   maxMessagesPerBatch?: number;
   maxBodyChars?: number;
   maxHistoryPages?: number;
@@ -209,9 +212,16 @@ export interface GmailPollerStats {
   pendingCount: number;
   intervalMs: number;
   delayMinutes: number;
+  maxWaitMinutes: number;
+  deliverHandled: boolean;
   pollCycles: number;
   messagesEvaluated: number;
   dispatchedBatches: number;
+  dispatchedUnreplied: number;
+  dispatchedHandled: number;
+  flushedByMaxWait: number;
+  handledByOwnerReply: number;
+  handledByArchive: number;
   skippedByNoiseFilter: number;
   skippedByOwnerReply: number;
   skippedByArchive: number;
@@ -226,6 +236,11 @@ export interface GmailPollOnceResult {
   initializedCursor: boolean;
   messagesEvaluated: number;
   dispatchedBatches: number;
+  dispatchedUnreplied: number;
+  dispatchedHandled: number;
+  flushedByMaxWait: number;
+  handledByOwnerReply: number;
+  handledByArchive: number;
   skippedByNoiseFilter: number;
   skippedByOwnerReply: number;
   skippedByArchive: number;
@@ -307,6 +322,7 @@ export class GmailPoller {
   private readonly pollIntervalMs: number;
   private readonly defaultDelayMinutes: number;
   private readonly maxWaitMs: number;
+  private readonly deliverHandled: boolean;
   private readonly maxMessagesPerBatch: number;
   private readonly maxBodyChars: number;
   private readonly maxHistoryPages: number;
@@ -348,6 +364,11 @@ export class GmailPoller {
     pollCycles: 0,
     messagesEvaluated: 0,
     dispatchedBatches: 0,
+    dispatchedUnreplied: 0,
+    dispatchedHandled: 0,
+    flushedByMaxWait: 0,
+    handledByOwnerReply: 0,
+    handledByArchive: 0,
     skippedByNoiseFilter: 0,
     skippedByOwnerReply: 0,
     skippedByArchive: 0,
@@ -360,7 +381,11 @@ export class GmailPoller {
     this.oauthClient = opts.oauthClient;
     this.pollIntervalMs = Math.max(1, opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
     this.defaultDelayMinutes = Math.max(0, opts.delayMinutes ?? DEFAULT_DELAY_MINUTES);
-    this.maxWaitMs = Math.max(0, opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
+    this.maxWaitMs =
+      opts.maxWaitMinutes !== undefined
+        ? Math.max(0, Math.round(opts.maxWaitMinutes * 60_000))
+        : Math.max(0, opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS);
+    this.deliverHandled = opts.deliverHandled ?? true;
     this.maxMessagesPerBatch = Math.max(1, opts.maxMessagesPerBatch ?? DEFAULT_MAX_MESSAGES_PER_BATCH);
     this.maxBodyChars = Math.max(100, opts.maxBodyChars ?? DEFAULT_GMAIL_BODY_MAX_CHARS);
     this.maxHistoryPages = Math.max(1, opts.maxHistoryPages ?? DEFAULT_MAX_HISTORY_PAGES);
@@ -481,11 +506,32 @@ export class GmailPoller {
     }
   }
 
+  private getEffectiveDelayMs(): number {
+    const delayMinutes =
+      this.activeFilterConfig.delayMinutes !== undefined
+        ? this.activeFilterConfig.delayMinutes
+        : this.defaultDelayMinutes;
+    return Math.max(0, Math.round(delayMinutes * 60_000));
+  }
+
+  private getEffectiveMaxWaitMs(delayMs: number): number {
+    const rawMaxWaitMs =
+      this.activeFilterConfig.maxWaitMinutes !== undefined
+        ? Math.max(0, Math.round(this.activeFilterConfig.maxWaitMinutes * 60_000))
+        : this.maxWaitMs;
+    return rawMaxWaitMs > 0 ? Math.max(delayMs, rawMaxWaitMs) : 0;
+  }
+
+  private getEffectiveDeliverHandled(): boolean {
+    return this.activeFilterConfig.deliverHandled ?? this.deliverHandled;
+  }
+
   getStats(): GmailPollerStats {
     const effectiveDelayMinutes =
       this.activeFilterConfig.delayMinutes !== undefined
         ? this.activeFilterConfig.delayMinutes
         : this.defaultDelayMinutes;
+    const effectiveMaxWaitMs = this.getEffectiveMaxWaitMs(Math.round(effectiveDelayMinutes * 60_000));
     return {
       enabled: true,
       authenticated: this.authenticated,
@@ -493,9 +539,16 @@ export class GmailPoller {
       pendingCount: this.pendingThreads.size,
       intervalMs: this.pollIntervalMs,
       delayMinutes: effectiveDelayMinutes,
+      maxWaitMinutes: Math.round((effectiveMaxWaitMs / 60_000) * 10) / 10,
+      deliverHandled: this.getEffectiveDeliverHandled(),
       pollCycles: this.stats.pollCycles,
       messagesEvaluated: this.stats.messagesEvaluated,
       dispatchedBatches: this.stats.dispatchedBatches,
+      dispatchedUnreplied: this.stats.dispatchedUnreplied,
+      dispatchedHandled: this.stats.dispatchedHandled,
+      flushedByMaxWait: this.stats.flushedByMaxWait,
+      handledByOwnerReply: this.stats.handledByOwnerReply,
+      handledByArchive: this.stats.handledByArchive,
       skippedByNoiseFilter: this.stats.skippedByNoiseFilter,
       skippedByOwnerReply: this.stats.skippedByOwnerReply,
       skippedByArchive: this.stats.skippedByArchive,
@@ -513,6 +566,11 @@ export class GmailPoller {
         initializedCursor: false,
         messagesEvaluated: 0,
         dispatchedBatches: 0,
+        dispatchedUnreplied: 0,
+        dispatchedHandled: 0,
+        flushedByMaxWait: 0,
+        handledByOwnerReply: 0,
+        handledByArchive: 0,
         skippedByNoiseFilter: 0,
         skippedByOwnerReply: 0,
         skippedByArchive: 0,
@@ -844,11 +902,34 @@ export class GmailPoller {
     let cycleInitializedCursor = false;
     let cycleMessagesEvaluated = 0;
     let cycleDispatchedBatches = 0;
+    let cycleDispatchedUnreplied = 0;
+    let cycleDispatchedHandled = 0;
+    let cycleFlushedByMaxWait = 0;
+    let cycleHandledByOwnerReply = 0;
+    let cycleHandledByArchive = 0;
     let cycleSkippedByNoiseFilter = 0;
     let cycleSkippedByOwnerReply = 0;
     let cycleSkippedByArchive = 0;
     let cycleSkippedByRead = 0;
     let cycleErrors = 0;
+
+    const buildEarlyReturn = (): GmailPollOnceResult => ({
+      executed: true,
+      skippedBecauseBusy: false,
+      initializedCursor: cycleInitializedCursor,
+      messagesEvaluated: 0,
+      dispatchedBatches: 0,
+      dispatchedUnreplied: 0,
+      dispatchedHandled: 0,
+      flushedByMaxWait: 0,
+      handledByOwnerReply: 0,
+      handledByArchive: 0,
+      skippedByNoiseFilter: 0,
+      skippedByOwnerReply: 0,
+      skippedByArchive: 0,
+      skippedByRead: 0,
+      errors: cycleErrors,
+    });
 
     try {
       let accessToken: string;
@@ -872,18 +953,7 @@ export class GmailPoller {
             err instanceof Error ? err.message : String(err),
           );
         }
-        return {
-          executed: true,
-          skippedBecauseBusy: false,
-          initializedCursor: false,
-          messagesEvaluated: 0,
-          dispatchedBatches: 0,
-          skippedByNoiseFilter: 0,
-          skippedByOwnerReply: 0,
-          skippedByArchive: 0,
-          skippedByRead: 0,
-          errors: cycleErrors,
-        };
+        return buildEarlyReturn();
       }
 
       // 初回起動時（historyId 未初期化）は過去メールを遡及通知せず、現在時点の historyId でカーソル初期化する
@@ -911,18 +981,7 @@ export class GmailPoller {
             err instanceof Error ? err.message : String(err),
           );
         }
-        return {
-          executed: true,
-          skippedBecauseBusy: false,
-          initializedCursor: cycleInitializedCursor,
-          messagesEvaluated: 0,
-          dispatchedBatches: 0,
-          skippedByNoiseFilter: 0,
-          skippedByOwnerReply: 0,
-          skippedByArchive: 0,
-          skippedByRead: 0,
-          errors: cycleErrors,
-        };
+        return buildEarlyReturn();
       }
 
       if (
@@ -942,11 +1001,10 @@ export class GmailPoller {
       }
 
       const ownerEmails = this.buildOwnerEmails(tokenOwnerEmail);
-      const delayMinutes =
-        this.activeFilterConfig.delayMinutes !== undefined
-          ? this.activeFilterConfig.delayMinutes
-          : this.defaultDelayMinutes;
-      const delayMs = Math.max(0, Math.round(delayMinutes * 60_000));
+      const delayMs = this.getEffectiveDelayMs();
+      const delayMinutes = Math.round((delayMs / 60_000) * 10) / 10;
+      const effectiveMaxWaitMs = this.getEffectiveMaxWaitMs(delayMs);
+      const deliverHandled = this.getEffectiveDeliverHandled();
 
       // 1. history.list で差分取得
       try {
@@ -1082,9 +1140,25 @@ export class GmailPoller {
 
             if (!decision.matched || !decision.reason) {
               this.markProcessed(msg.id, msgTimeMs, now);
+              stateDirty = true;
+
+              // Plan A: 保留中スレッドへのオーナー返信は静穏デバウンスを延長する（新規スレッドは起こさない）
+              if (decision.excludeReason === 'owner_sent' && deliverHandled) {
+                const existingThread = this.pendingThreads.get(msg.threadId);
+                if (existingThread) {
+                  existingThread.lastReceivedAtMs = Math.max(existingThread.lastReceivedAtMs, msgTimeMs);
+                  if (!existingThread.immediate) {
+                    const nextDue = existingThread.lastReceivedAtMs + delayMs;
+                    const maxDue =
+                      effectiveMaxWaitMs > 0 ? existingThread.firstReceivedAtMs + effectiveMaxWaitMs : null;
+                    existingThread.dueAtMs = maxDue !== null ? Math.min(nextDue, maxDue) : nextDue;
+                  }
+                }
+                continue;
+              }
+
               this.stats.skippedByNoiseFilter += 1;
               cycleSkippedByNoiseFilter += 1;
-              stateDirty = true;
               continue;
             }
 
@@ -1093,8 +1167,8 @@ export class GmailPoller {
             if (!existingThread) {
               const rawDue = decision.immediate ? now : msgTimeMs + effectiveDelayMs;
               const maxDue =
-                !decision.immediate && this.maxWaitMs > 0
-                  ? msgTimeMs + Math.max(effectiveDelayMs, this.maxWaitMs)
+                !decision.immediate && effectiveMaxWaitMs > 0
+                  ? msgTimeMs + effectiveMaxWaitMs
                   : null;
               this.pendingThreads.set(msg.threadId, {
                 threadId: msg.threadId,
@@ -1125,8 +1199,8 @@ export class GmailPoller {
               } else if (!existingThread.immediate) {
                 const nextDue = existingThread.lastReceivedAtMs + effectiveDelayMs;
                 const maxDue =
-                  this.maxWaitMs > 0
-                    ? existingThread.firstReceivedAtMs + Math.max(effectiveDelayMs, this.maxWaitMs)
+                  effectiveMaxWaitMs > 0
+                    ? existingThread.firstReceivedAtMs + effectiveMaxWaitMs
                     : null;
                 existingThread.dueAtMs = maxDue !== null ? Math.min(nextDue, maxDue) : nextDue;
               }
@@ -1190,31 +1264,6 @@ export class GmailPoller {
           .map((m, idx) => ({ msg: m, timeMs: parseMessageTimestampMs(m, now), idx }))
           .sort((a, b) => a.timeMs - b.timeMs || a.idx - b.idx);
 
-        // Precheck 1: 保留中の最初の受信時刻以降に、オーナー自身からの送信メッセージ（SENT ラベルまたはオーナー From）が存在するか
-        const hasOwnerReply = threadMsgs.some(({ msg, timeMs }) => {
-          if (!msg.id || entry.messageIds.includes(msg.id)) return false;
-          if (timeMs < entry.firstReceivedAtMs) return false;
-          const labels = new Set((msg.labelIds ?? []).map((l) => l.toUpperCase()));
-          if (labels.has('SENT')) return true;
-          const fromParsed = parseEmailAddresses(getGmailHeaderValue(msg.payload?.headers, 'From'));
-          const fromEmail = fromParsed[0]?.email ?? '';
-          return fromEmail.length > 0 && ownerEmailSet.has(fromEmail);
-        });
-
-        if (hasOwnerReply) {
-          this.pendingThreads.delete(entry.threadId);
-          for (const mid of entry.messageIds) {
-            this.markProcessed(mid, entry.lastReceivedAtMs, now);
-          }
-          this.stats.skippedByOwnerReply += 1;
-          cycleSkippedByOwnerReply += 1;
-          stateDirty = true;
-          this.logger?.info(
-            `Gmail オーナー返信済みを検知し Orca Webhook 配送をキャンセルしました (threadId=${entry.threadId})`,
-          );
-          continue;
-        }
-
         // 対象メッセージ抽出
         const pendingIdSet = new Set(entry.messageIds);
         const targetEntries = threadMsgs.filter(({ msg }) => msg.id && pendingIdSet.has(msg.id));
@@ -1228,30 +1277,139 @@ export class GmailPoller {
           continue;
         }
 
-        // Precheck 2: cancelOnArchive（INBOX ラベルなし、または TRASH / SPAM 移動済み）
-        if (this.activeFilterConfig.cancelOnArchive) {
-          const anyActiveInInbox = targetEntries.some(({ msg }) => {
-            const labels = new Set((msg.labelIds ?? []).map((l) => l.toUpperCase()));
-            return labels.has('INBOX') && !labels.has('TRASH') && !labels.has('SPAM');
-          });
-          if (!anyActiveInInbox) {
-            this.pendingThreads.delete(entry.threadId);
-            for (const mid of entry.messageIds) {
-              this.markProcessed(mid, entry.lastReceivedAtMs, now);
+        const threadLabelIds = new Set<string>();
+        for (const { msg } of threadMsgs) {
+          for (const lid of msg.labelIds ?? []) {
+            threadLabelIds.add(lid);
+          }
+        }
+        await this.refreshLabelCacheIfUnknown(accessToken, [...threadLabelIds], now);
+
+        const blockedLabelSet = new Set(
+          this.activeFilterConfig.blockedLabels.map((l) => l.trim().toLowerCase()).filter(Boolean),
+        );
+        const isStrictlyExcluded = (msg: GmailMessageResource): boolean => {
+          const ids = msg.labelIds ?? [];
+          const upper = new Set(ids.map((l) => l.toUpperCase()));
+          if (upper.has('TRASH') || upper.has('SPAM') || upper.has('DRAFT')) {
+            return true;
+          }
+          if (blockedLabelSet.size > 0) {
+            const names = this.resolveLabelNames(ids);
+            for (const cand of [...ids, ...names]) {
+              if (blockedLabelSet.has(cand.trim().toLowerCase())) {
+                return true;
+              }
             }
+          }
+          return false;
+        };
+
+        const isOwnerMessage = (msg: GmailMessageResource): boolean => {
+          const labels = new Set((msg.labelIds ?? []).map((l) => l.toUpperCase()));
+          if (labels.has('SENT')) return true;
+          const fromParsed = parseEmailAddresses(getGmailHeaderValue(msg.payload?.headers, 'From'));
+          const fromEmail = fromParsed[0]?.email ?? '';
+          return fromEmail.length > 0 && ownerEmailSet.has(fromEmail);
+        };
+
+        // TRASH / SPAM / DRAFT / blockedLabels は厳格に除外する
+        const activeTargetEntries = targetEntries.filter(({ msg }) => !isStrictlyExcluded(msg));
+        if (activeTargetEntries.length === 0) {
+          this.pendingThreads.delete(entry.threadId);
+          for (const mid of entry.messageIds) {
+            this.markProcessed(mid, entry.lastReceivedAtMs, now);
+          }
+          if (deliverHandled) {
+            this.stats.skippedByNoiseFilter += 1;
+            cycleSkippedByNoiseFilter += 1;
+          } else {
             this.stats.skippedByArchive += 1;
             cycleSkippedByArchive += 1;
-            stateDirty = true;
-            this.logger?.info(
-              `Gmail アーカイブ/ゴミ箱/迷惑メール移動済みを検知し Orca Webhook 配送をキャンセルしました (threadId=${entry.threadId})`,
-            );
-            continue;
+          }
+          stateDirty = true;
+          this.logger?.info(
+            `Gmail ゴミ箱/迷惑メール/除外ラベルを検知し Orca Webhook 配送をスキップしました (threadId=${entry.threadId})`,
+          );
+          continue;
+        }
+
+        const ownerSentMsgs = threadMsgs.filter(({ msg, timeMs }) => {
+          if (!msg.id || pendingIdSet.has(msg.id)) return false;
+          if (timeMs < entry.firstReceivedAtMs) return false;
+          if (isStrictlyExcluded(msg)) return false;
+          return isOwnerMessage(msg);
+        });
+
+        // Plan A: threads.get で取得した最新のオーナー返信がデバウンス期限を延長すべき場合は再スケジュール
+        if (deliverHandled && !entry.immediate) {
+          let latestObservedActivityMs = entry.lastReceivedAtMs;
+          for (const { timeMs } of activeTargetEntries) {
+            if (timeMs > latestObservedActivityMs) latestObservedActivityMs = timeMs;
+          }
+          for (const { timeMs } of ownerSentMsgs) {
+            if (timeMs > latestObservedActivityMs) latestObservedActivityMs = timeMs;
+          }
+          if (latestObservedActivityMs > entry.lastReceivedAtMs) {
+            entry.lastReceivedAtMs = latestObservedActivityMs;
+            const nextDue = latestObservedActivityMs + delayMs;
+            const maxDue =
+              effectiveMaxWaitMs > 0 ? entry.firstReceivedAtMs + effectiveMaxWaitMs : null;
+            entry.dueAtMs = maxDue !== null ? Math.min(nextDue, maxDue) : nextDue;
+            if (entry.dueAtMs > now) {
+              stateDirty = true;
+              continue;
+            }
           }
         }
 
-        // Precheck 3: cancelOnRead（対象メッセージがすべて既読 = UNREAD なし）
-        if (this.activeFilterConfig.cancelOnRead) {
-          const anyUnread = targetEntries.some(({ msg }) =>
+        let latestTargetMs = entry.firstReceivedAtMs;
+        for (const { timeMs } of activeTargetEntries) {
+          if (timeMs > latestTargetMs) latestTargetMs = timeMs;
+        }
+        const latestOwnerReplyMs =
+          ownerSentMsgs.length > 0 ? Math.max(...ownerSentMsgs.map((x) => x.timeMs)) : null;
+
+        const hasOwnerReply = deliverHandled
+          ? latestOwnerReplyMs !== null && latestOwnerReplyMs >= latestTargetMs
+          : ownerSentMsgs.length > 0;
+
+        if (!deliverHandled && hasOwnerReply) {
+          this.pendingThreads.delete(entry.threadId);
+          for (const mid of entry.messageIds) {
+            this.markProcessed(mid, entry.lastReceivedAtMs, now);
+          }
+          this.stats.skippedByOwnerReply += 1;
+          cycleSkippedByOwnerReply += 1;
+          stateDirty = true;
+          this.logger?.info(
+            `Gmail オーナー返信済みを検知し Orca Webhook 配送をキャンセルしました (threadId=${entry.threadId})`,
+          );
+          continue;
+        }
+
+        const anyActiveInInbox = activeTargetEntries.some(({ msg }) =>
+          (msg.labelIds ?? []).some((l) => l.toUpperCase() === 'INBOX'),
+        );
+        const isArchived = !anyActiveInInbox;
+
+        if (!deliverHandled && this.activeFilterConfig.cancelOnArchive && isArchived) {
+          this.pendingThreads.delete(entry.threadId);
+          for (const mid of entry.messageIds) {
+            this.markProcessed(mid, entry.lastReceivedAtMs, now);
+          }
+          this.stats.skippedByArchive += 1;
+          cycleSkippedByArchive += 1;
+          stateDirty = true;
+          this.logger?.info(
+            `Gmail アーカイブ済み移動を検知し Orca Webhook 配送をキャンセルしました (threadId=${entry.threadId})`,
+          );
+          continue;
+        }
+
+        // Precheck 3: cancelOnRead（レガシー互換 / 明示設定時）
+        if (!deliverHandled && this.activeFilterConfig.cancelOnRead) {
+          const anyUnread = activeTargetEntries.some(({ msg }) =>
             (msg.labelIds ?? []).some((l) => l.toUpperCase() === 'UNREAD'),
           );
           if (!anyUnread) {
@@ -1269,8 +1427,33 @@ export class GmailPoller {
           }
         }
 
-        // Webhook ペイロード構築
-        const batchEntries = targetEntries.slice(0, this.maxMessagesPerBatch);
+        const signals: string[] = [];
+        if (deliverHandled && hasOwnerReply) signals.push('owner_reply');
+        if (deliverHandled && isArchived) signals.push('archived');
+        const handling = resolveWebhookHandlingMeta({
+          ownerReplied: deliverHandled && hasOwnerReply,
+          archived: deliverHandled && isArchived,
+          handledAt: deliverHandled && hasOwnerReply ? latestOwnerReplyMs : null,
+          signals,
+        });
+
+        // Webhook ペイロード構築（Plan A ではオーナー返信を含めた最新スレッドメッセージを同梱）
+        let batchEntries: typeof activeTargetEntries;
+        if (deliverHandled) {
+          const seenMsgIds = new Set<string>();
+          const combined: typeof activeTargetEntries = [];
+          for (const item of [...activeTargetEntries, ...ownerSentMsgs]) {
+            const mid = item.msg.id;
+            if (!mid || seenMsgIds.has(mid)) continue;
+            seenMsgIds.add(mid);
+            combined.push(item);
+          }
+          combined.sort((a, b) => a.timeMs - b.timeMs || a.idx - b.idx);
+          batchEntries = combined.slice(-this.maxMessagesPerBatch);
+        } else {
+          batchEntries = activeTargetEntries.slice(0, this.maxMessagesPerBatch);
+        }
+
         const aggregatedLabelIds = new Set<string>();
         for (const { msg } of batchEntries) {
           for (const lid of msg.labelIds ?? []) {
@@ -1301,6 +1484,7 @@ export class GmailPoller {
             },
             to: toList,
             cc: ccList,
+            isSelf: isOwnerMessage(msg),
             date: new Date(timeMs).toISOString(),
             snippet: safeTruncate(decodeHtmlEntities(msg.snippet ?? ''), 500),
             bodyText: extractGmailBodyText(msg.payload, msg.snippet, this.maxBodyChars),
@@ -1308,15 +1492,30 @@ export class GmailPoller {
           };
         });
 
+        const lastActivityMs = Math.max(
+          entry.lastReceivedAtMs,
+          latestTargetMs,
+          latestOwnerReplyMs ?? 0,
+        );
         const waitingMinutes = entry.immediate
           ? 0
           : Math.round((Math.max(0, now - entry.firstReceivedAtMs) / 60_000) * 10) / 10;
+        const quietMinutes = entry.immediate
+          ? 0
+          : Math.round((Math.max(0, now - lastActivityMs) / 60_000) * 10) / 10;
+        const flushedByMaxWait =
+          !entry.immediate &&
+          effectiveMaxWaitMs > 0 &&
+          now - entry.firstReceivedAtMs >= effectiveMaxWaitMs &&
+          now - lastActivityMs < delayMs;
 
         const payload: GmailOrcaWebhookPayload = {
           platform: 'gmail',
           conversationKey: `gmail:${entry.threadId}`,
           scope: 'email',
           reason: entry.reason,
+          handlingStatus: handling.status,
+          handling,
           threadId: entry.threadId,
           subject,
           matchedRules: [...entry.matchedRules],
@@ -1324,8 +1523,14 @@ export class GmailPoller {
           messages: payloadMessages,
           timing: {
             firstReceivedAt: new Date(entry.firstReceivedAtMs).toISOString(),
+            lastActivityAt: new Date(lastActivityMs).toISOString(),
             triggeredAt: new Date(now).toISOString(),
+            dispatchedAt: new Date(now).toISOString(),
             waitingMinutes,
+            quietMinutes,
+            delayMinutes: entry.immediate ? 0 : delayMinutes,
+            maxWaitMinutes: Math.round((effectiveMaxWaitMs / 60_000) * 10) / 10,
+            flushedByMaxWait,
             immediate: entry.immediate,
           },
           jumpUrl: `https://mail.google.com/mail/u/0/#inbox/${encodeURIComponent(entry.threadId)}`,
@@ -1337,15 +1542,44 @@ export class GmailPoller {
           if (result === 'sent' || result === 'dry-run') {
             this.pendingThreads.delete(entry.threadId);
             for (const mid of entry.messageIds) {
-              this.markProcessed(mid, entry.lastReceivedAtMs, now);
+              this.markProcessed(mid, lastActivityMs, now);
+            }
+            for (const { msg, timeMs } of batchEntries) {
+              if (msg.id) {
+                this.markProcessed(msg.id, timeMs, now);
+              }
             }
             this.stats.dispatchedBatches += 1;
             cycleDispatchedBatches += 1;
+            if (handling.status === 'unreplied') {
+              this.stats.dispatchedUnreplied += 1;
+              cycleDispatchedUnreplied += 1;
+            } else {
+              this.stats.dispatchedHandled += 1;
+              cycleDispatchedHandled += 1;
+            }
+            if (flushedByMaxWait) {
+              this.stats.flushedByMaxWait += 1;
+              cycleFlushedByMaxWait += 1;
+            }
+            if (handling.ownerReplied) {
+              this.stats.handledByOwnerReply += 1;
+              cycleHandledByOwnerReply += 1;
+            }
+            if (handling.archived) {
+              this.stats.handledByArchive += 1;
+              cycleHandledByArchive += 1;
+            }
             stateDirty = true;
           } else if (result === 'dropped') {
             this.pendingThreads.delete(entry.threadId);
             for (const mid of entry.messageIds) {
-              this.markProcessed(mid, entry.lastReceivedAtMs, now);
+              this.markProcessed(mid, lastActivityMs, now);
+            }
+            for (const { msg, timeMs } of batchEntries) {
+              if (msg.id) {
+                this.markProcessed(msg.id, timeMs, now);
+              }
             }
             cycleErrors += 1;
             this.stats.errors += 1;
@@ -1370,6 +1604,11 @@ export class GmailPoller {
         initializedCursor: cycleInitializedCursor,
         messagesEvaluated: cycleMessagesEvaluated,
         dispatchedBatches: cycleDispatchedBatches,
+        dispatchedUnreplied: cycleDispatchedUnreplied,
+        dispatchedHandled: cycleDispatchedHandled,
+        flushedByMaxWait: cycleFlushedByMaxWait,
+        handledByOwnerReply: cycleHandledByOwnerReply,
+        handledByArchive: cycleHandledByArchive,
         skippedByNoiseFilter: cycleSkippedByNoiseFilter,
         skippedByOwnerReply: cycleSkippedByOwnerReply,
         skippedByArchive: cycleSkippedByArchive,

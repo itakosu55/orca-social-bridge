@@ -3,6 +3,7 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  resolveWebhookHandlingMeta,
   safeTruncate,
   sanitizeUrl,
   SCHEMA_VERSION,
@@ -504,11 +505,14 @@ export class GoogleChatPendingQueue {
     }
 
     for (const entry of dueEntries) {
+      const handling = resolveWebhookHandlingMeta();
       const payload: GoogleChatOrcaWebhookPayload = {
         schemaVersion: SCHEMA_VERSION,
         platform: 'google_chat',
         scope: entry.scope,
         reason: entry.reason,
+        handlingStatus: handling.status,
+        handling,
         conversationKey: entry.conversationKey,
         space: { ...entry.space },
         threadId: entry.threadId,
@@ -518,6 +522,13 @@ export class GoogleChatPendingQueue {
           lastReceivedAt: new Date(entry.lastReceivedAt).toISOString(),
           dispatchedAt: new Date(now).toISOString(),
           elapsedMs: Math.max(0, now - entry.firstReceivedAt),
+          debounceMs: this.debounceMs,
+          maxWaitMs: this.maxWaitMs,
+          quietMs: Math.max(0, now - entry.lastReceivedAt),
+          flushedByMaxWait:
+            this.maxWaitMs > 0 &&
+            now - entry.firstReceivedAt >= Math.max(this.debounceMs, this.maxWaitMs) &&
+            now - entry.lastReceivedAt < this.debounceMs,
         },
         jumpUrl: entry.latestJumpUrl,
       };

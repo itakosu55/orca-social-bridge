@@ -43,6 +43,8 @@
   "allowlistSendersBypassNoise": true,
   "excludeNoiseOnDomainOrRecipientMatch": true,
   "delayMinutes": 30,
+  "maxWaitMinutes": 90,
+  "deliverHandled": true,
   "cancelOnArchive": true,
   "cancelOnRead": false,
   "ownerEmails": [

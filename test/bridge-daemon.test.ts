@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createSafeLogger,
+  resolveWebhookHandlingMeta,
   SCHEMA_VERSION,
   type NormalizedMessageEvent,
   type OrcaWebhookPayload,
@@ -232,7 +233,7 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
         body: JSON.stringify({ events: [dm1, dm2] }),
       });
 
-      // 4) 別 DM チャンネルではオーナー返信でデバウンスキャンセルされることを検証
+      // 4) 別 DM チャンネルではオーナー返信で owner_replied としてデバウンス延長後に配送されること（Plan A 既定 ON）
       await fetch(`${url}/v1/events`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
@@ -240,7 +241,7 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
           makeEvent({
             conversationKey: 'discord:channel:dm-cancel',
             channel: { id: 'dm-cancel', name: null, parentId: null },
-            message: { id: 'cancel-1', content: '今お時間ありますか？' },
+            message: { id: 'cancel-1', content: '今お時間ありますか？', timestamp: '2026-11-24T12:00:01.000Z' },
           }),
         ),
       });
@@ -251,7 +252,14 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
           makeEvent({
             conversationKey: 'discord:channel:dm-cancel',
             channel: { id: 'dm-cancel', name: null, parentId: null },
-            message: { id: 'cancel-reply', authorId: 'me', authorName: 'Me', isSelf: true, content: 'はい、大丈夫です！' },
+            message: {
+              id: 'cancel-reply',
+              authorId: 'me',
+              authorName: 'Me',
+              isSelf: true,
+              content: 'はい、大丈夫です！',
+              timestamp: '2026-11-24T12:00:02.000Z',
+            },
           }),
         ),
       });
@@ -275,19 +283,32 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
       await new Promise((r) => setTimeout(r, 320));
       await bridge.tracker.whenIdle();
 
-      expect(receivedWebhooks).toHaveLength(1);
-      const delivered = receivedWebhooks[0]!;
+      expect(receivedWebhooks).toHaveLength(2);
+      const delivered = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:dm-1')!;
+      expect(delivered).toBeDefined();
       expect(delivered.schemaVersion).toBe('1');
       expect(delivered.platform).toBe('discord');
       expect(delivered.source).toBe('browser-cdp');
       expect(delivered.conversationKey).toBe('discord:channel:dm-1');
       expect(delivered.scope).toBe('dm');
       expect(delivered.reason).toBe('dm');
+      expect(delivered.handlingStatus).toBe('unreplied');
+      expect(delivered.handling.requiresReplyDraft).toBe(true);
       expect(delivered.capabilities).toEqual({ canAutoReply: false, canDraftInBrowser: false });
       expect(delivered.messages.map((m) => m.id)).toEqual(['dm-new-1', 'dm-new-2']);
       expect(delivered.messages[0]?.attachments[0]?.filename).toBe('spec.pdf');
       expect(delivered.messages[1]?.forwards[0]?.content).toContain('納期は金曜までです');
       expect(delivered.recentContext.map((c) => c.id)).toEqual(['hist-1']);
+
+      const handledHook = receivedWebhooks.find((w) => w.conversationKey === 'discord:channel:dm-cancel')!;
+      expect(handledHook).toBeDefined();
+      expect(handledHook.handlingStatus).toBe('owner_replied');
+      expect(handledHook.handling).toMatchObject({
+        status: 'owner_replied',
+        requiresReplyDraft: false,
+        ownerReplied: true,
+      });
+      expect(handledHook.recentContext.some((c) => c.id === 'cancel-reply' && c.isSelf)).toBe(true);
 
       // GET /v1/conversations と /v1/messages で通常チャンネル含む全履歴が参照できること
       const convRes = await fetch(`${url}/v1/conversations`, {
@@ -316,6 +337,8 @@ describe('bridge-daemon + orca-sink: 認証・デバウンス・Webhook 配送�
       conversationKey: 'discord:channel:c1',
       scope: 'dm',
       reason: 'dm',
+      handlingStatus: 'unreplied',
+      handling: resolveWebhookHandlingMeta(),
       guild: null,
       channel: { id: 'c1', name: null },
       note: 'note',
