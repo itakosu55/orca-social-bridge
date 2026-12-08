@@ -13,6 +13,12 @@ data/google-chat-poller-state.json
 data/gmail-oauth.json
 data/gmail-poller-state.json
 data/gmail-filter-config.json
+data/cle-browser-profile/
+data/cle-browser-profile.lock
+data/cle-probe-report.*
+data/cle-credentials.json
+data/cle-poller-state.json
+data/cle-config.json
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

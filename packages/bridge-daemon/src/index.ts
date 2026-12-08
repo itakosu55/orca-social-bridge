@@ -20,6 +20,12 @@ export * from './google-chat-webhook-server.js';
 export * from './gmail-mime.js';
 export * from './gmail-oauth.js';
 export * from './gmail-poller.js';
+export * from './cle-state.js';
+export * from './cle-browser.js';
+export * from './cle-api.js';
+export * from './cle-attachments.js';
+export * from './cle-sync.js';
+export * from './cle-auth-cli.js';
 
 async function main(): Promise<void> {
   const config = loadBridgeConfig();
@@ -71,6 +77,15 @@ async function main(): Promise<void> {
     const gmSecret = config.gmailPoller.orcaWebhookSecret ?? '';
     handle.logger.info(
       `Gmail 定期ポーラーを起動しました (intervalMs=${gmStats.intervalMs}, delayMinutes=${gmStats.delayMinutes}, authenticated=${gmStats.authenticated}, dryRun=${config.dryRun || !gmUrl}, webhookSigned=${gmSecret.length > 0})`,
+    );
+  }
+
+  if (handle.cleSync && config.cle?.enabled) {
+    const cleStats = handle.cleSync.getStatus();
+    const cleUrl = config.cle.orcaWebhookUrl ?? config.orcaWebhookUrl;
+    const cleSecret = config.cle.orcaWebhookSecret ?? config.orcaWebhookSecret;
+    handle.logger.info(
+      `大阪大学 CLE 統合を有効化しました (authState=${cleStats.authState}, dailySyncTimeJst=${cleStats.dailySyncTimeJst}, courses=${cleStats.coursesCount}, dryRun=${config.dryRun || !cleUrl}, webhookSigned=${cleSecret.length > 0})`,
     );
   }
 

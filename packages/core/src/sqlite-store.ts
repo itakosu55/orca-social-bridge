@@ -30,12 +30,19 @@ import {
   SCHEMA_VERSION,
   sanitizeSafeRoleIds,
   sanitizeSafeRoleName,
+  selectLatestActiveTermIds,
   stripTransientAttachmentUrl,
   type ActiveConversationSummary,
   type AttachmentDownloadStatus,
   type AttachmentMeta,
   type ChannelCoverageReport,
   type ChannelCoverageStatus,
+  type CleAssignmentAttachmentRef,
+  type CleAssignmentRecord,
+  type CleAssignmentSubmissionStatus,
+  type CleAttachmentSyncRecord,
+  type CleAttachmentSyncStatus,
+  type CleCourseRecord,
   type ConversationScope,
   type ConversationSummary,
   type CoverageCategoryItem,
@@ -52,6 +59,8 @@ import {
   type IngestBatchPayload,
   type ListActiveConversationsOptions,
   type ListActiveConversationsResult,
+  type ListCleAssignmentsOptions,
+  type ListCleCoursesOptions,
   type MentionedUserRef,
   type MessageCaptureOrigin,
   type MessageContextResult,
@@ -381,6 +390,72 @@ CREATE TABLE IF NOT EXISTS message_attachments (
 
 CREATE INDEX IF NOT EXISTS idx_message_attachments_status_ts
   ON message_attachments(download_status, downloaded_at);
+
+CREATE TABLE IF NOT EXISTS cle_courses (
+  course_id TEXT PRIMARY KEY,
+  course_code TEXT NOT NULL,
+  course_name TEXT NOT NULL,
+  term_id TEXT,
+  term_name TEXT,
+  term_start_date TEXT,
+  term_end_date TEXT,
+  ultra_status TEXT NOT NULL DEFAULT 'ULTRA',
+  is_available INTEGER NOT NULL DEFAULT 1,
+  is_closed INTEGER NOT NULL DEFAULT 0,
+  cle_url TEXT,
+  last_synced_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cle_courses_term
+  ON cle_courses(term_id, is_available);
+CREATE INDEX IF NOT EXISTS idx_cle_courses_code
+  ON cle_courses(course_code);
+
+CREATE TABLE IF NOT EXISTS cle_assignments (
+  course_id TEXT NOT NULL REFERENCES cle_courses(course_id) ON DELETE CASCADE,
+  content_id TEXT NOT NULL,
+  column_id TEXT,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  content_handler TEXT,
+  due_date TEXT,
+  submission_status TEXT NOT NULL DEFAULT 'unknown',
+  submitted_at TEXT,
+  score REAL,
+  possible_points REAL,
+  cle_url TEXT,
+  modified_at TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (course_id, content_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cle_assignments_status_due
+  ON cle_assignments(submission_status, due_date);
+CREATE INDEX IF NOT EXISTS idx_cle_assignments_column
+  ON cle_assignments(course_id, column_id);
+
+CREATE TABLE IF NOT EXISTS cle_attachment_sync (
+  attachment_key TEXT PRIMARY KEY,
+  course_id TEXT NOT NULL,
+  content_id TEXT,
+  filename TEXT NOT NULL,
+  mime_type TEXT,
+  source_path TEXT NOT NULL,
+  modified_key TEXT NOT NULL DEFAULT '',
+  file_size INTEGER,
+  local_path TEXT,
+  sha256 TEXT,
+  download_status TEXT NOT NULL DEFAULT 'downloaded',
+  downloaded_at TEXT,
+  purged_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cle_attachment_sync_course_content
+  ON cle_attachment_sync(course_id, content_id);
+CREATE INDEX IF NOT EXISTS idx_cle_attachment_sync_status_dl
+  ON cle_attachment_sync(download_status, downloaded_at);
 `;
 
 const SEARCH_DISCLAIMER =
@@ -1190,6 +1265,71 @@ export class SqliteHistoryStore {
           }
         }
         this.setMetaRaw(db, 'messages_bigram_fts_backfilled_v1', '1', nowIso);
+      });
+    }
+
+    // 6) cle_schema_version = '1'（CLE 専用テーブル群を既存 DB にも冪等作成）
+    if (this.getMetaRaw(db, 'cle_schema_version') !== '1') {
+      this.withTransaction(db, () => {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS cle_courses (
+            course_id TEXT PRIMARY KEY,
+            course_code TEXT NOT NULL,
+            course_name TEXT NOT NULL,
+            term_id TEXT,
+            term_name TEXT,
+            term_start_date TEXT,
+            term_end_date TEXT,
+            ultra_status TEXT NOT NULL DEFAULT 'ULTRA',
+            is_available INTEGER NOT NULL DEFAULT 1,
+            is_closed INTEGER NOT NULL DEFAULT 0,
+            cle_url TEXT,
+            last_synced_at TEXT,
+            updated_at TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_cle_courses_term ON cle_courses(term_id, is_available);
+          CREATE INDEX IF NOT EXISTS idx_cle_courses_code ON cle_courses(course_code);
+
+          CREATE TABLE IF NOT EXISTS cle_assignments (
+            course_id TEXT NOT NULL REFERENCES cle_courses(course_id) ON DELETE CASCADE,
+            content_id TEXT NOT NULL,
+            column_id TEXT,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            content_handler TEXT,
+            due_date TEXT,
+            submission_status TEXT NOT NULL DEFAULT 'unknown',
+            submitted_at TEXT,
+            score REAL,
+            possible_points REAL,
+            cle_url TEXT,
+            modified_at TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (course_id, content_id)
+          );
+          CREATE INDEX IF NOT EXISTS idx_cle_assignments_status_due ON cle_assignments(submission_status, due_date);
+          CREATE INDEX IF NOT EXISTS idx_cle_assignments_column ON cle_assignments(course_id, column_id);
+
+          CREATE TABLE IF NOT EXISTS cle_attachment_sync (
+            attachment_key TEXT PRIMARY KEY,
+            course_id TEXT NOT NULL,
+            content_id TEXT,
+            filename TEXT NOT NULL,
+            mime_type TEXT,
+            source_path TEXT NOT NULL,
+            modified_key TEXT NOT NULL DEFAULT '',
+            file_size INTEGER,
+            local_path TEXT,
+            sha256 TEXT,
+            download_status TEXT NOT NULL DEFAULT 'downloaded',
+            downloaded_at TEXT,
+            purged_at TEXT,
+            updated_at TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_cle_attachment_sync_course_content ON cle_attachment_sync(course_id, content_id);
+          CREATE INDEX IF NOT EXISTS idx_cle_attachment_sync_status_dl ON cle_attachment_sync(download_status, downloaded_at);
+        `);
+        this.setMetaRaw(db, 'cle_schema_version', '1', nowIso);
       });
     }
   }
@@ -4437,17 +4577,23 @@ export class SqliteHistoryStore {
   /**
    * 保持日数 TTL を超過したローカル保存済み添付ファイル一覧を返す。
    */
-  listExpiredDownloadedAttachments(cutoffIso: string): AttachmentDbRecord[] {
+  listExpiredDownloadedAttachments(
+    cutoffIso: string,
+    opts?: { excludePlatforms?: readonly string[] },
+  ): AttachmentDbRecord[] {
     const db = this.getReadableDb();
     if (!db) return [];
     try {
+      const excludes = opts?.excludePlatforms?.filter((p) => p.length > 0) ?? [];
+      const excludeSql =
+        excludes.length > 0 ? ` AND platform NOT IN (${excludes.map(() => '?').join(', ')})` : '';
       const rows = db
         .prepare(
           `SELECT * FROM message_attachments
-           WHERE download_status = 'downloaded' AND COALESCE(downloaded_at, updated_at) < ?
+           WHERE download_status = 'downloaded' AND COALESCE(downloaded_at, updated_at) < ?${excludeSql}
            ORDER BY COALESCE(downloaded_at, updated_at) ASC`,
         )
-        .all(cutoffIso) as Array<Record<string, unknown>>;
+        .all(cutoffIso, ...excludes) as Array<Record<string, unknown>>;
       return rows.map((r) => ({
         platform: String(r.platform),
         conversationKey: String(r.conversation_key),
@@ -4471,18 +4617,24 @@ export class SqliteHistoryStore {
   /**
    * ローカル保存済み添付ファイルを古い順に取得する（総容量上限クリーンアップ用）。
    */
-  listDownloadedAttachmentsOldestFirst(limit = 500): AttachmentDbRecord[] {
+  listDownloadedAttachmentsOldestFirst(
+    limit = 500,
+    opts?: { excludePlatforms?: readonly string[] },
+  ): AttachmentDbRecord[] {
     const db = this.getReadableDb();
     if (!db) return [];
     try {
+      const excludes = opts?.excludePlatforms?.filter((p) => p.length > 0) ?? [];
+      const excludeSql =
+        excludes.length > 0 ? ` AND platform NOT IN (${excludes.map(() => '?').join(', ')})` : '';
       const rows = db
         .prepare(
           `SELECT * FROM message_attachments
-           WHERE download_status = 'downloaded'
+           WHERE download_status = 'downloaded'${excludeSql}
            ORDER BY COALESCE(downloaded_at, updated_at) ASC, rowid ASC
            LIMIT ?`,
         )
-        .all(limit) as Array<Record<string, unknown>>;
+        .all(...excludes, limit) as Array<Record<string, unknown>>;
       return rows.map((r) => ({
         platform: String(r.platform),
         conversationKey: String(r.conversation_key),
@@ -4506,13 +4658,20 @@ export class SqliteHistoryStore {
   /**
    * 現在ローカル保存済み添付ファイルの合計バイト数を返す。
    */
-  getTotalDownloadedAttachmentBytes(): number {
+  getTotalDownloadedAttachmentBytes(opts?: { excludePlatforms?: readonly string[] }): number {
     const db = this.getReadableDb();
     if (!db) return 0;
     try {
+      const excludes = opts?.excludePlatforms?.filter((p) => p.length > 0) ?? [];
+      const excludeSql =
+        excludes.length > 0 ? ` AND platform NOT IN (${excludes.map(() => '?').join(', ')})` : '';
       const row = db
-        .prepare("SELECT COALESCE(SUM(COALESCE(downloaded_bytes, 0)), 0) AS total FROM message_attachments WHERE download_status = 'downloaded'")
-        .get() as { total?: number } | undefined;
+        .prepare(
+          `SELECT COALESCE(SUM(COALESCE(downloaded_bytes, 0)), 0) AS total
+           FROM message_attachments
+           WHERE download_status = 'downloaded'${excludeSql}`,
+        )
+        .get(...excludes) as { total?: number } | undefined;
       return Number(row?.total ?? 0);
     } catch {
       return 0;
@@ -5696,6 +5855,452 @@ export class SqliteHistoryStore {
       .prepare('UPDATE conversations SET crawl_policy = ?, updated_at = ? WHERE conversation_key = ?')
       .run(cleanPolicy, nowIso, cleanKey);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  getCleStats(nowMs = Date.now()): {
+    coursesCount: number;
+    activeCoursesCount: number;
+    assignmentsCount: number;
+    unsubmittedAssignmentsCount: number;
+  } {
+    const db = this.getReadableDb();
+    if (!db) {
+      return {
+        coursesCount: 0,
+        activeCoursesCount: 0,
+        assignmentsCount: 0,
+        unsubmittedAssignmentsCount: 0,
+      };
+    }
+    try {
+      const courses = this.listCleCourses({ includeUnavailable: true }, nowMs);
+      const activeCourses = this.listCleCourses({ currentTermOnly: true, includeUnavailable: false }, nowMs);
+      const row = db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM cle_assignments) AS assignments_count,
+             (SELECT COUNT(*) FROM cle_assignments WHERE submission_status = 'unsubmitted') AS unsubmitted_count`,
+        )
+        .get() as { assignments_count?: number; unsubmitted_count?: number } | undefined;
+      return {
+        coursesCount: courses.length,
+        activeCoursesCount: activeCourses.length,
+        assignmentsCount: Number(row?.assignments_count ?? 0),
+        unsubmittedAssignmentsCount: Number(row?.unsubmitted_count ?? 0),
+      };
+    } catch {
+      return {
+        coursesCount: 0,
+        activeCoursesCount: 0,
+        assignmentsCount: 0,
+        unsubmittedAssignmentsCount: 0,
+      };
+    }
+  }
+
+  upsertCleCourse(course: CleCourseRecord): void {
+    const db = this.requireWritableDb();
+    const nowIso = course.updatedAt || new Date().toISOString();
+    db.prepare(
+      `INSERT INTO cle_courses(
+         course_id, course_code, course_name, term_id, term_name,
+         term_start_date, term_end_date, ultra_status, is_available, is_closed,
+         cle_url, last_synced_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(course_id) DO UPDATE SET
+         course_code = excluded.course_code,
+         course_name = excluded.course_name,
+         term_id = COALESCE(excluded.term_id, cle_courses.term_id),
+         term_name = COALESCE(excluded.term_name, cle_courses.term_name),
+         term_start_date = COALESCE(excluded.term_start_date, cle_courses.term_start_date),
+         term_end_date = COALESCE(excluded.term_end_date, cle_courses.term_end_date),
+         ultra_status = excluded.ultra_status,
+         is_available = excluded.is_available,
+         is_closed = excluded.is_closed,
+         cle_url = COALESCE(excluded.cle_url, cle_courses.cle_url),
+         last_synced_at = COALESCE(excluded.last_synced_at, cle_courses.last_synced_at),
+         updated_at = excluded.updated_at`,
+    ).run(
+      course.courseId,
+      course.courseCode,
+      course.courseName,
+      course.termId ?? null,
+      course.termName ?? null,
+      course.termStartDate ?? null,
+      course.termEndDate ?? null,
+      course.ultraStatus || 'ULTRA',
+      course.isAvailable ? 1 : 0,
+      course.isClosed ? 1 : 0,
+      course.cleUrl ?? null,
+      course.lastSyncedAt ?? null,
+      nowIso,
+    );
+  }
+
+  getCleCourse(courseIdOrCode: string): CleCourseRecord | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+    const key = courseIdOrCode.trim();
+    if (!key) return null;
+    try {
+      const row = db
+        .prepare('SELECT * FROM cle_courses WHERE course_id = ? OR course_code = ? LIMIT 1')
+        .get(key, key) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return {
+        courseId: String(row.course_id),
+        courseCode: String(row.course_code),
+        courseName: String(row.course_name),
+        termId: (row.term_id as string | null) ?? null,
+        termName: (row.term_name as string | null) ?? null,
+        termStartDate: (row.term_start_date as string | null) ?? null,
+        termEndDate: (row.term_end_date as string | null) ?? null,
+        ultraStatus: String(row.ultra_status ?? 'ULTRA'),
+        isAvailable: Number(row.is_available ?? 0) === 1,
+        isClosed: Number(row.is_closed ?? 0) === 1,
+        cleUrl: (row.cle_url as string | null) ?? null,
+        lastSyncedAt: (row.last_synced_at as string | null) ?? null,
+        updatedAt: String(row.updated_at),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  listCleCourses(opts: ListCleCoursesOptions = {}, nowMs = Date.now()): CleCourseRecord[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const where: string[] = [];
+      const params: SQLInputValue[] = [];
+      if (!opts.includeUnavailable) {
+        where.push('is_available = 1', 'is_closed = 0');
+      }
+      if (opts.termId && opts.termId.trim()) {
+        where.push('term_id = ?');
+        params.push(opts.termId.trim());
+      }
+      if (opts.query && opts.query.trim()) {
+        const pattern = buildContainsLikePattern(opts.query.trim());
+        where.push(
+          "(course_name LIKE ? ESCAPE '\\' OR course_code LIKE ? ESCAPE '\\' OR course_id LIKE ? ESCAPE '\\')",
+        );
+        params.push(pattern, pattern, pattern);
+      }
+      const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+      const rows = db
+        .prepare(`SELECT * FROM cle_courses ${whereSql} ORDER BY COALESCE(term_start_date, '') DESC, course_code ASC, course_id ASC`)
+        .all(...params) as Array<Record<string, unknown>>;
+
+      const courses: CleCourseRecord[] = rows.map((row) => ({
+        courseId: String(row.course_id),
+        courseCode: String(row.course_code),
+        courseName: String(row.course_name),
+        termId: (row.term_id as string | null) ?? null,
+        termName: (row.term_name as string | null) ?? null,
+        termStartDate: (row.term_start_date as string | null) ?? null,
+        termEndDate: (row.term_end_date as string | null) ?? null,
+        ultraStatus: String(row.ultra_status ?? 'ULTRA'),
+        isAvailable: Number(row.is_available ?? 0) === 1,
+        isClosed: Number(row.is_closed ?? 0) === 1,
+        cleUrl: (row.cle_url as string | null) ?? null,
+        lastSyncedAt: (row.last_synced_at as string | null) ?? null,
+        updatedAt: String(row.updated_at),
+      }));
+
+      if (opts.currentTermOnly && !opts.termId) {
+        const activeTermIds = selectLatestActiveTermIds(
+          courses
+            .filter((c) => c.termId !== null)
+            .map((c) => ({
+              id: c.termId!,
+              name: c.termName,
+              startDate: c.termStartDate,
+              endDate: c.termEndDate,
+              isAvailable: c.isAvailable,
+            })),
+          nowMs,
+        );
+        if (activeTermIds.size > 0) {
+          return courses.filter((c) => c.termId !== null && activeTermIds.has(c.termId));
+        }
+      }
+      return courses;
+    } catch {
+      return [];
+    }
+  }
+
+  upsertCleAssignment(assignment: CleAssignmentRecord): void {
+    const db = this.requireWritableDb();
+    const nowIso = assignment.updatedAt || new Date().toISOString();
+    db.prepare(
+      `INSERT INTO cle_assignments(
+         course_id, content_id, column_id, title, description, content_handler,
+         due_date, submission_status, submitted_at, score, possible_points,
+         cle_url, modified_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(course_id, content_id) DO UPDATE SET
+         column_id = COALESCE(excluded.column_id, cle_assignments.column_id),
+         title = excluded.title,
+         description = CASE WHEN excluded.description != '' THEN excluded.description ELSE cle_assignments.description END,
+         content_handler = COALESCE(excluded.content_handler, cle_assignments.content_handler),
+         due_date = COALESCE(excluded.due_date, cle_assignments.due_date),
+         submission_status = excluded.submission_status,
+         submitted_at = COALESCE(excluded.submitted_at, cle_assignments.submitted_at),
+         score = COALESCE(excluded.score, cle_assignments.score),
+         possible_points = COALESCE(excluded.possible_points, cle_assignments.possible_points),
+         cle_url = COALESCE(excluded.cle_url, cle_assignments.cle_url),
+         modified_at = COALESCE(excluded.modified_at, cle_assignments.modified_at),
+         updated_at = excluded.updated_at`,
+    ).run(
+      assignment.courseId,
+      assignment.contentId,
+      assignment.columnId ?? null,
+      assignment.title,
+      assignment.description ?? '',
+      assignment.contentHandler ?? null,
+      assignment.dueDate ?? null,
+      assignment.submissionStatus,
+      assignment.submittedAt ?? null,
+      assignment.score ?? null,
+      assignment.possiblePoints ?? null,
+      assignment.cleUrl ?? null,
+      assignment.modifiedAt ?? null,
+      nowIso,
+    );
+  }
+
+  getCleAssignment(courseId: string, contentId: string): CleAssignmentRecord | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+    try {
+      const row = db
+        .prepare(
+          `SELECT a.*, c.course_code, c.course_name, c.term_id, c.term_name
+           FROM cle_assignments a
+           LEFT JOIN cle_courses c ON c.course_id = a.course_id
+           WHERE a.course_id = ? AND a.content_id = ?`,
+        )
+        .get(courseId, contentId) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      return this.mapCleAssignmentRow(db, row);
+    } catch {
+      return null;
+    }
+  }
+
+  listCleAssignments(opts: ListCleAssignmentsOptions = {}, nowMs = Date.now()): CleAssignmentRecord[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const where: string[] = [];
+      const params: SQLInputValue[] = [];
+      const status = opts.status ?? 'all';
+      if (status !== 'all') {
+        where.push('a.submission_status = ?');
+        params.push(status);
+      }
+      if (opts.courseId && opts.courseId.trim()) {
+        const cid = opts.courseId.trim();
+        where.push('(a.course_id = ? OR c.course_code = ?)');
+        params.push(cid, cid);
+      }
+      if (opts.dueBefore && opts.dueBefore.trim()) {
+        const ms = Date.parse(opts.dueBefore.trim());
+        const iso = Number.isFinite(ms) ? new Date(ms).toISOString() : opts.dueBefore.trim();
+        where.push('a.due_date IS NOT NULL', 'a.due_date <= ?');
+        params.push(iso);
+      }
+      if (opts.includePast === false) {
+        const nowIso = new Date(nowMs).toISOString();
+        where.push('(a.due_date IS NULL OR a.due_date >= ?)');
+        params.push(nowIso);
+      }
+      const limit = Math.max(1, Math.min(opts.limit ?? 200, 500));
+      const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+      const rows = db
+        .prepare(
+          `SELECT a.*, c.course_code, c.course_name, c.term_id, c.term_name
+           FROM cle_assignments a
+           LEFT JOIN cle_courses c ON c.course_id = a.course_id
+           ${whereSql}
+           ORDER BY CASE WHEN a.due_date IS NULL THEN 1 ELSE 0 END ASC, a.due_date ASC, a.updated_at DESC
+           LIMIT ?`,
+        )
+        .all(...params, limit) as Array<Record<string, unknown>>;
+
+      return rows.map((row) => this.mapCleAssignmentRow(db, row));
+    } catch {
+      return [];
+    }
+  }
+
+  private mapCleAssignmentRow(db: DatabaseSync, row: Record<string, unknown>): CleAssignmentRecord {
+    const courseId = String(row.course_id);
+    const contentId = String(row.content_id);
+    const attRows = db
+      .prepare('SELECT * FROM cle_attachment_sync WHERE course_id = ? AND content_id = ? ORDER BY filename ASC')
+      .all(courseId, contentId) as Array<Record<string, unknown>>;
+    const attachments: CleAssignmentAttachmentRef[] = attRows.map((ar) => {
+      const dlStatus = String(ar.download_status ?? 'downloaded') as CleAttachmentSyncStatus;
+      return {
+        attachmentKey: String(ar.attachment_key),
+        filename: String(ar.filename),
+        mimeType: (ar.mime_type as string | null) ?? null,
+        size: typeof ar.file_size === 'number' ? ar.file_size : null,
+        localPath: dlStatus === 'downloaded' ? ((ar.local_path as string | null) ?? null) : null,
+        downloadStatus: dlStatus,
+        purgedAt: (ar.purged_at as string | null) ?? null,
+      };
+    });
+
+    return {
+      courseId,
+      courseCode: (row.course_code as string | null) ?? null,
+      courseName: (row.course_name as string | null) ?? null,
+      termId: (row.term_id as string | null) ?? null,
+      termName: (row.term_name as string | null) ?? null,
+      contentId,
+      columnId: (row.column_id as string | null) ?? null,
+      title: String(row.title),
+      description: String(row.description ?? ''),
+      contentHandler: (row.content_handler as string | null) ?? null,
+      dueDate: (row.due_date as string | null) ?? null,
+      submissionStatus: (String(row.submission_status ?? 'unknown') as CleAssignmentSubmissionStatus),
+      submittedAt: (row.submitted_at as string | null) ?? null,
+      score: typeof row.score === 'number' ? row.score : null,
+      possiblePoints: typeof row.possible_points === 'number' ? row.possible_points : null,
+      cleUrl: (row.cle_url as string | null) ?? null,
+      ...(attachments.length > 0 ? { attachments } : {}),
+      modifiedAt: (row.modified_at as string | null) ?? null,
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  upsertCleAttachmentSync(record: CleAttachmentSyncRecord): void {
+    const db = this.requireWritableDb();
+    const nowIso = record.updatedAt || new Date().toISOString();
+    db.prepare(
+      `INSERT INTO cle_attachment_sync(
+         attachment_key, course_id, content_id, filename, mime_type,
+         source_path, modified_key, file_size, local_path, sha256,
+         download_status, downloaded_at, purged_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(attachment_key) DO UPDATE SET
+         course_id = excluded.course_id,
+         content_id = COALESCE(excluded.content_id, cle_attachment_sync.content_id),
+         filename = excluded.filename,
+         mime_type = COALESCE(excluded.mime_type, cle_attachment_sync.mime_type),
+         source_path = excluded.source_path,
+         modified_key = excluded.modified_key,
+         file_size = COALESCE(excluded.file_size, cle_attachment_sync.file_size),
+         local_path = excluded.local_path,
+         sha256 = COALESCE(excluded.sha256, cle_attachment_sync.sha256),
+         download_status = excluded.download_status,
+         downloaded_at = COALESCE(excluded.downloaded_at, cle_attachment_sync.downloaded_at),
+         purged_at = excluded.purged_at,
+         updated_at = excluded.updated_at`,
+    ).run(
+      record.attachmentKey,
+      record.courseId,
+      record.contentId ?? null,
+      record.filename,
+      record.mimeType ?? null,
+      record.sourcePath,
+      record.modifiedKey ?? '',
+      record.fileSize ?? null,
+      record.localPath ?? null,
+      record.sha256 ?? null,
+      record.downloadStatus,
+      record.downloadedAt ?? null,
+      record.purgedAt ?? null,
+      nowIso,
+    );
+  }
+
+  getCleAttachmentSync(attachmentKey: string): CleAttachmentSyncRecord | null {
+    const db = this.getReadableDb();
+    if (!db) return null;
+    try {
+      const row = db
+        .prepare('SELECT * FROM cle_attachment_sync WHERE attachment_key = ?')
+        .get(attachmentKey) as Record<string, unknown> | undefined;
+      return row ? this.mapCleAttachmentSyncRow(row) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  listCleAttachmentSyncByCourseContent(courseId: string, contentId?: string): CleAttachmentSyncRecord[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const rows = contentId
+        ? (db
+            .prepare('SELECT * FROM cle_attachment_sync WHERE course_id = ? AND content_id = ?')
+            .all(courseId, contentId) as Array<Record<string, unknown>>)
+        : (db
+            .prepare('SELECT * FROM cle_attachment_sync WHERE course_id = ?')
+            .all(courseId) as Array<Record<string, unknown>>);
+      return rows.map((r) => this.mapCleAttachmentSyncRow(r));
+    } catch {
+      return [];
+    }
+  }
+
+  listExpiredCleAttachments(cutoffIso: string): CleAttachmentSyncRecord[] {
+    const db = this.getReadableDb();
+    if (!db) return [];
+    try {
+      const rows = db
+        .prepare(
+          `SELECT * FROM cle_attachment_sync
+           WHERE download_status = 'downloaded' AND COALESCE(downloaded_at, updated_at) < ?
+           ORDER BY COALESCE(downloaded_at, updated_at) ASC`,
+        )
+        .all(cutoffIso) as Array<Record<string, unknown>>;
+      return rows.map((r) => this.mapCleAttachmentSyncRow(r));
+    } catch {
+      return [];
+    }
+  }
+
+  markCleAttachmentsPruned(attachmentKeys: readonly string[], nowIso = new Date().toISOString()): number {
+    if (attachmentKeys.length === 0) return 0;
+    const db = this.requireWritableDb();
+    return this.withTransaction(db, () => {
+      const stmt = db.prepare(
+        `UPDATE cle_attachment_sync
+         SET download_status = 'pruned', local_path = NULL, purged_at = ?, updated_at = ?
+         WHERE attachment_key = ?`,
+      );
+      let count = 0;
+      for (const key of attachmentKeys) {
+        const res = stmt.run(nowIso, nowIso, key);
+        count += Number(res.changes ?? 0);
+      }
+      return count;
+    });
+  }
+
+  private mapCleAttachmentSyncRow(row: Record<string, unknown>): CleAttachmentSyncRecord {
+    return {
+      attachmentKey: String(row.attachment_key),
+      courseId: String(row.course_id),
+      contentId: (row.content_id as string | null) ?? null,
+      filename: String(row.filename),
+      mimeType: (row.mime_type as string | null) ?? null,
+      sourcePath: String(row.source_path),
+      modifiedKey: String(row.modified_key ?? ''),
+      fileSize: typeof row.file_size === 'number' ? row.file_size : null,
+      localPath: (row.local_path as string | null) ?? null,
+      sha256: (row.sha256 as string | null) ?? null,
+      downloadStatus: String(row.download_status ?? 'downloaded') as CleAttachmentSyncStatus,
+      downloadedAt: (row.downloaded_at as string | null) ?? null,
+      purgedAt: (row.purged_at as string | null) ?? null,
+      updatedAt: String(row.updated_at),
+    };
   }
 
   getStats(): {

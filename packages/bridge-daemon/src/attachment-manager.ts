@@ -352,7 +352,9 @@ export class AttachmentManager {
 
     if (this.retentionDays > 0) {
       const cutoffIso = new Date(nowMs - this.retentionDays * 24 * 60 * 60 * 1000).toISOString();
-      const expired = this.store.listExpiredDownloadedAttachments(cutoffIso);
+      const expired = this.store.listExpiredDownloadedAttachments(cutoffIso, {
+        excludePlatforms: ['cle'],
+      });
       if (expired.length > 0) {
         const prunedKeys = await this.deleteRecordsFromDisk(expired);
         if (prunedKeys.length > 0) {
@@ -363,9 +365,13 @@ export class AttachmentManager {
     }
 
     if (this.maxTotalBytes > 0) {
-      let totalBytes = this.store.getTotalDownloadedAttachmentBytes();
+      let totalBytes = this.store.getTotalDownloadedAttachmentBytes({
+        excludePlatforms: ['cle'],
+      });
       while (totalBytes > this.maxTotalBytes) {
-        const candidates = this.store.listDownloadedAttachmentsOldestFirst(100);
+        const candidates = this.store.listDownloadedAttachmentsOldestFirst(100, {
+          excludePlatforms: ['cle'],
+        });
         if (candidates.length === 0) break;
 
         const toDelete: AttachmentDbRecord[] = [];
@@ -381,7 +387,9 @@ export class AttachmentManager {
           this.store.markAttachmentsPruned(prunedKeys, nowIso);
           this.stats.pruned += prunedKeys.length;
         }
-        totalBytes = this.store.getTotalDownloadedAttachmentBytes();
+        totalBytes = this.store.getTotalDownloadedAttachmentBytes({
+          excludePlatforms: ['cle'],
+        });
       }
     }
   }

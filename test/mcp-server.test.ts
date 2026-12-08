@@ -77,7 +77,7 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
       serverInfo: { name: 'orca-social-bridge-mcp' },
     });
 
-    // tools/list: 読み取り専用 8 ツールのみ公開（送信・削除系ツールが存在しないこと）
+    // tools/list: 読み取り専用 11 ツール公開（送信・削除系ツールが存在しないこと）
     const listRes = await server.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const tools = (listRes?.result as { tools: Array<{ name: string }> }).tools;
     expect(tools.map((t) => t.name)).toEqual([
@@ -89,6 +89,9 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
       'list_spaces',
       'list_active_conversations',
       'get_messages_in_range',
+      'list_cle_courses',
+      'list_cle_assignments',
+      'sync_cle_now',
     ]);
 
     const convCall = await server.handleMessage({

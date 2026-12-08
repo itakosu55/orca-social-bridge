@@ -46,6 +46,7 @@ import {
 } from './gmail-mime.js';
 import { GoogleChatOAuthError } from './google-chat-oauth.js';
 import type { GoogleChatTokenProvider } from './google-chat-reply-checker.js';
+import { extractCourseCodesFromText } from './cle-api.js';
 
 const DEFAULT_GMAIL_API_BASE_URL = 'https://gmail.googleapis.com/gmail/v1';
 const DEFAULT_POLL_INTERVAL_MS = 180_000; // 3 分
@@ -203,6 +204,12 @@ export interface GmailPollerOptions {
   clock?: Clock;
   logger?: SafeLogger;
   onWebhookPayload?: (payload: GmailOrcaWebhookPayload) => void;
+  onCleNotification?: (info: {
+    messageId: string;
+    threadId: string;
+    subject: string;
+    courseCodes: string[];
+  }) => void | Promise<void>;
 }
 
 export interface GmailPollerStats {
@@ -341,6 +348,12 @@ export class GmailPoller {
   private readonly clock: Clock;
   private readonly logger?: SafeLogger;
   private readonly onWebhookPayload?: (payload: GmailOrcaWebhookPayload) => void;
+  private readonly onCleNotification?: (info: {
+    messageId: string;
+    threadId: string;
+    subject: string;
+    courseCodes: string[];
+  }) => void | Promise<void>;
 
   private activeFilterConfig: GmailFilterConfig;
   private filterConfigMtimeMs: number | null = null;
@@ -408,6 +421,7 @@ export class GmailPoller {
     this.clock = opts.clock ?? systemClock;
     this.logger = opts.logger;
     this.onWebhookPayload = opts.onWebhookPayload;
+    this.onCleNotification = opts.onCleNotification;
 
     const orcaUrl = opts.orcaWebhookUrl?.trim() ?? '';
     const orcaSecret = opts.orcaWebhookSecret?.trim() ?? '';
@@ -1122,6 +1136,57 @@ export class GmailPoller {
             await this.refreshLabelCacheIfUnknown(accessToken, labelIds, now);
             const labelNames = this.resolveLabelNames(labelIds);
             const msgTimeMs = parseMessageTimestampMs(msg, now);
+
+            // CLE 通知メール (do-not-reply@cle.osaka-u.ac.jp) 検知時はノイズフィルタ前段で CLE 同期を即時キック
+            if (this.onCleNotification) {
+              const upperSet = new Set(labelIds.map((l) => l.toUpperCase()));
+              if (!upperSet.has('TRASH') && !upperSet.has('SPAM') && !upperSet.has('DRAFT')) {
+                const fromEmails = parseEmailAddresses(
+                  getGmailHeaderValue(msg.payload?.headers, 'From'),
+                );
+                const isCleSender = fromEmails.some(
+                  (a) => a.email.toLowerCase() === 'do-not-reply@cle.osaka-u.ac.jp',
+                );
+                if (isCleSender) {
+                  const rawSubj = getGmailHeaderValue(msg.payload?.headers, 'Subject') ?? '';
+                  const decodedSubj = decodeRfc2047Header(rawSubj);
+                  let courseCodes = extractCourseCodesFromText(
+                    `${decodedSubj}\n${msg.snippet ?? ''}`,
+                  );
+                  if (courseCodes.length === 0) {
+                    try {
+                      const fullThread = await this.fetchThreadFull(accessToken, msg.threadId);
+                      const matchedFull = fullThread?.messages?.find((m) => m.id === msg.id);
+                      if (matchedFull) {
+                        const bodyText = extractGmailBodyText(
+                          matchedFull.payload,
+                          matchedFull.snippet,
+                          this.maxBodyChars,
+                        );
+                        courseCodes = extractCourseCodesFromText(
+                          `${decodedSubj}\n${matchedFull.snippet ?? ''}\n${bodyText}`,
+                        );
+                      }
+                    } catch {
+                      // 本文取得失敗時もコースコード空で全アクティブコース同期へフォールバック
+                    }
+                  }
+                  try {
+                    await this.onCleNotification({
+                      messageId: msg.id,
+                      threadId: msg.threadId,
+                      subject: decodedSubj,
+                      courseCodes,
+                    });
+                  } catch (err) {
+                    this.logger?.warn(
+                      'CLE 即時同期トリガーの実行に失敗しました',
+                      err instanceof Error ? err.message : String(err),
+                    );
+                  }
+                }
+              }
+            }
 
             const decision = evaluateGmailMessage(
               {

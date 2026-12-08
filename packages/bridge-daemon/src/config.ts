@@ -18,6 +18,7 @@ import {
   type TimingOverridesConfig,
 } from '@orca-social-bridge/core';
 import { decodeWebhookSecret } from '@orca-social-bridge/orca-sink';
+import { parseDailySyncTimeJst } from './cle-sync.js';
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -119,6 +120,25 @@ export interface GmailPollerConfig {
   orcaWebhookSecret?: string;
 }
 
+export interface CleIntegrationConfig {
+  enabled: boolean;
+  profileDir: string;
+  credentialsFile: string;
+  configFile: string;
+  pollerStateFile: string;
+  dailySyncTimeJst: string;
+  orcaWebhookUrl?: string;
+  orcaWebhookSecret?: string;
+  debounceMs: number;
+  maxWaitMs: number;
+  globalCooldownMs: number;
+  courseCooldownMs: number;
+  attachmentRetentionDays: number;
+  requestIntervalMs: number;
+  browserPath?: string;
+  baseUrl: string;
+}
+
 export interface BridgeDaemonConfig {
   /** セキュリティ上 127.0.0.1 に固定 */
   host: '127.0.0.1';
@@ -187,6 +207,8 @@ export interface BridgeDaemonConfig {
   googleChatPoller?: GoogleChatPollerConfig;
   /** Gmail REST API ローカル定期ポーリング設定（既定 OFF） */
   gmailPoller?: GmailPollerConfig;
+  /** 大阪大学 CLE 統合設定（既定 OFF） */
+  cle?: CleIntegrationConfig;
 }
 
 /**
@@ -749,6 +771,84 @@ export function loadBridgeConfig(
   }
   const gmailOrcaWebhookSecret = rawGmailOrcaSecret || undefined;
 
+  // 大阪大学 CLE 統合設定（既定 OFF）
+  const cleEnabled = parseBool(merged.CLE_ENABLED, false);
+  const cleProfileDir = resolve(
+    cwd,
+    (merged.CLE_PROFILE_DIR ?? './data/cle-browser-profile').trim() || './data/cle-browser-profile',
+  );
+  const cleCredentialsFile = resolve(
+    cwd,
+    (merged.CLE_CREDENTIALS_FILE ?? './data/cle-credentials.json').trim() || './data/cle-credentials.json',
+  );
+  const cleConfigFile = resolve(
+    cwd,
+    (merged.CLE_CONFIG_FILE ?? './data/cle-config.json').trim() || './data/cle-config.json',
+  );
+  const clePollerStateFile = resolve(
+    cwd,
+    (merged.CLE_POLLER_STATE_FILE ?? './data/cle-poller-state.json').trim() || './data/cle-poller-state.json',
+  );
+  let cleDailySyncTimeJst = '03:45';
+  try {
+    cleDailySyncTimeJst = parseDailySyncTimeJst(merged.CLE_DAILY_SYNC_TIME).normalized;
+  } catch (err) {
+    throw new ConfigError(err instanceof Error ? err.message : String(err));
+  }
+  const rawCleOrcaUrl = (merged.ORCA_CLE_WEBHOOK_URL ?? '').trim();
+  if (rawCleOrcaUrl) {
+    try {
+      const parsed = new URL(rawCleOrcaUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('http/https 以外');
+      }
+    } catch {
+      throw new ConfigError('ORCA_CLE_WEBHOOK_URL が有効な http(s) URL ではありません');
+    }
+  }
+  const cleOrcaWebhookUrl = rawCleOrcaUrl || orcaWebhookUrl || undefined;
+
+  const rawCleOrcaSecret = (merged.ORCA_CLE_WEBHOOK_SECRET ?? '').trim();
+  if (rawCleOrcaSecret) {
+    try {
+      decodeWebhookSecret(rawCleOrcaSecret);
+    } catch {
+      throw new ConfigError(
+        'ORCA_CLE_WEBHOOK_SECRET の形式が不正です（whsec_ プレフィックス付きの有効な Base64 文字列を指定してください）',
+      );
+    }
+  }
+  const cleOrcaWebhookSecret = rawCleOrcaSecret || orcaWebhookSecret || undefined;
+
+  const cleDebounceMs = parseNonNegInt(merged.CLE_DEBOUNCE_MS, 1_800_000, 'CLE_DEBOUNCE_MS');
+  const cleMaxWaitMs = parseNonNegInt(merged.CLE_MAX_WAIT_MS, 5_400_000, 'CLE_MAX_WAIT_MS');
+  const cleGlobalCooldownMs = parseNonNegInt(
+    merged.CLE_GLOBAL_COOLDOWN_MS,
+    300_000,
+    'CLE_GLOBAL_COOLDOWN_MS',
+  );
+  const cleCourseCooldownMs = parseNonNegInt(
+    merged.CLE_COURSE_COOLDOWN_MS,
+    120_000,
+    'CLE_COURSE_COOLDOWN_MS',
+  );
+  const cleAttachmentRetentionDays = parseNonNegInt(
+    merged.CLE_ATTACHMENT_RETENTION_DAYS,
+    90,
+    'CLE_ATTACHMENT_RETENTION_DAYS',
+  );
+  const cleRequestIntervalMs = parseNonNegInt(
+    merged.CLE_REQUEST_INTERVAL_MS,
+    400,
+    'CLE_REQUEST_INTERVAL_MS',
+  );
+  const cleBrowserPath = hasEnvValue(merged.CLE_BROWSER_PATH)
+    ? merged.CLE_BROWSER_PATH.trim()
+    : undefined;
+  const cleBaseUrl =
+    (merged.CLE_BASE_URL ?? 'https://www.cle.osaka-u.ac.jp').trim().replace(/\/+$/, '') ||
+    'https://www.cle.osaka-u.ac.jp';
+
   return {
     host: '127.0.0.1',
     port,
@@ -851,6 +951,24 @@ export function loadBridgeConfig(
       ...(gmailOwnerEmail ? { ownerEmail: gmailOwnerEmail } : {}),
       ...(gmailOrcaWebhookUrl ? { orcaWebhookUrl: gmailOrcaWebhookUrl } : {}),
       ...(gmailOrcaWebhookSecret ? { orcaWebhookSecret: gmailOrcaWebhookSecret } : {}),
+    },
+    cle: {
+      enabled: cleEnabled,
+      profileDir: cleProfileDir,
+      credentialsFile: cleCredentialsFile,
+      configFile: cleConfigFile,
+      pollerStateFile: clePollerStateFile,
+      dailySyncTimeJst: cleDailySyncTimeJst,
+      ...(cleOrcaWebhookUrl ? { orcaWebhookUrl: cleOrcaWebhookUrl } : {}),
+      ...(cleOrcaWebhookSecret ? { orcaWebhookSecret: cleOrcaWebhookSecret } : {}),
+      debounceMs: cleDebounceMs,
+      maxWaitMs: cleMaxWaitMs,
+      globalCooldownMs: cleGlobalCooldownMs,
+      courseCooldownMs: cleCourseCooldownMs,
+      attachmentRetentionDays: cleAttachmentRetentionDays,
+      requestIntervalMs: cleRequestIntervalMs,
+      ...(cleBrowserPath ? { browserPath: cleBrowserPath } : {}),
+      baseUrl: cleBaseUrl,
     },
   };
 }

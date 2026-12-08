@@ -15,6 +15,7 @@
     "packages/*/src/**/*.ts",
     "packages/adapters/*/src/**/*.ts",
     "apps/browser-extension/src/**/*.ts",
+    "scripts/**/*.ts",
     "test/**/*.ts"
   ],
   "exclude": ["node_modules", "**/dist/**"]

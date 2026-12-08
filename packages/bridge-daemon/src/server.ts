@@ -47,6 +47,7 @@ import {
   type AttachmentDownloadStatus,
   type AttachmentSettingsConfig,
   type ChannelCoverageStatus,
+  type CleOrcaWebhookPayload,
   type Clock,
   type ConversationScope,
   type CoverageObservation,
@@ -80,6 +81,8 @@ import {
   type WebhookDeliverer,
 } from '@orca-social-bridge/orca-sink';
 import { AttachmentManager } from './attachment-manager.js';
+import type { CleSessionProvider } from './cle-browser.js';
+import { CleSyncService } from './cle-sync.js';
 import type { BridgeDaemonConfig } from './config.js';
 import { GmailOAuthClient } from './gmail-oauth.js';
 import { GmailPoller } from './gmail-poller.js';
@@ -153,6 +156,32 @@ async function readJsonBody(
   }
 }
 
+async function readOptionalJsonBody(
+  req: IncomingMessage,
+): Promise<{ ok: true; value: unknown } | { ok: false; status: number; error: string }> {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.byteLength;
+    if (totalBytes > MAX_BODY_BYTES) {
+      return { ok: false, status: 413, error: 'リクエストボディが上限（2 MiB）を超えています' };
+    }
+    chunks.push(buf);
+  }
+
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) {
+    return { ok: true, value: {} };
+  }
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false, status: 400, error: 'JSON パースに失敗しました' };
+  }
+}
+
 function parseOptionalBoolParam(value: string | null): boolean | undefined {
   if (value === null || value.trim() === '') return undefined;
   const lower = value.trim().toLowerCase();
@@ -185,6 +214,11 @@ export interface BridgeServerDeps {
   gmailWebhookFetch?: typeof fetch;
   gmailFilterConfig?: GmailFilterConfig;
   onGmailWebhookPayload?: (payload: GmailOrcaWebhookPayload) => void;
+  cleSessionProvider?: CleSessionProvider;
+  cleDeliver?: WebhookDeliverer<CleOrcaWebhookPayload>;
+  cleWebhookFetch?: typeof fetch;
+  cleSleep?: (ms: number) => Promise<void>;
+  onCleWebhookPayload?: (payload: CleOrcaWebhookPayload) => void;
 }
 
 export interface IngestSummary {
@@ -217,6 +251,7 @@ export interface BridgeServerHandle {
   readonly googleChatWebhook: GoogleChatWebhookServerHandle | null;
   readonly googleChatPoller: GoogleChatPoller | null;
   readonly gmailPoller: GmailPoller | null;
+  readonly cleSync: CleSyncService | null;
   readonly logger: SafeLogger;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
@@ -233,6 +268,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const gcConfig = config.googleChatWebhook;
   const gcPollerConfig = config.googleChatPoller;
   const gmailPollerConfig = config.gmailPoller;
+  const cleConfig = config.cle;
   const secretRedactions = [
     ...extractSecretValuesForRedaction(config.orcaWebhookSecret),
     ...(gcConfig?.pathSecret ? [gcConfig.pathSecret] : []),
@@ -243,6 +279,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     ...extractSecretValuesForRedaction(gcPollerConfig?.orcaWebhookSecret),
     ...(gmailPollerConfig?.orcaWebhookUrl ? [gmailPollerConfig.orcaWebhookUrl] : []),
     ...extractSecretValuesForRedaction(gmailPollerConfig?.orcaWebhookSecret),
+    ...(cleConfig?.orcaWebhookUrl ? [cleConfig.orcaWebhookUrl] : []),
+    ...extractSecretValuesForRedaction(cleConfig?.orcaWebhookSecret),
   ];
   const logger =
     deps.logger ??
@@ -450,6 +488,37 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       })
     : null;
 
+  const cleSync = cleConfig?.enabled
+    ? new CleSyncService({
+        store,
+        attachmentsDir: config.attachmentsDir,
+        profileDir: cleConfig.profileDir,
+        credentialsFile: cleConfig.credentialsFile,
+        configFile: cleConfig.configFile,
+        pollerStateFile: cleConfig.pollerStateFile,
+        dailySyncTimeJst: cleConfig.dailySyncTimeJst,
+        orcaWebhookUrl: cleConfig.orcaWebhookUrl ?? config.orcaWebhookUrl,
+        orcaWebhookSecret: cleConfig.orcaWebhookSecret ?? config.orcaWebhookSecret,
+        dryRun: config.dryRun || !(cleConfig.orcaWebhookUrl ?? config.orcaWebhookUrl),
+        webhookMaxAttempts: config.webhookMaxAttempts,
+        debounceMs: cleConfig.debounceMs,
+        maxWaitMs: cleConfig.maxWaitMs,
+        globalCooldownMs: cleConfig.globalCooldownMs,
+        courseCooldownMs: cleConfig.courseCooldownMs,
+        attachmentRetentionDays: cleConfig.attachmentRetentionDays,
+        requestIntervalMs: cleConfig.requestIntervalMs,
+        browserPath: cleConfig.browserPath,
+        baseUrl: cleConfig.baseUrl,
+        sessionProvider: deps.cleSessionProvider,
+        deliver: deps.cleDeliver,
+        webhookFetch: deps.cleWebhookFetch,
+        clock: deps.clock,
+        sleep: deps.cleSleep,
+        logger,
+        onWebhookPayload: deps.onCleWebhookPayload,
+      })
+    : null;
+
   const gmailOAuthClient = gmailPollerConfig?.enabled
     ? new GmailOAuthClient({
         tokenFilePath: gmailPollerConfig.oauthTokenFile,
@@ -483,6 +552,15 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           clock: deps.clock,
           logger,
           onWebhookPayload: deps.onGmailWebhookPayload,
+          ...(cleSync
+            ? {
+                onCleNotification: (info) => {
+                  void cleSync.triggerFromGmail(info).catch((err) => {
+                    logger.warn('Gmail トリガーによる CLE 同期でエラーが発生しました', err);
+                  });
+                },
+              }
+            : {}),
         })
       : null;
 
@@ -1705,6 +1783,25 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             errors: 0,
             historyId: null,
           },
+      cle: cleSync
+        ? cleSync.getStatus()
+        : (() => {
+            const cleDb = store.getCleStats();
+            return {
+              enabled: false,
+              authState: 'ok',
+              lastSyncAt: null,
+              lastDailySyncAt: null,
+              dailySyncTimeJst: cleConfig?.dailySyncTimeJst ?? '03:45',
+              coursesCount: cleDb.coursesCount,
+              activeCoursesCount: cleDb.activeCoursesCount,
+              assignmentsCount: cleDb.assignmentsCount,
+              unsubmittedAssignmentsCount: cleDb.unsubmittedAssignmentsCount,
+              globalCooldownRemainingSec: 0,
+              syncing: false,
+              queuedWebhookCourses: 0,
+            };
+          })(),
     };
   }
 
@@ -2270,6 +2367,106 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           return;
         }
 
+        if (method === 'GET' && url.pathname === '/v1/cle/status') {
+          if (cleSync) {
+            sendJson(res, 200, { ok: true, ...cleSync.getStatus() });
+            return;
+          }
+          const cleDb = store.getCleStats();
+          sendJson(res, 200, {
+            ok: true,
+            enabled: false,
+            authState: 'ok',
+            lastSyncAt: null,
+            lastDailySyncAt: null,
+            dailySyncTimeJst: cleConfig?.dailySyncTimeJst ?? '03:45',
+            coursesCount: cleDb.coursesCount,
+            activeCoursesCount: cleDb.activeCoursesCount,
+            assignmentsCount: cleDb.assignmentsCount,
+            unsubmittedAssignmentsCount: cleDb.unsubmittedAssignmentsCount,
+            globalCooldownRemainingSec: 0,
+            courseCooldownsRemainingSec: {},
+            syncing: false,
+            queuedWebhookCourses: 0,
+          });
+          return;
+        }
+
+        if (method === 'POST' && url.pathname === '/v1/cle/sync') {
+          if (!cleSync) {
+            sendJson(res, 503, { ok: false, error: 'CLE 統合が無効化されています (CLE_ENABLED=true で有効化)' });
+            return;
+          }
+          const parsedBody = await readOptionalJsonBody(req);
+          if (!parsedBody.ok) {
+            sendJson(res, parsedBody.status, { ok: false, error: parsedBody.error });
+            return;
+          }
+          if (!parsedBody.value || typeof parsedBody.value !== 'object' || Array.isArray(parsedBody.value)) {
+            sendJson(res, 400, { ok: false, error: 'リクエストボディは JSON オブジェクトである必要があります' });
+            return;
+          }
+          const bodyObj = parsedBody.value as Record<string, unknown>;
+          const courseId =
+            typeof bodyObj.courseId === 'string' && bodyObj.courseId.trim().length > 0
+              ? bodyObj.courseId.trim()
+              : undefined;
+          const force = typeof bodyObj.force === 'boolean' ? bodyObj.force : false;
+          const suppressWebhook =
+            typeof bodyObj.suppressWebhook === 'boolean' ? bodyObj.suppressWebhook : false;
+
+          const result = await cleSync.sync({
+            courseId,
+            force,
+            suppressWebhook,
+            trigger: 'manual',
+          });
+          if (result.rateLimited) {
+            res.setHeader('Retry-After', String(result.retryAfterSec));
+            sendJson(res, 429, result);
+            return;
+          }
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/cle/courses') {
+          const currentTermOnly = parseOptionalBoolParam(url.searchParams.get('currentTermOnly')) ?? false;
+          const includeUnavailable =
+            parseOptionalBoolParam(url.searchParams.get('includeUnavailable')) ?? false;
+          const termId = url.searchParams.get('termId') ?? undefined;
+          const query = url.searchParams.get('q') ?? undefined;
+          const courses = store.listCleCourses({
+            currentTermOnly,
+            includeUnavailable,
+            termId,
+            query,
+          });
+          sendJson(res, 200, { ok: true, count: courses.length, courses });
+          return;
+        }
+
+        if (method === 'GET' && url.pathname === '/v1/cle/assignments') {
+          const statusRaw = (url.searchParams.get('status') ?? 'all').trim();
+          const status = ['unsubmitted', 'submitted', 'graded', 'all'].includes(statusRaw)
+            ? (statusRaw as 'unsubmitted' | 'submitted' | 'graded' | 'all')
+            : 'all';
+          const courseId = url.searchParams.get('courseId') ?? undefined;
+          const dueBefore = url.searchParams.get('dueBefore') ?? undefined;
+          const includePast = parseOptionalBoolParam(url.searchParams.get('includePast')) ?? true;
+          const limitRaw = Number(url.searchParams.get('limit') ?? '200');
+          const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : 200;
+          const assignments = store.listCleAssignments({
+            status,
+            courseId,
+            dueBefore,
+            includePast,
+            limit,
+          });
+          sendJson(res, 200, { ok: true, count: assignments.length, assignments });
+          return;
+        }
+
         sendJson(res, 404, { ok: false, error: 'not_found' });
       } catch (err) {
         logger.error('HTTP リクエスト処理中に予期せぬ例外が発生しました', err);
@@ -2288,6 +2485,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     googleChatWebhook,
     googleChatPoller,
     gmailPoller,
+    cleSync,
     logger,
     async start() {
       attachmentManager.start();
@@ -2324,7 +2522,13 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           }
           gmailPoller.start();
         }
+        if (cleSync) {
+          cleSync.start();
+        }
       } catch (err) {
+        if (cleSync) {
+          await cleSync.stop();
+        }
         if (gmailPoller) {
           await gmailPoller.stop();
         }
@@ -2354,6 +2558,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       };
     },
     async stop() {
+      if (cleSync) {
+        await cleSync.stop();
+      }
       if (gmailPoller) {
         await gmailPoller.stop();
       }

@@ -12,12 +12,16 @@ import {
   SqliteHistoryStore,
   type ActiveConversationSummary,
   type ChannelCoverageReport,
+  type CleAssignmentRecord,
+  type CleCourseRecord,
   type ConversationScope,
   type ConversationSummary,
   type GetMessagesInRangeOptions,
   type GetMessagesInRangeResult,
   type ListActiveConversationsOptions,
   type ListActiveConversationsResult,
+  type ListCleAssignmentsOptions,
+  type ListCleCoursesOptions,
   type MessageContextResult,
   type NormalizedMessageEvent,
   type SearchMessageHit,
@@ -69,13 +73,89 @@ export interface McpDataProvider {
   listSpaces(opts?: { platform?: string; query?: string }): Promise<SpaceSummary[]>;
   listActiveConversations(opts?: ListActiveConversationsOptions): Promise<ListActiveConversationsResult>;
   getMessagesInRange(opts: GetMessagesInRangeOptions): Promise<GetMessagesInRangeResult>;
+  listCleCourses(opts?: ListCleCoursesOptions): Promise<CleCourseRecord[]>;
+  listCleAssignments(opts?: ListCleAssignmentsOptions): Promise<CleAssignmentRecord[]>;
+  syncCleNow?(opts?: {
+    courseId?: string;
+    force?: boolean;
+    suppressWebhook?: boolean;
+  }): Promise<Record<string, unknown>>;
+}
+
+export const DEFAULT_BRIDGE_DAEMON_URL = 'http://127.0.0.1:48731';
+
+export interface CleSyncRpcClientOptions {
+  bridgeDaemonUrl?: string;
+  bridgeToken?: string;
+  fetch?: typeof fetch;
+}
+
+export async function callBridgeCleSync(
+  opts: CleSyncRpcClientOptions,
+  params: { courseId?: string; force?: boolean; suppressWebhook?: boolean } = {},
+): Promise<Record<string, unknown>> {
+  const rawUrl = (opts.bridgeDaemonUrl ?? DEFAULT_BRIDGE_DAEMON_URL).trim() || DEFAULT_BRIDGE_DAEMON_URL;
+  if (!isLoopbackUrl(rawUrl)) {
+    throw new Error('ORCA_BRIDGE_DAEMON_URL は 127.0.0.1 / localhost のみ指定できます');
+  }
+  const baseUrl = rawUrl.replace(/\/+$/, '');
+  const doFetch = opts.fetch ?? fetch;
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+  };
+  if (opts.bridgeToken && opts.bridgeToken.trim().length > 0) {
+    headers.Authorization = `Bearer ${opts.bridgeToken.trim()}`;
+  }
+
+  const res = await doFetch(`${baseUrl}/v1/cle/sync`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      ...(params.courseId ? { courseId: params.courseId } : {}),
+      ...(params.force !== undefined ? { force: params.force } : {}),
+      ...(params.suppressWebhook !== undefined ? { suppressWebhook: params.suppressWebhook } : {}),
+    }),
+    signal: AbortSignal.timeout(60_000),
+  });
+
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      parsed = { rawText: text };
+    }
+  }
+
+  if (res.status === 429) {
+    return {
+      ok: false,
+      executed: false,
+      rateLimited: true,
+      retryAfterSec:
+        typeof parsed.retryAfterSec === 'number'
+          ? parsed.retryAfterSec
+          : Number(res.headers.get('retry-after') ?? 0) || 60,
+      ...parsed,
+    };
+  }
+
+  if (!res.ok) {
+    const errMsg = typeof parsed.error === 'string' ? parsed.error : `HTTP ${res.status}`;
+    throw new Error(`CLE 同期 API 呼び出し失敗: ${errMsg}`);
+  }
+  return parsed;
 }
 
 /**
  * Phase 2 推奨: SQLite (WAL + PRAGMA query_only = ON) を直接読み取るプロバイダ。
  * bridge-daemon 停止中でも過去履歴を検索でき、BRIDGE_TOKEN の受け渡しも不要。
  */
-export function createSqliteDataProvider(store: SqliteHistoryStore): McpDataProvider {
+export function createSqliteDataProvider(
+  store: SqliteHistoryStore,
+  cleSyncClient?: CleSyncRpcClientOptions,
+): McpDataProvider {
   return {
     async listConversations(opts) {
       return store.listConversations(opts);
@@ -100,6 +180,15 @@ export function createSqliteDataProvider(store: SqliteHistoryStore): McpDataProv
     },
     async getMessagesInRange(opts) {
       return store.getMessagesInRange(opts);
+    },
+    async listCleCourses(opts) {
+      return store.listCleCourses(opts);
+    },
+    async listCleAssignments(opts) {
+      return store.listCleAssignments(opts);
+    },
+    async syncCleNow(opts) {
+      return callBridgeCleSync(cleSyncClient ?? {}, opts);
     },
   };
 }
@@ -457,6 +546,12 @@ export function createStoreDataProvider(store: LocalHistoryStore): McpDataProvid
         coverage,
       };
     },
+    async listCleCourses() {
+      return [];
+    },
+    async listCleAssignments() {
+      return [];
+    },
   };
 }
 
@@ -600,6 +695,47 @@ export function createHttpBridgeDataProvider(opts: {
       if (params.includeDeleted !== undefined) qs.set('includeDeleted', params.includeDeleted ? '1' : '0');
       return getJson<GetMessagesInRangeResult>(`/v1/messages/range?${qs.toString()}`);
     },
+    async listCleCourses(params = {}) {
+      const qs = new URLSearchParams();
+      if (params.currentTermOnly !== undefined) {
+        qs.set('currentTermOnly', params.currentTermOnly ? '1' : '0');
+      }
+      if (params.includeUnavailable !== undefined) {
+        qs.set('includeUnavailable', params.includeUnavailable ? '1' : '0');
+      }
+      if (params.termId) qs.set('termId', params.termId);
+      if (params.query) qs.set('q', params.query);
+      const qStr = qs.toString();
+      const data = await getJson<{ courses: CleCourseRecord[] }>(
+        `/v1/cle/courses${qStr ? `?${qStr}` : ''}`,
+      );
+      return data.courses ?? [];
+    },
+    async listCleAssignments(params = {}) {
+      const qs = new URLSearchParams();
+      if (params.status) qs.set('status', params.status);
+      if (params.courseId) qs.set('courseId', params.courseId);
+      if (params.dueBefore) qs.set('dueBefore', params.dueBefore);
+      if (params.includePast !== undefined) {
+        qs.set('includePast', params.includePast ? '1' : '0');
+      }
+      if (params.limit !== undefined) qs.set('limit', String(params.limit));
+      const qStr = qs.toString();
+      const data = await getJson<{ assignments: CleAssignmentRecord[] }>(
+        `/v1/cle/assignments${qStr ? `?${qStr}` : ''}`,
+      );
+      return data.assignments ?? [];
+    },
+    async syncCleNow(params = {}) {
+      return callBridgeCleSync(
+        {
+          bridgeDaemonUrl: baseUrl,
+          bridgeToken: opts.token,
+          fetch: doFetch,
+        },
+        params,
+      );
+    },
   };
 }
 
@@ -627,7 +763,7 @@ export const MCP_TOOLS = [
       properties: {
         platform: {
           type: 'string',
-          description: 'SNS プラットフォームで絞り込み（例: discord）',
+          description: 'SNS プラットフォームで絞り込み（例: discord, cle）',
         },
         scope: {
           type: 'string',
@@ -744,7 +880,7 @@ export const MCP_TOOLS = [
         },
         platform: {
           type: 'string',
-          description: 'SNS プラットフォーム（例: discord）',
+          description: 'SNS プラットフォーム（例: discord, cle）',
         },
         scope: {
           type: 'string',
@@ -883,7 +1019,7 @@ export const MCP_TOOLS = [
       properties: {
         platform: {
           type: 'string',
-          description: 'SNS プラットフォームで絞り込み（例: discord）',
+          description: 'SNS プラットフォームで絞り込み（例: discord, cle）',
         },
         query: {
           type: 'string',
@@ -910,7 +1046,7 @@ export const MCP_TOOLS = [
         },
         platform: {
           type: 'string',
-          description: 'SNS プラットフォームで絞り込み（例: discord）',
+          description: 'SNS プラットフォームで絞り込み（例: discord, cle）',
         },
         scope: {
           type: 'string',
@@ -973,6 +1109,90 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'list_cle_courses',
+    description:
+      '大阪大学 CLE に登録・同期されている Ultra コースの一覧を取得します（今学期フィルタ可、読み取り専用）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        currentTermOnly: {
+          type: 'boolean',
+          description: '今学期（最新アクティブ学期）のコースのみに絞り込むか（既定 false）',
+        },
+        termId: {
+          type: 'string',
+          description: '特定の学期 ID で絞り込み（例: _422_1）',
+        },
+        includeUnavailable: {
+          type: 'boolean',
+          description: '利用不可・クローズ済みコースを含めるか（既定 false）',
+        },
+        query: {
+          type: 'string',
+          description: 'コース名・コースコード・コース ID の部分一致フィルタ',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'list_cle_assignments',
+    description:
+      '大阪大学 CLE の課題一覧を提出ステータス・コース・締切日時等で絞り込んで取得します（説明・CLE URL・ローカル添付パス付き、読み取り専用）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['unsubmitted', 'submitted', 'graded', 'all'],
+          description: '提出ステータスで絞り込み（既定 all）',
+        },
+        courseId: {
+          type: 'string',
+          description: 'コース ID（例: _238215_1）またはコースコード（例: 2026-08-082257-B）',
+        },
+        dueBefore: {
+          type: 'string',
+          description: 'この ISO-8601 日時以前に締切の課題に絞り込み',
+        },
+        includePast: {
+          type: 'boolean',
+          description: '現在日時より前に締切を過ぎた課題を含めるか（既定 true）',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 500,
+          description: '最大取得件数（既定 200）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sync_cle_now',
+    description:
+      'ローカル稼働中の bridge-daemon (POST /v1/cle/sync) を呼び出して大阪大学 CLE の最新データを同期します。レート制限中は残り秒数 (retryAfterSec) を返却します。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        courseId: {
+          type: 'string',
+          description: '特定コースのみ同期する場合のコース ID またはコースコード（省略時は全アクティブコース）',
+        },
+        force: {
+          type: 'boolean',
+          description: 'クールダウン制限を無視して強制同期するか（既定 false）',
+        },
+        suppressWebhook: {
+          type: 'boolean',
+          description: '変更検知時の Webhook キュー投入を抑止するか（既定 false）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
@@ -989,8 +1209,15 @@ function optInt(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback;
 }
 
+export interface McpHistoryServerOptions {
+  cleSyncClient?: CleSyncRpcClientOptions;
+}
+
 export class McpHistoryServer {
-  constructor(private readonly provider: McpDataProvider) {}
+  constructor(
+    private readonly provider: McpDataProvider,
+    private readonly options: McpHistoryServerOptions = {},
+  ) {}
 
   async handleMessage(raw: unknown): Promise<JsonRpcResponse | null> {
     if (!raw || typeof raw !== 'object') {
@@ -1115,7 +1342,8 @@ export class McpHistoryServer {
     }
     const channelId = optString(args.channelId);
     if (channelId) {
-      return { conversationKey: `${platform}:channel:${channelId}`, platform };
+      const prefix = platform === 'cle' ? 'cle:course' : `${platform}:channel`;
+      return { conversationKey: `${prefix}:${channelId}`, platform };
     }
     throw new Error('conversationKey または channelId が必須です');
   }
@@ -1270,6 +1498,59 @@ export class McpHistoryServer {
         includeDeleted: optBool(args.includeDeleted) ?? false,
       });
       return { ...result };
+    }
+
+    if (name === 'list_cle_courses') {
+      const courses = await this.provider.listCleCourses({
+        currentTermOnly: optBool(args.currentTermOnly) ?? false,
+        termId: optString(args.termId),
+        includeUnavailable: optBool(args.includeUnavailable) ?? false,
+        query: optString(args.query),
+      });
+      return { count: courses.length, courses };
+    }
+
+    if (name === 'list_cle_assignments') {
+      const statusRaw = optString(args.status);
+      const status =
+        statusRaw === 'unsubmitted' ||
+        statusRaw === 'submitted' ||
+        statusRaw === 'graded' ||
+        statusRaw === 'all'
+          ? statusRaw
+          : 'all';
+      const assignments = await this.provider.listCleAssignments({
+        status,
+        courseId: optString(args.courseId),
+        dueBefore: optString(args.dueBefore),
+        includePast: optBool(args.includePast) ?? true,
+        limit: optInt(args.limit, 200),
+      });
+      return { count: assignments.length, assignments };
+    }
+
+    if (name === 'sync_cle_now') {
+      const syncParams = {
+        courseId: optString(args.courseId),
+        force: optBool(args.force),
+        suppressWebhook: optBool(args.suppressWebhook),
+      };
+      if (this.provider.syncCleNow) {
+        return this.provider.syncCleNow(syncParams);
+      }
+      if (this.options.cleSyncClient) {
+        return callBridgeCleSync(this.options.cleSyncClient, syncParams);
+      }
+      return callBridgeCleSync(
+        {
+          bridgeDaemonUrl:
+            process.env.ORCA_BRIDGE_DAEMON_URL ??
+            process.env.BRIDGE_URL ??
+            DEFAULT_BRIDGE_DAEMON_URL,
+          bridgeToken: process.env.BRIDGE_TOKEN,
+        },
+        syncParams,
+      );
     }
 
     throw new Error(`未定義のツールです: ${name}`);

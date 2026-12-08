@@ -611,10 +611,233 @@ export interface GmailOrcaWebhookPayload {
   jumpUrl: string;
 }
 
+export type CleAssignmentSubmissionStatus = 'unsubmitted' | 'submitted' | 'graded' | 'unknown';
+
+export interface CleCourseRecord {
+  courseId: string;
+  courseCode: string;
+  courseName: string;
+  termId: string | null;
+  termName: string | null;
+  termStartDate: string | null;
+  termEndDate: string | null;
+  ultraStatus: string;
+  isAvailable: boolean;
+  isClosed: boolean;
+  cleUrl: string | null;
+  lastSyncedAt: string | null;
+  updatedAt: string;
+}
+
+export interface CleAssignmentAttachmentRef {
+  attachmentKey: string;
+  filename: string;
+  mimeType: string | null;
+  size: number | null;
+  localPath: string | null;
+  downloadStatus: CleAttachmentSyncStatus | null;
+  purgedAt: string | null;
+}
+
+export interface CleAssignmentRecord {
+  courseId: string;
+  courseCode?: string | null;
+  courseName?: string | null;
+  termId?: string | null;
+  termName?: string | null;
+  contentId: string;
+  columnId: string | null;
+  title: string;
+  description: string;
+  contentHandler: string | null;
+  dueDate: string | null;
+  submissionStatus: CleAssignmentSubmissionStatus;
+  submittedAt: string | null;
+  score: number | null;
+  possiblePoints: number | null;
+  cleUrl: string | null;
+  attachments?: CleAssignmentAttachmentRef[];
+  modifiedAt: string | null;
+  updatedAt: string;
+}
+
+export type CleAttachmentSyncStatus = 'downloaded' | 'purged' | 'failed';
+
+export interface CleAttachmentSyncRecord {
+  attachmentKey: string;
+  courseId: string;
+  contentId: string | null;
+  filename: string;
+  mimeType: string | null;
+  sourcePath: string;
+  modifiedKey: string;
+  fileSize: number | null;
+  localPath: string | null;
+  sha256: string | null;
+  downloadStatus: CleAttachmentSyncStatus;
+  downloadedAt: string | null;
+  purgedAt: string | null;
+  updatedAt: string;
+}
+
+export interface ListCleCoursesOptions {
+  currentTermOnly?: boolean;
+  termId?: string;
+  includeUnavailable?: boolean;
+  query?: string;
+}
+
+export interface ListCleAssignmentsOptions {
+  status?: 'unsubmitted' | 'submitted' | 'graded' | 'all';
+  courseId?: string;
+  dueBefore?: string;
+  includePast?: boolean;
+  limit?: number;
+}
+
+export type CleWebhookChangeEventType =
+  | 'assignment_added'
+  | 'assignment_updated'
+  | 'assignment_submitted'
+  | 'material_added'
+  | 'announcement_added'
+  | 'message_added';
+
+export type CleAuthState = 'ok' | 'mfa_required' | 'auth_failed';
+
+export interface CleWebhookChangeItem {
+  id: string;
+  eventType: CleWebhookChangeEventType;
+  title: string;
+  content: string;
+  dueDate?: string | null;
+  submissionStatus?: CleAssignmentSubmissionStatus;
+  submittedAt?: string | null;
+  cleUrl?: string | null;
+  attachments?: Array<{
+    filename: string;
+    mimeType: string | null;
+    localPath: string | null;
+  }>;
+  occurredAt: string;
+}
+
+export interface CleOrcaWebhookTimingMeta {
+  firstDetectedAt: string;
+  lastDetectedAt: string;
+  dispatchedAt: string;
+  quietMinutes: number;
+  elapsedMinutes: number;
+  debounceMs: number;
+  maxWaitMs: number;
+  flushedByMaxWait: boolean;
+}
+
+/**
+ * 大阪大学 CLE 同期から Orca `webhook.call` へ配送するトップレベルペイロード。
+ */
+export interface CleOrcaWebhookPayload {
+  schemaVersion: typeof SCHEMA_VERSION;
+  platform: 'cle';
+  conversationKey: string;
+  scope: 'course' | 'system';
+  reason: string;
+  eventType: 'course_updates' | 'auth_required';
+  course: {
+    id: string;
+    code: string | null;
+    name: string | null;
+    termId: string | null;
+    termName: string | null;
+    cleUrl: string | null;
+  } | null;
+  authState?: CleAuthState;
+  actionRequired?: string;
+  eventTypes: Array<CleWebhookChangeEventType | 'auth_required'>;
+  messages: CleWebhookChangeItem[];
+  timing?: CleOrcaWebhookTimingMeta;
+  note: string;
+}
+
+export interface CleTermCandidate {
+  id: string;
+  name?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+  isAvailable?: boolean;
+}
+
+const PERENNIAL_TERM_MS = 15 * 365 * 24 * 60 * 60 * 1000;
+
+/**
+ * 大阪大学 CLE の学期メタ情報（例: 終了日が 10 年後に設定されている学期や「その他」汎用学期を含む）から、
+ * 現在日時にアクティブかつ最も直近に開始された「今学期」の termId 集合を堅牢に決定する。
+ */
+export function selectLatestActiveTermIds(
+  terms: readonly CleTermCandidate[],
+  nowMs = Date.now(),
+): Set<string> {
+  const deduped = new Map<string, { id: string; name: string; startMs: number; endMs: number | null; available: boolean }>();
+  for (const t of terms) {
+    if (!t.id) continue;
+    const startMs = t.startDate ? Date.parse(t.startDate) : Number.NaN;
+    const endMs = t.endDate ? Date.parse(t.endDate) : Number.NaN;
+    const prev = deduped.get(t.id);
+    const available = t.isAvailable !== false;
+    if (!prev || (!Number.isFinite(prev.startMs) && Number.isFinite(startMs))) {
+      deduped.set(t.id, {
+        id: t.id,
+        name: (t.name ?? '').trim(),
+        startMs,
+        endMs: Number.isFinite(endMs) ? endMs : null,
+        available,
+      });
+    }
+  }
+
+  const list = [...deduped.values()].filter((t) => t.available);
+  if (list.length === 0) return new Set();
+
+  const isPerennial = (t: { name: string; startMs: number; endMs: number | null }): boolean => {
+    if (t.name === 'その他' || t.name.toLowerCase() === 'other') return true;
+    if (Number.isFinite(t.startMs) && t.endMs !== null && t.endMs - t.startMs > PERENNIAL_TERM_MS) {
+      return true;
+    }
+    return false;
+  };
+
+  const startedActive = list.filter(
+    (t) =>
+      Number.isFinite(t.startMs) &&
+      t.startMs <= nowMs &&
+      (t.endMs === null || t.endMs >= nowMs),
+  );
+  const startedAny = list.filter((t) => Number.isFinite(t.startMs) && t.startMs <= nowMs);
+
+  const pool =
+    startedActive.length > 0
+      ? startedActive
+      : startedAny.length > 0
+        ? startedAny
+        : list;
+
+  const nonPerennial = pool.filter((t) => !isPerennial(t));
+  const candidates = nonPerennial.length > 0 ? nonPerennial : pool;
+
+  const dated = candidates.filter((t) => Number.isFinite(t.startMs));
+  if (dated.length === 0) {
+    return new Set(candidates.map((c) => c.id));
+  }
+
+  const maxStartMs = Math.max(...dated.map((d) => d.startMs));
+  return new Set(dated.filter((d) => d.startMs === maxStartMs).map((d) => d.id));
+}
+
 export type AnyOrcaWebhookPayload =
   | OrcaWebhookPayload
   | GoogleChatOrcaWebhookPayload
-  | GmailOrcaWebhookPayload;
+  | GmailOrcaWebhookPayload
+  | CleOrcaWebhookPayload;
 
 /**
  * 観測済みサーバー／スペースの集計サマリ（読み取り専用 API・CLI・MCP 用）。
