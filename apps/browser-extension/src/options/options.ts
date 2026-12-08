@@ -11,6 +11,7 @@ import {
   type SpaceSummary,
 } from '@orca-social-bridge/core';
 import type {
+  AutoAttachSettings,
   BridgeApiResult,
   BridgeConversationsResponse,
   BridgeDeliveryStats,
@@ -43,6 +44,8 @@ interface EnvelopeMessage {
   ok?: boolean;
   error?: string;
   bridgeSettings?: SafeBridgeSettingsView;
+  autoAttachSettings?: AutoAttachSettings;
+  autoAttachSuppressed?: boolean;
   bridgeStats?: BridgeDeliveryStats;
   daemonStats?: BridgeHealthStats | null;
   health?: { ok: boolean; status: string; detail: string; stats?: BridgeHealthStats };
@@ -57,6 +60,11 @@ const bridgeSaveBtn = document.getElementById('bridge-save-btn') as HTMLButtonEl
 const bridgeTestBtn = document.getElementById('bridge-test-btn') as HTMLButtonElement;
 const bridgeClearTokenBtn = document.getElementById('bridge-clear-token-btn') as HTMLButtonElement;
 const bridgeFeedbackEl = document.getElementById('bridge-feedback') as HTMLElement;
+
+const autoAttachStatusBadgeEl = document.getElementById('auto-attach-status-badge') as HTMLElement;
+const optAutoAttachEl = document.getElementById('opt-auto-attach') as HTMLInputElement;
+const optAutoReloadEl = document.getElementById('opt-auto-reload') as HTMLInputElement;
+const autoAttachFeedbackEl = document.getElementById('auto-attach-feedback') as HTMLElement;
 
 const webhookBadgeEl = document.getElementById('webhook-badge') as HTMLElement;
 const webhookConfiguredValEl = document.getElementById('webhook-configured-val') as HTMLElement;
@@ -239,6 +247,22 @@ function renderBridgeSection(
   webhookSignedValEl.textContent = wh.signed ? 'あり (Standard Webhooks)' : 'なし';
   webhookDryrunValEl.textContent = wh.dryRun ? '有効' : '無効';
   webhookCountsValEl.textContent = `${wh.delivered} / ${wh.failed}`;
+}
+
+function renderAutoAttachSection(
+  autoAttachSettings?: AutoAttachSettings,
+  suppressed?: boolean,
+): void {
+  if (!autoAttachSettings) return;
+  optAutoAttachEl.checked = autoAttachSettings.autoAttach;
+  optAutoReloadEl.checked = autoAttachSettings.autoReloadOnAttach;
+  if (!autoAttachSettings.autoAttach) {
+    setBadge(autoAttachStatusBadgeEl, 'idle', '手動のみ');
+  } else if (suppressed) {
+    setBadge(autoAttachStatusBadgeEl, 'busy', '一時停止中');
+  } else {
+    setBadge(autoAttachStatusBadgeEl, 'attached', '有効');
+  }
 }
 
 function applyEnvOverrideVisuals(): void {
@@ -896,6 +920,9 @@ async function loadFiltersAndDirectories(): Promise<void> {
   if (res?.bridgeSettings || res?.bridgeStats || res?.daemonStats !== undefined) {
     renderBridgeSection(res.bridgeSettings, res.bridgeStats, res.daemonStats);
   }
+  if (res?.autoAttachSettings) {
+    renderAutoAttachSection(res.autoAttachSettings, res.autoAttachSuppressed);
+  }
 
   if (!res?.ok) {
     filtersEmptyStateEl.hidden = false;
@@ -930,11 +957,13 @@ async function refreshBridgeStateAndHealth(): Promise<void> {
   const stateRes = await chrome.runtime.sendMessage<EnvelopeMessage>({ type: 'GET_STATE' });
   if (stateRes?.ok) {
     renderBridgeSection(stateRes.bridgeSettings, stateRes.bridgeStats, stateRes.daemonStats, true);
+    renderAutoAttachSection(stateRes.autoAttachSettings, stateRes.autoAttachSuppressed);
   }
   if (stateRes?.bridgeSettings?.hasToken) {
     const healthRes = await chrome.runtime.sendMessage<EnvelopeMessage>({ type: 'REFRESH_BRIDGE_HEALTH' });
     if (healthRes) {
       renderBridgeSection(healthRes.bridgeSettings, healthRes.bridgeStats, healthRes.daemonStats);
+      renderAutoAttachSection(healthRes.autoAttachSettings, healthRes.autoAttachSuppressed);
     }
   }
 }
@@ -968,6 +997,27 @@ function wireManualChipAdder(
 }
 
 // --- イベント登録 ---
+
+async function saveAutoAttachSettingsFromUi(): Promise<void> {
+  const res = await chrome.runtime.sendMessage<EnvelopeMessage>({
+    type: 'SAVE_AUTO_ATTACH_SETTINGS',
+    autoAttach: optAutoAttachEl.checked,
+    autoReloadOnAttach: optAutoReloadEl.checked,
+  });
+  if (res?.ok) {
+    renderAutoAttachSection(res.autoAttachSettings, res.autoAttachSuppressed);
+    showBoxFeedback(autoAttachFeedbackEl, '自動アタッチ設定を保存しました。', 'ok');
+  } else {
+    showBoxFeedback(autoAttachFeedbackEl, res?.error ?? '自動アタッチ設定の保存に失敗しました。', 'error');
+  }
+}
+
+optAutoAttachEl.addEventListener('change', () => {
+  void saveAutoAttachSettingsFromUi();
+});
+optAutoReloadEl.addEventListener('change', () => {
+  void saveAutoAttachSettingsFromUi();
+});
 
 bridgeSaveBtn.addEventListener('click', () => {
   void (async () => {

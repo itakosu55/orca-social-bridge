@@ -103,6 +103,29 @@
           </p>
         </aside>
       </div>
+
+      <div class="subcard">
+        <div class="section-header">
+          <div>
+            <h3>自動アタッチ・再読み込み設定</h3>
+            <p class="section-desc">PC 再起動や Discord タブ起動時に、手動操作なしで自動的に監視を開始します。</p>
+          </div>
+          <span id="auto-attach-status-badge" class="badge badge-idle">有効</span>
+        </div>
+        <div class="field-row">
+          <label class="checkbox-row" for="opt-auto-attach">
+            <input id="opt-auto-attach" type="checkbox" checked>
+            <span>起動時・Discord タブ検出時に自動で監視開始（Auto-Attach）</span>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="checkbox-row" for="opt-auto-reload">
+            <input id="opt-auto-reload" type="checkbox" checked>
+            <span>自動アタッチ直後に Discord タブを 1 回だけ自動再読み込みする（WS / READY 捕捉用）</span>
+          </label>
+        </div>
+        <div id="auto-attach-feedback" class="info-box info-muted" role="status" aria-live="polite" hidden></div>
+      </div>
     </section>
 
     <!-- 2. Discord 通知フィルタ設定 (filters.local.json) -->

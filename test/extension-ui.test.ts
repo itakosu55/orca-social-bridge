@@ -100,6 +100,7 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
       'src/options/options.ts',
       'src/options/filters-state.ts',
       'src/coverage/coverage.ts',
+      'src/shared/auto-attach.ts',
       'src/shared/coverage-helpers.ts',
     ];
     for (const rel of files) {
@@ -129,10 +130,14 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
 
     const sidepanelTs = readFileSync(resolve(extRoot, 'src/sidepanel/sidepanel.ts'), 'utf8');
     expect(sidepanelTs).toContain('openOptionsPageWithFallback');
+    expect(sidepanelTs).toContain('sp-auto-attach');
+    expect(sidepanelTs).toContain('sp-auto-reload');
     expect(sidepanelTs).not.toContain('void chrome.runtime.openOptionsPage()');
 
     const optionsHtml = readFileSync(resolve(extRoot, 'src/options/options.html'), 'utf8');
     expect(optionsHtml).toContain('id="open-coverage-link-btn"');
+    expect(optionsHtml).toContain('id="opt-auto-attach"');
+    expect(optionsHtml).toContain('id="opt-auto-reload"');
     expect(optionsHtml).toContain('id="bridge-url"');
     expect(optionsHtml).toContain('id="bridge-token"');
     expect(optionsHtml).toContain('id="webhook-badge"');

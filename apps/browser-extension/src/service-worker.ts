@@ -22,15 +22,25 @@ import {
 import {
   BridgeClient,
   checkBridgeHealth,
+  createDefaultAutoAttachSettings,
   createDefaultBridgeSettings,
   createEmptyBridgeDeliveryStats,
+  normalizeAutoAttachSettings,
   normalizeBridgeSettings,
   postIngestBatchToBridge,
+  type AutoAttachSettings,
   type BridgeApiResult,
   type BridgeClientSettings,
   type BridgeDeliveryStats,
   type BridgeHealthStats,
 } from '@orca-social-bridge/extension-core';
+import {
+  AUTO_ATTACH_SESSION_STATE_KEY,
+  AUTO_ATTACH_SETTINGS_KEY,
+  AutoAttachController,
+  shouldTriggerAutoAttachOnTabUpdate,
+  type AutoAttachSessionState,
+} from './shared/auto-attach.js';
 import { validateSafeDiscordChannelNavigationUrl } from './shared/coverage-helpers.js';
 import { isMatchingOptionsUrl } from './sidepanel/open-options.js';
 
@@ -49,6 +59,8 @@ interface SafeBridgeSettingsView {
 interface ExtensionEnvelope {
   state: PassiveCdpSnapshot;
   bridgeSettings: SafeBridgeSettingsView;
+  autoAttachSettings: AutoAttachSettings;
+  autoAttachSuppressed: boolean;
   bridgeStats: BridgeDeliveryStats;
   daemonStats: BridgeHealthStats | null;
 }
@@ -58,8 +70,10 @@ const uiPorts = new Set<chrome.runtime.Port>();
 let initPromise: Promise<void> | null = null;
 let persistScheduled = false;
 let persistRunning = false;
+let startupEventHandled = false;
 
 let bridgeSettings: BridgeClientSettings = createDefaultBridgeSettings();
+let autoAttachSettings: AutoAttachSettings = createDefaultAutoAttachSettings();
 let bridgeStats: BridgeDeliveryStats = createEmptyBridgeDeliveryStats();
 let daemonStats: BridgeHealthStats | null = null;
 let bridgeSendQueue: Promise<void> = Promise.resolve();
@@ -76,6 +90,8 @@ function getEnvelope(): ExtensionEnvelope {
   return {
     state: session.getSnapshot(),
     bridgeSettings: toSafeBridgeSettingsView(bridgeSettings),
+    autoAttachSettings: { ...autoAttachSettings },
+    autoAttachSuppressed: autoAttachController.isSuppressed(),
     bridgeStats: { ...bridgeStats },
     daemonStats: daemonStats ? structuredClone(daemonStats) : null,
   };
@@ -203,6 +219,41 @@ const session = new PassiveCdpSession({
   },
 });
 
+const autoAttachController = new AutoAttachController({
+  getSettings: () => autoAttachSettings,
+  isBridgeEnabled: () => bridgeSettings.enabled,
+  checkBridgeHealth: async () => {
+    const health = await checkBridgeHealth(bridgeSettings);
+    bridgeStats.lastHealthStatus = health.status;
+    bridgeStats.lastHealthCheckedAt = new Date().toISOString();
+    bridgeStats.lastError = health.ok ? null : health.detail;
+    if (health.stats) {
+      daemonStats = health.stats;
+    } else if (!health.ok) {
+      daemonStats = null;
+    }
+    schedulePersistAndBroadcast();
+    return health;
+  },
+  getSessionStatus: () => session.state.status,
+  getDebuggerTargets: () => chrome.debugger.getTargets(),
+  queryTabs: () => chrome.tabs.query({}),
+  attachTab: async (tabId) => {
+    const res = await attachToTab(tabId, { isManual: false });
+    return { ok: res.ok, error: 'error' in res ? res.error : undefined };
+  },
+  reloadTab: (tabId) => chrome.tabs.reload(tabId),
+  persistSessionState: async (nextState: AutoAttachSessionState) => {
+    await chrome.storage.session.set({
+      [AUTO_ATTACH_SESSION_STATE_KEY]: nextState,
+    });
+  },
+  onDiagnostic: (level, message) => {
+    session.addDiagnostic(level, message);
+    schedulePersistAndBroadcast();
+  },
+});
+
 async function updateActionBadge(status: 'idle' | 'attaching' | 'attached' | 'detaching'): Promise<void> {
   try {
     if (status === 'attached') {
@@ -226,8 +277,13 @@ async function ensureInitialized(): Promise<void> {
 
   initPromise = (async () => {
     const [sessionStored, localStored] = await Promise.all([
-      chrome.storage.session.get([SESSION_STORAGE_KEY, BRIDGE_STATS_KEY, DAEMON_STATS_KEY]),
-      chrome.storage.local.get(BRIDGE_SETTINGS_KEY),
+      chrome.storage.session.get([
+        SESSION_STORAGE_KEY,
+        BRIDGE_STATS_KEY,
+        DAEMON_STATS_KEY,
+        AUTO_ATTACH_SESSION_STATE_KEY,
+      ]),
+      chrome.storage.local.get([BRIDGE_SETTINGS_KEY, AUTO_ATTACH_SETTINGS_KEY]),
     ]);
 
     if (localStored?.[BRIDGE_SETTINGS_KEY]) {
@@ -238,6 +294,11 @@ async function ensureInitialized(): Promise<void> {
         bridgeSettings = normalized.settings;
       }
     }
+
+    autoAttachSettings = normalizeAutoAttachSettings(
+      localStored?.[AUTO_ATTACH_SETTINGS_KEY] as Partial<AutoAttachSettings> | undefined,
+    );
+    autoAttachController.hydrate(sessionStored?.[AUTO_ATTACH_SESSION_STATE_KEY]);
 
     if (sessionStored?.[BRIDGE_STATS_KEY] && typeof sessionStored[BRIDGE_STATS_KEY] === 'object') {
       bridgeStats = {
@@ -299,8 +360,9 @@ async function ensureInitialized(): Promise<void> {
   return initPromise;
 }
 
-async function attachToTab(requestedTabId?: number) {
+async function attachToTab(requestedTabId?: number, options: { isManual?: boolean } = {}) {
   await ensureInitialized();
+  const isManual = options.isManual ?? true;
 
   const currentStatus = session.state.status;
   if (currentStatus === 'attaching' || currentStatus === 'detaching') {
@@ -313,7 +375,11 @@ async function attachToTab(requestedTabId?: number) {
 
   let targetTab: chrome.tabs.Tab | undefined;
   if (typeof requestedTabId === 'number') {
-    targetTab = await chrome.tabs.get(requestedTabId);
+    try {
+      targetTab = await chrome.tabs.get(requestedTabId);
+    } catch {
+      targetTab = undefined;
+    }
   } else {
     const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     targetTab = activeTab;
@@ -337,8 +403,15 @@ async function attachToTab(requestedTabId?: number) {
     };
   }
 
+  if (isManual) {
+    await autoAttachController.clearSuppressionForManualAttach(targetTab.id);
+  }
+
   if (session.state.status === 'attached' && session.state.attachedTab) {
     if (session.state.attachedTab.id === targetTab.id) {
+      if (isManual) {
+        schedulePersistAndBroadcast();
+      }
       return { ok: true, ...getEnvelope() };
     }
     await detachCurrentTab('switch_tab');
@@ -385,8 +458,15 @@ async function attachToTab(requestedTabId?: number) {
 async function detachCurrentTab(reason = 'user_requested') {
   await ensureInitialized();
 
+  if (reason === 'user_requested') {
+    await autoAttachController.markSuppressed(session.state.attachedTab?.id);
+  }
+
   const attachedTabId = session.state.attachedTab?.id;
   if (session.state.status === 'idle' || typeof attachedTabId !== 'number') {
+    if (reason === 'user_requested') {
+      schedulePersistAndBroadcast();
+    }
     await updateActionBadge('idle');
     return { ok: true, ...getEnvelope() };
   }
@@ -452,6 +532,17 @@ chrome.runtime.onInstalled.addListener(() => {
       console.warn('[OrcaSocialBridge] setPanelBehavior 設定失敗:', err);
     }
     await ensureInitialized();
+    void autoAttachController.maybeAutoAttach('on_installed');
+  })();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  startupEventHandled = true;
+  void (async () => {
+    await ensureInitialized();
+    await autoAttachController.resetForStartup();
+    schedulePersistAndBroadcast();
+    await autoAttachController.maybeAutoAttach('on_startup');
   })();
 });
 
@@ -460,6 +551,10 @@ void (async () => {
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
   } catch (err) {
     console.warn('[OrcaSocialBridge] setPanelBehavior 初期化失敗:', err);
+  }
+  await ensureInitialized();
+  if (!startupEventHandled) {
+    void autoAttachController.maybeAutoAttach('sw_init');
   }
 })();
 
@@ -474,9 +569,22 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 chrome.debugger.onDetach.addListener((source, reason) => {
   void (async () => {
     await ensureInitialized();
+    const normalizedReason = reason || 'detached';
+    if (normalizedReason === 'canceled_by_user') {
+      await autoAttachController.markSuppressed(source.tabId);
+      session.addDiagnostic(
+        'info',
+        'デバッガの警告バーでキャンセルされたため、このブラウザセッション中の自動アタッチを一時停止しました（手動「監視開始」またはブラウザ再起動で再開）。',
+      );
+    } else if (normalizedReason === 'target_closed' && typeof source.tabId === 'number') {
+      await autoAttachController.clearReloadMarkerForTab(source.tabId);
+    }
+
     if (session.state.attachedTab && source.tabId === session.state.attachedTab.id) {
-      await session.handleDetached(reason || 'detached');
+      await session.handleDetached(normalizedReason);
       await updateActionBadge('idle');
+    } else if (normalizedReason === 'canceled_by_user') {
+      schedulePersistAndBroadcast();
     }
   })();
 });
@@ -484,6 +592,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     await ensureInitialized();
+    await autoAttachController.clearReloadMarkerForTab(tabId);
     if (session.state.attachedTab && session.state.attachedTab.id === tabId) {
       await session.handleDetached('tab_closed');
       await updateActionBadge('idle');
@@ -500,6 +609,15 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       if (typeof nextUrl === 'string' || typeof nextTitle === 'string') {
         session.updateAttachedTabInfo({ url: nextUrl, title: nextTitle });
       }
+      return;
+    }
+    if (
+      session.state.status === 'idle' &&
+      autoAttachSettings.autoAttach &&
+      !autoAttachController.isSuppressed() &&
+      shouldTriggerAutoAttachOnTabUpdate(changeInfo, tab)
+    ) {
+      void autoAttachController.maybeAutoAttach('tabs_on_updated', tabId);
     }
   })();
 });
@@ -545,13 +663,40 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
         }
         case 'ATTACH_TAB': {
           const tabId = typeof message.tabId === 'number' ? message.tabId : undefined;
-          const result = await attachToTab(tabId);
+          const result = await attachToTab(tabId, { isManual: true });
           sendResponse(result);
           break;
         }
         case 'DETACH_TAB': {
           const result = await detachCurrentTab('user_requested');
           sendResponse(result);
+          break;
+        }
+        case 'SAVE_AUTO_ATTACH_SETTINGS': {
+          const prevAutoAttach = autoAttachSettings.autoAttach;
+          autoAttachSettings = normalizeAutoAttachSettings({
+            autoAttach:
+              typeof message.autoAttach === 'boolean'
+                ? message.autoAttach
+                : autoAttachSettings.autoAttach,
+            autoReloadOnAttach:
+              typeof message.autoReloadOnAttach === 'boolean'
+                ? message.autoReloadOnAttach
+                : autoAttachSettings.autoReloadOnAttach,
+          });
+          await chrome.storage.local.set({ [AUTO_ATTACH_SETTINGS_KEY]: autoAttachSettings });
+          if (autoAttachSettings.autoAttach && !prevAutoAttach) {
+            await autoAttachController.clearSuppressionOnSettingEnabled();
+          }
+          session.addDiagnostic(
+            'info',
+            `自動アタッチ設定を保存しました (autoAttach=${autoAttachSettings.autoAttach}, autoReloadOnAttach=${autoAttachSettings.autoReloadOnAttach})`,
+          );
+          schedulePersistAndBroadcast();
+          if (autoAttachSettings.autoAttach && session.state.status === 'idle') {
+            void autoAttachController.maybeAutoAttach('settings_enabled');
+          }
+          sendResponse({ ok: true, ...getEnvelope() });
           break;
         }
         case 'CLEAR_DATA': {
@@ -617,6 +762,14 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
             daemonStats = null;
           }
           schedulePersistAndBroadcast();
+          if (
+            health.ok &&
+            autoAttachSettings.autoAttach &&
+            !autoAttachController.isSuppressed() &&
+            session.state.status === 'idle'
+          ) {
+            void autoAttachController.maybeAutoAttach('health_ok');
+          }
           sendResponse({ ok: health.ok, health, ...getEnvelope() });
           break;
         }

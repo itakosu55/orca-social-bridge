@@ -38,6 +38,7 @@ declare namespace chrome {
 declare const chrome: {
   runtime: {
     onInstalled: { addListener(cb: (details: { reason: string }) => void): void };
+    onStartup: { addListener(cb: () => void): void };
     onConnect: { addListener(cb: (port: chrome.runtime.Port) => void): void };
     onMessage: {
       addListener(
@@ -74,6 +75,7 @@ declare const chrome: {
     }): Promise<chrome.tabs.Tab[]>;
     create(createProperties: { url?: string; active?: boolean; windowId?: number }): Promise<chrome.tabs.Tab>;
     update(tabId: number, updateProperties: { active?: boolean; url?: string }): Promise<chrome.tabs.Tab>;
+    reload(tabId: number, reloadProperties?: { bypassCache?: boolean }): Promise<void>;
     onRemoved: { addListener(cb: (tabId: number) => void): void };
     onUpdated: { addListener(cb: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => void): void };
   };

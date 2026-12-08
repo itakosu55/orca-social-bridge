@@ -10,6 +10,11 @@ export interface BridgeClientSettings {
   token: string;
 }
 
+export interface AutoAttachSettings {
+  autoAttach: boolean;
+  autoReloadOnAttach: boolean;
+}
+
 export interface BridgeDeliveryStats {
   sentOk: number;
   sentErrors: number;
@@ -24,6 +29,22 @@ export function createDefaultBridgeSettings(): BridgeClientSettings {
     enabled: false,
     bridgeUrl: DEFAULT_BRIDGE_URL,
     token: '',
+  };
+}
+
+export function createDefaultAutoAttachSettings(): AutoAttachSettings {
+  return {
+    autoAttach: true,
+    autoReloadOnAttach: true,
+  };
+}
+
+export function normalizeAutoAttachSettings(
+  input: Partial<AutoAttachSettings> | null | undefined,
+): AutoAttachSettings {
+  return {
+    autoAttach: typeof input?.autoAttach === 'boolean' ? input.autoAttach : true,
+    autoReloadOnAttach: typeof input?.autoReloadOnAttach === 'boolean' ? input.autoReloadOnAttach : true,
   };
 }
 

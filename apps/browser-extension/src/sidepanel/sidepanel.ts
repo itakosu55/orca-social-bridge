@@ -17,10 +17,12 @@ import {
   type PassiveCdpSnapshot,
   type SocketMeta,
 } from '@orca-social-bridge/adapter-discord-cdp';
-import type {
-  BridgeDeliveryStats,
-  BridgeHealthStats,
-  BridgeUpdateCoveragePolicyResponse,
+import {
+  createDefaultAutoAttachSettings,
+  type AutoAttachSettings,
+  type BridgeDeliveryStats,
+  type BridgeHealthStats,
+  type BridgeUpdateCoveragePolicyResponse,
 } from '@orca-social-bridge/extension-core';
 import {
   buildChannelHudModel,
@@ -63,6 +65,8 @@ interface RuntimeEnvelopeResponse {
   error?: string;
   state?: PassiveCdpSnapshot;
   bridgeSettings?: SafeBridgeSettingsView;
+  autoAttachSettings?: AutoAttachSettings;
+  autoAttachSuppressed?: boolean;
   bridgeStats?: BridgeDeliveryStats;
   daemonStats?: BridgeHealthStats | null;
   capabilities?: BrowserCapabilities;
@@ -147,6 +151,8 @@ const diagnosticsListEl = document.getElementById('diagnostics-list') as HTMLEle
 
 let currentState: PassiveCdpSnapshot | null = null;
 let currentBridgeSettings: SafeBridgeSettingsView | null = null;
+let currentAutoAttachSettings: AutoAttachSettings = createDefaultAutoAttachSettings();
+let currentAutoAttachSuppressed = false;
 let currentBridgeStats: BridgeDeliveryStats | null = null;
 let currentDaemonStats: BridgeHealthStats | null = null;
 let currentTabs: CandidateTab[] = [];
@@ -168,6 +174,9 @@ interface DiscordCardDom {
   refreshTabsBtn: HTMLButtonElement;
   attachBtn: HTMLButtonElement;
   detachBtn: HTMLButtonElement;
+  autoAttachCheckbox: HTMLInputElement;
+  autoReloadCheckbox: HTMLInputElement;
+  autoAttachSuppressedNote: HTMLElement;
   attachedInfo: HTMLElement;
   selfUserInfo: HTMLElement;
   detachInfo: HTMLElement;
@@ -874,6 +883,53 @@ function ensureDiscordCardDom(): DiscordCardDom {
   });
   buttonRow.append(attachBtn, detachBtn);
 
+  const autoAttachBox = document.createElement('div');
+  autoAttachBox.className = 'auto-attach-box';
+
+  const autoAttachLabel = document.createElement('label');
+  autoAttachLabel.className = 'checkbox-inline';
+  autoAttachLabel.htmlFor = 'sp-auto-attach';
+  const autoAttachCheckbox = document.createElement('input');
+  autoAttachCheckbox.id = 'sp-auto-attach';
+  autoAttachCheckbox.type = 'checkbox';
+  autoAttachCheckbox.checked = currentAutoAttachSettings.autoAttach;
+  const autoAttachText = document.createElement('span');
+  autoAttachText.textContent = '起動時・Discord タブ検出時に自動アタッチ';
+  autoAttachLabel.append(autoAttachCheckbox, autoAttachText);
+
+  const autoReloadLabel = document.createElement('label');
+  autoReloadLabel.className = 'checkbox-inline';
+  autoReloadLabel.htmlFor = 'sp-auto-reload';
+  const autoReloadCheckbox = document.createElement('input');
+  autoReloadCheckbox.id = 'sp-auto-reload';
+  autoReloadCheckbox.type = 'checkbox';
+  autoReloadCheckbox.checked = currentAutoAttachSettings.autoReloadOnAttach;
+  const autoReloadText = document.createElement('span');
+  autoReloadText.textContent = '自動アタッチ時に 1 回だけ自動再読み込み';
+  autoReloadLabel.append(autoReloadCheckbox, autoReloadText);
+
+  const autoAttachSuppressedNote = document.createElement('div');
+  autoAttachSuppressedNote.id = 'sp-auto-attach-suppressed';
+  autoAttachSuppressedNote.className = 'hint-compact';
+  autoAttachSuppressedNote.hidden = true;
+  autoAttachSuppressedNote.textContent =
+    '手動停止中のため自動アタッチを一時停止中（「監視開始」またはブラウザ再起動で再開）';
+
+  const saveAutoAttachFromSidepanel = () => {
+    void (async () => {
+      const res = await chrome.runtime.sendMessage<RuntimeEnvelopeResponse>({
+        type: 'SAVE_AUTO_ATTACH_SETTINGS',
+        autoAttach: autoAttachCheckbox.checked,
+        autoReloadOnAttach: autoReloadCheckbox.checked,
+      });
+      if (res) applyEnvelope(res);
+    })();
+  };
+  autoAttachCheckbox.addEventListener('change', saveAutoAttachFromSidepanel);
+  autoReloadCheckbox.addEventListener('change', saveAutoAttachFromSidepanel);
+
+  autoAttachBox.append(autoAttachLabel, autoReloadLabel, autoAttachSuppressedNote);
+
   const attachedInfo = document.createElement('div');
   attachedInfo.id = 'attached-info';
   attachedInfo.className = 'info-box';
@@ -922,6 +978,7 @@ function ensureDiscordCardDom(): DiscordCardDom {
     header,
     controlRow,
     buttonRow,
+    autoAttachBox,
     attachedInfo,
     selfUserInfo,
     detachInfo,
@@ -940,6 +997,9 @@ function ensureDiscordCardDom(): DiscordCardDom {
     refreshTabsBtn,
     attachBtn,
     detachBtn,
+    autoAttachCheckbox,
+    autoReloadCheckbox,
+    autoAttachSuppressedNote,
     attachedInfo,
     selfUserInfo,
     detachInfo,
@@ -988,6 +1048,11 @@ function renderAppCards(): void {
       setBadge(dom.badge, model.statusKind, model.statusLabel);
       dom.attachBtn.disabled = !model.canAttach;
       dom.detachBtn.disabled = !model.canDetach;
+      dom.autoAttachCheckbox.checked = currentAutoAttachSettings.autoAttach;
+      dom.autoReloadCheckbox.checked = currentAutoAttachSettings.autoReloadOnAttach;
+      dom.autoAttachSuppressedNote.hidden = !(
+        currentAutoAttachSettings.autoAttach && currentAutoAttachSuppressed
+      );
 
       dom.attachedInfo.hidden = !model.attachedTabText;
       dom.attachedInfo.textContent = model.attachedTabText ?? '';
@@ -1296,6 +1361,10 @@ function renderDiagnostics(diagnostics: PassiveCdpSnapshot['diagnostics']): void
 function applyEnvelope(envelope: RuntimeEnvelopeResponse): void {
   if (envelope.capabilities) renderCapabilities(envelope.capabilities);
   if (envelope.bridgeSettings) currentBridgeSettings = envelope.bridgeSettings;
+  if (envelope.autoAttachSettings) currentAutoAttachSettings = envelope.autoAttachSettings;
+  if (typeof envelope.autoAttachSuppressed === 'boolean') {
+    currentAutoAttachSuppressed = envelope.autoAttachSuppressed;
+  }
   if (envelope.bridgeStats) currentBridgeStats = envelope.bridgeStats;
   if (envelope.daemonStats !== undefined) currentDaemonStats = envelope.daemonStats;
   if (envelope.state) {
