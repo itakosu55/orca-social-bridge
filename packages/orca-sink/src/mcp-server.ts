@@ -2,6 +2,8 @@
 // 外部メッセージの送信・削除・能動 API 呼び出し機能は一切提供せず、
 // ローカル SQLite / ブリッジ履歴の読み取り・横断検索・カバレッジ参照ツールのみを公開する。
 
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   buildDiscordJumpUrl,
@@ -83,6 +85,80 @@ export interface McpDataProvider {
 }
 
 export const DEFAULT_BRIDGE_DAEMON_URL = 'http://127.0.0.1:48731';
+
+function readTokenFromEnvFile(envPath: string): string {
+  try {
+    if (!existsSync(envPath)) return '';
+    const lines = readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (line.startsWith('BRIDGE_TOKEN=')) {
+        const val = line
+          .slice('BRIDGE_TOKEN='.length)
+          .trim()
+          .replace(/^["']|["']$/g, '');
+        if (val) return val;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function readTokenFromLocalFile(tokenPath: string): string {
+  try {
+    if (!existsSync(tokenPath)) return '';
+    return readFileSync(tokenPath, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * MCP CLI 起動時に、`--db-file` / `--history-file` の解決済みパスおよび CWD から `BRIDGE_TOKEN` を探索する。
+ * Bot ホームディレクトリ等の別 CWD から `--db-file /repo/data/bridge.sqlite` 付きで起動された場合も、
+ * `/repo/data/bridge-token.local` や `/repo/.env` を自動的に解決する。
+ */
+export function resolveBridgeTokenFromPaths(opts: {
+  explicitToken?: string;
+  dbFilePath?: string;
+  historyFilePath?: string;
+  cwd?: string;
+}): string {
+  if (opts.explicitToken && opts.explicitToken.trim().length > 0) {
+    return opts.explicitToken.trim();
+  }
+
+  const baseCwd = opts.cwd ? resolve(opts.cwd) : process.cwd();
+  const anchorFile = opts.dbFilePath?.trim() || opts.historyFilePath?.trim();
+  if (anchorFile && anchorFile !== ':memory:') {
+    const resolvedAnchor = resolve(baseCwd, anchorFile);
+    const dataDir = dirname(resolvedAnchor);
+    const repoRoot = dirname(dataDir);
+
+    const fromRepoEnv = readTokenFromEnvFile(resolve(repoRoot, '.env'));
+    if (fromRepoEnv) return fromRepoEnv;
+
+    const fromDataToken = readTokenFromLocalFile(resolve(dataDir, 'bridge-token.local'));
+    if (fromDataToken) return fromDataToken;
+
+    const fromDataEnv = readTokenFromEnvFile(resolve(dataDir, '.env'));
+    if (fromDataEnv) return fromDataEnv;
+
+    const fromRepoDataToken = readTokenFromLocalFile(resolve(repoRoot, 'data', 'bridge-token.local'));
+    if (fromRepoDataToken) return fromRepoDataToken;
+  }
+
+  const fromCwdEnv = readTokenFromEnvFile(resolve(baseCwd, '.env'));
+  if (fromCwdEnv) return fromCwdEnv;
+
+  const fromCwdToken = readTokenFromLocalFile(resolve(baseCwd, 'data', 'bridge-token.local'));
+  if (fromCwdToken) return fromCwdToken;
+
+  return '';
+}
 
 export interface CleSyncRpcClientOptions {
   bridgeDaemonUrl?: string;

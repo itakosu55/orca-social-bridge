@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -14,6 +14,7 @@ import {
   createSqliteDataProvider,
   createStoreDataProvider,
   McpHistoryServer,
+  resolveBridgeTokenFromPaths,
   startStdioMcpServer,
 } from '@orca-social-bridge/orca-sink';
 
@@ -360,5 +361,48 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
     expect(lines).toHaveLength(2);
     expect(JSON.parse(lines[0]!).id).toBe(10);
     expect(JSON.parse(lines[1]!).id).toBe(11);
+  });
+
+  it('resolveBridgeTokenFromPaths: Bot ホーム等別 CWD 起動時でも --db-file 配下の .env や bridge-token.local から BRIDGE_TOKEN を解決できること', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'osb-mcp-token-'));
+    try {
+      const botHome = join(dir, 'bot-home');
+      const repoRoot = join(dir, 'repo');
+      const dataDir = join(repoRoot, 'data');
+      const dbPath = join(dataDir, 'bridge.sqlite');
+      mkdirSync(botHome, { recursive: true });
+      mkdirSync(dataDir, { recursive: true });
+
+      // 1) data/bridge-token.local から解決
+      writeFileSync(join(dataDir, 'bridge-token.local'), 'auto-local-token-123\n', 'utf8');
+      expect(
+        resolveBridgeTokenFromPaths({
+          explicitToken: '',
+          dbFilePath: dbPath,
+          cwd: botHome,
+        }),
+      ).toBe('auto-local-token-123');
+
+      // 2) repoRoot/.env の BRIDGE_TOKEN があればそちらを優先
+      writeFileSync(join(repoRoot, '.env'), 'PORT=48731\nBRIDGE_TOKEN="env-repo-token-456"\n', 'utf8');
+      expect(
+        resolveBridgeTokenFromPaths({
+          explicitToken: '',
+          dbFilePath: dbPath,
+          cwd: botHome,
+        }),
+      ).toBe('env-repo-token-456');
+
+      // 3) explicitToken が最優先
+      expect(
+        resolveBridgeTokenFromPaths({
+          explicitToken: 'explicit-env-token-789',
+          dbFilePath: dbPath,
+          cwd: botHome,
+        }),
+      ).toBe('explicit-env-token-789');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

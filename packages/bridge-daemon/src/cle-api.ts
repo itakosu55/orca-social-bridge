@@ -93,11 +93,19 @@ export interface CleParsedContentItem {
 export interface CleGradebookGradeEntry {
   columnId: string;
   userId?: string;
+  status?: string | null;
+  manualGrade?: string | null;
+  manualStatus?: string | null;
+  firstAttemptId?: string | null;
+  lastAttemptId?: string | null;
+  lowestAttemptId?: string | null;
+  highestAttemptId?: string | null;
   pointsPossible?: number | null;
   effectiveScore?: number | null;
   displayGrade?: {
     score?: number | null;
     text?: string | null;
+    grade?: string | null;
   } | null;
   submissionStatus?: {
     status?: string | null;
@@ -108,6 +116,7 @@ export interface CleGradebookGradeEntry {
     attemptDate?: string | null;
     modifiedDate?: string | null;
     attemptFirstGradedDate?: string | null;
+    attemptLastGradedDate?: string | null;
     score?: number | null;
     attemptReceipt?: {
       submissionDate?: string | null;
@@ -118,6 +127,8 @@ export interface CleGradebookGradeEntry {
     contentId?: string | null;
     columnName?: string | null;
     effectiveColumnName?: string | null;
+    calculationType?: string | null;
+    scorable?: boolean;
     dueDate?: string | null;
     possible?: number | null;
     deleted?: boolean;
@@ -471,14 +482,19 @@ export function resolveSubmissionStatus(entry: CleGradebookGradeEntry): {
         ? entry.column.possible
         : null;
 
-  const score =
+  const displayScore =
+    typeof entry.displayGrade?.score === 'number' && Number.isFinite(entry.displayGrade.score)
+      ? entry.displayGrade.score
+      : null;
+  const effectiveScore =
     typeof entry.effectiveScore === 'number' && Number.isFinite(entry.effectiveScore)
       ? entry.effectiveScore
-      : typeof entry.displayGrade?.score === 'number' && Number.isFinite(entry.displayGrade.score)
-        ? entry.displayGrade.score
-        : typeof entry.lastAttempt?.score === 'number' && Number.isFinite(entry.lastAttempt.score)
-          ? entry.lastAttempt.score
-          : null;
+      : null;
+  const attemptScore =
+    typeof entry.lastAttempt?.score === 'number' && Number.isFinite(entry.lastAttempt.score)
+      ? entry.lastAttempt.score
+      : null;
+  const rawScore = effectiveScore ?? displayScore ?? attemptScore;
 
   const submittedAtRaw =
     entry.lastAttempt?.attemptReceipt?.submissionDate ??
@@ -490,31 +506,79 @@ export function resolveSubmissionStatus(entry: CleGradebookGradeEntry): {
       ? new Date(submittedAtRaw).toISOString()
       : null;
 
-  const rawSubStatus = (entry.submissionStatus?.status ?? '').toUpperCase();
-  const attemptStatus = (entry.lastAttempt?.status ?? '').toUpperCase();
+  const topStatus = (typeof entry.status === 'string' ? entry.status : '').toUpperCase();
+  const subStatus = (typeof entry.submissionStatus?.status === 'string' ? entry.submissionStatus.status : '').toUpperCase();
+  const attemptStatus = (typeof entry.lastAttempt?.status === 'string' ? entry.lastAttempt.status : '').toUpperCase();
 
-  if (
-    rawSubStatus === 'GRADED' ||
-    score !== null ||
-    Boolean(entry.lastAttempt?.attemptFirstGradedDate)
-  ) {
-    return { status: 'graded', submittedAt, score, possiblePoints };
-  }
+  const hasAttemptObject = Boolean(entry.lastAttempt);
+  const hasAttemptIdRef = Boolean(
+    entry.lastAttemptId ||
+      entry.firstAttemptId ||
+      entry.lowestAttemptId ||
+      entry.highestAttemptId,
+  );
+  const hasAnyAttempt = hasAttemptObject || hasAttemptIdRef || submittedAt !== null;
 
-  if (
-    rawSubStatus === 'NEEDS_GRADING' ||
-    rawSubStatus === 'SUBMITTED' ||
-    rawSubStatus === 'COMPLETED' ||
-    (entry.lastAttempt && attemptStatus !== 'IN_PROGRESS' && (submittedAt !== null || attemptStatus === 'COMPLETED'))
-  ) {
-    return { status: 'submitted', submittedAt, score, possiblePoints };
-  }
+  const isSubmittedTopOrSub =
+    topStatus === 'NEEDS_GRADING' ||
+    topStatus === 'SUBMITTED' ||
+    topStatus === 'COMPLETED' ||
+    subStatus === 'NEEDS_GRADING' ||
+    subStatus === 'SUBMITTED' ||
+    subStatus === 'COMPLETED';
+  const isGradedTopOrSub =
+    topStatus === 'GRADED' ||
+    subStatus === 'GRADED' ||
+    attemptStatus === 'GRADED' ||
+    Boolean(entry.lastAttempt?.attemptFirstGradedDate) ||
+    Boolean(entry.lastAttempt?.attemptLastGradedDate);
 
-  if (entry.column && !entry.column.deleted) {
+  // 下書き保存のみ（IN_PROGRESS で未提出、過去の完了提出もなし）は未提出扱い
+  const isOnlyInProgress =
+    (topStatus === 'IN_PROGRESS' || attemptStatus === 'IN_PROGRESS') &&
+    !isSubmittedTopOrSub &&
+    !isGradedTopOrSub &&
+    !entry.lowestAttemptId &&
+    !entry.highestAttemptId &&
+    !entry.lastAttempt?.attemptReceipt;
+
+  if (isOnlyInProgress) {
     return { status: 'unsubmitted', submittedAt: null, score: null, possiblePoints };
   }
 
-  return { status: 'unknown', submittedAt: null, score: null, possiblePoints };
+  // 提出（attempt）がある場合
+  if (hasAnyAttempt) {
+    const hasRealGradeScore =
+      (displayScore !== null && (displayScore > 0 || isGradedTopOrSub)) ||
+      (effectiveScore !== null && (effectiveScore > 0 || isGradedTopOrSub)) ||
+      (attemptScore !== null && (attemptScore > 0 || isGradedTopOrSub));
+
+    if (isGradedTopOrSub || (hasRealGradeScore && !isSubmittedTopOrSub)) {
+      return { status: 'graded', submittedAt, score: rawScore, possiblePoints };
+    }
+    return { status: 'submitted', submittedAt, score: rawScore, possiblePoints };
+  }
+
+  // 提出（attempt）がない場合: 0 点ダミーや NO_STATUS はすべて unsubmitted 扱い
+  const hasManualGrade = typeof entry.manualGrade === 'string' && entry.manualGrade.trim().length > 0;
+  const hasNonDummyRemoteGrade =
+    (hasManualGrade || (displayScore !== null && displayScore > 0) || (effectiveScore !== null && effectiveScore > 0)) &&
+    subStatus !== 'NO_STATUS' &&
+    isGradedTopOrSub;
+
+  if (hasNonDummyRemoteGrade) {
+    return { status: 'graded', submittedAt: null, score: rawScore, possiblePoints };
+  }
+
+  if (isSubmittedTopOrSub) {
+    return { status: 'submitted', submittedAt: null, score: rawScore, possiblePoints };
+  }
+
+  if (entry.column?.deleted) {
+    return { status: 'unknown', submittedAt: null, score: null, possiblePoints };
+  }
+
+  return { status: 'unsubmitted', submittedAt: null, score: null, possiblePoints };
 }
 
 /**
@@ -799,7 +863,7 @@ export class CleApiClient {
   ): Promise<CleGradebookGradeEntry[]> {
     const all: CleGradebookGradeEntry[] = [];
     let nextPath: string | null =
-      `/learn/api/v1/courses/${encodeURIComponent(courseId)}/gradebook/grades?userId=${encodeURIComponent(userId)}&includeNoGradeItems=true&limit=200`;
+      `/learn/api/v1/courses/${encodeURIComponent(courseId)}/gradebook/grades?userId=${encodeURIComponent(userId)}&expand=lastAttempt,column&includeNoGradeItems=true&limit=200`;
     for (let page = 0; page < 10 && nextPath; page += 1) {
       const res: { status: number; ok: boolean; data: ClePagedResponse<CleGradebookGradeEntry> | null } =
         await this.getJson<ClePagedResponse<CleGradebookGradeEntry>>(nextPath);
@@ -807,6 +871,18 @@ export class CleApiClient {
       all.push(...res.data.results);
       const np = res.data.paging?.nextPage?.trim();
       nextPath = np && np.length > 0 ? np : null;
+    }
+
+    // 万一 expand=lastAttempt で lastAttempt が展開されない列に lastAttemptId がある場合、attempt 詳細から attemptDate を補完
+    for (const entry of all) {
+      if (!entry.lastAttempt && entry.lastAttemptId) {
+        const attRes = await this.getJson<NonNullable<CleGradebookGradeEntry['lastAttempt']>>(
+          `/learn/api/v1/courses/${encodeURIComponent(courseId)}/gradebook/attempts/${encodeURIComponent(entry.lastAttemptId)}`,
+        );
+        if (attRes.ok && attRes.data) {
+          entry.lastAttempt = attRes.data;
+        }
+      }
     }
     return all;
   }

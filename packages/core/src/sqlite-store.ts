@@ -6047,7 +6047,10 @@ export class SqliteHistoryStore {
          content_handler = COALESCE(excluded.content_handler, cle_assignments.content_handler),
          due_date = COALESCE(excluded.due_date, cle_assignments.due_date),
          submission_status = excluded.submission_status,
-         submitted_at = COALESCE(excluded.submitted_at, cle_assignments.submitted_at),
+         submitted_at = CASE
+           WHEN excluded.submission_status = 'unsubmitted' THEN NULL
+           ELSE COALESCE(excluded.submitted_at, cle_assignments.submitted_at)
+         END,
          score = COALESCE(excluded.score, cle_assignments.score),
          possible_points = COALESCE(excluded.possible_points, cle_assignments.possible_points),
          cle_url = COALESCE(excluded.cle_url, cle_assignments.cle_url),

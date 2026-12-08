@@ -14,6 +14,7 @@ import {
   buildSafeCleAttachmentPath,
   classifyClePageState,
   cleanupExpiredCleAttachments,
+  CleApiClient,
   CleSyncService,
   createBridgeServer,
   extractCourseCodesFromText,
@@ -547,6 +548,54 @@ describe('CLE API パース・学期絞り込み・添付DL・90日キャッシ�
       resolveSubmissionStatus({
         columnId: '_3_1',
         column: { id: '_3_1', deleted: false },
+      }).status,
+    ).toBe('unsubmitted');
+
+    // 未提出 0 点ダミー (effectiveScore=0, NO_STATUS, attempt なし) は graded ではなく unsubmitted
+    expect(
+      resolveSubmissionStatus({
+        columnId: '_4_1',
+        effectiveScore: 0,
+        displayGrade: { score: 0 },
+        submissionStatus: { status: 'NO_STATUS' },
+        column: { id: '_4_1', deleted: false, scorable: false },
+      }),
+    ).toEqual({
+      status: 'unsubmitted',
+      submittedAt: null,
+      score: null,
+      possiblePoints: null,
+    });
+
+    // トップレベル status='NEEDS_GRADING' + lastAttemptId あり → submitted
+    expect(
+      resolveSubmissionStatus({
+        columnId: '_5_1',
+        status: 'NEEDS_GRADING',
+        lastAttemptId: '_att_5_1',
+        lastAttempt: { attemptDate: '2026-12-08T05:46:00.000Z', status: 'COMPLETED' },
+      }),
+    ).toEqual({
+      status: 'submitted',
+      submittedAt: '2026-12-08T05:46:00.000Z',
+      score: null,
+      possiblePoints: null,
+    });
+
+    // 下書き保存中 (IN_PROGRESS) のみ → unsubmitted
+    expect(
+      resolveSubmissionStatus({
+        columnId: '_6_1',
+        status: 'IN_PROGRESS',
+        lastAttemptId: '_att_6_1',
+        lastAttempt: { status: 'IN_PROGRESS' },
+      }).status,
+    ).toBe('unsubmitted');
+
+    // gradebook/grades エントリがあるが attempt 無し（column 未展開でも）→ unsubmitted
+    expect(
+      resolveSubmissionStatus({
+        columnId: '_7_1',
       }).status,
     ).toBe('unsubmitted');
 
@@ -1345,6 +1394,225 @@ describe('bridge-daemon HTTP API・レート制限・MCP ツール・Gmail→CLE
     expect(gmailWebhooks).toHaveLength(0);
 
     await gmailPoller.stop();
+    store.close(false);
+  });
+
+  it('gradebook/grades の expand=lastAttempt,column 送信・attempt詳細フォールバック・計算列除外・todo未提出取り込みが動作すること', async () => {
+    const dir = makeTempDir();
+    const store = new SqliteHistoryStore({ dbPath: join(dir, 'bridge.sqlite') });
+    const clock = new FakeClock(Date.parse('2026-12-08T07:00:00.000Z'));
+
+    const seenGradeUrls: string[] = [];
+    const seenAttemptUrls: string[] = [];
+
+    const mockSession: CleAuthenticatedSession = {
+      baseUrl: 'https://www.cle.osaka-u.ac.jp',
+      xsrfToken: 'xsrf-1',
+      async fetchJson(pathOrUrl: string) {
+        const u = new URL(pathOrUrl, 'https://www.cle.osaka-u.ac.jp');
+        const okJson = (data: unknown) => ({
+          status: 200,
+          ok: true,
+          headers: { 'content-type': 'application/json' },
+          json: data,
+          text: JSON.stringify(data),
+        });
+        if (u.pathname === '/learn/api/v1/users/me') return okJson({ id: '_208372_1' });
+        if (u.pathname === '/learn/api/v1/terms') {
+          return okJson({
+            results: [
+              { id: '_422_1', name: '2026年度 秋～冬学期', startDate: '2026-09-09T15:00:00.000Z', endDate: '2036-03-31T14:59:59.000Z', isAvailable: true },
+            ],
+          });
+        }
+        if (u.pathname === '/learn/api/v1/users/me/memberships') {
+          return okJson({
+            results: [
+              {
+                role: 'S',
+                isAvailable: true,
+                course: {
+                  id: '_238205_1',
+                  courseId: '2026-08-082229-B',
+                  name: '24 ディジタル信号処理 火4',
+                  ultraStatus: 'ULTRA',
+                  isAvailable: true,
+                  isClosed: false,
+                  isOrganization: false,
+                  termId: '_422_1',
+                },
+              },
+            ],
+          });
+        }
+        if (u.pathname === '/learn/api/v1/calendars/todo/studentItems') {
+          return okJson({
+            overdueItems: [],
+            dueTodayItems: [],
+            futureDueItems: [
+              {
+                title: 'ToDo限定課題',
+                dueDate: '2026-12-20T14:59:00.000Z',
+                column: {
+                  id: '_999999_1',
+                  courseId: '_238205_1',
+                  contentId: '_888888_1',
+                  columnName: 'ToDo限定課題',
+                  possible: 50,
+                  scoreProviderHandle: 'resource/x-bb-assessment',
+                },
+              },
+            ],
+          });
+        }
+        if (u.pathname === '/learn/api/v1/courses/_238205_1/contents/ROOT/children') {
+          return okJson({
+            results: [
+              {
+                id: '_3100001_1',
+                title: '6. 11/24 課題',
+                contentHandler: 'resource/x-bb-asmt-test-link',
+                modifiedDate: 1794284500448,
+                genericReadOnlyData: { dueDate: '2026-12-08T03:00:00.000Z', hasGradeColumn: true },
+              },
+              {
+                id: '_3100002_1',
+                title: '0. 10/6 講義感想',
+                contentHandler: 'resource/x-bb-asmt-survey-link',
+                modifiedDate: 1791254268063,
+                genericReadOnlyData: { dueDate: '2026-10-06T14:59:00.000Z', hasGradeColumn: true },
+              },
+            ],
+          });
+        }
+        if (u.pathname === '/learn/api/v1/courses/_238205_1/contents/_3100001_1') {
+          return okJson({
+            id: '_3100001_1',
+            title: '6. 11/24 課題',
+            contentHandler: 'resource/x-bb-asmt-test-link',
+            contentDetail: {
+              'resource/x-bb-asmt-test-link': {
+                test: { gradingColumn: { id: '_1432374_1', dueDate: '2026-12-08T03:00:00.000Z', possible: 100 } },
+              },
+            },
+          });
+        }
+        if (u.pathname === '/learn/api/v1/courses/_238205_1/contents/_3100002_1') {
+          return okJson({
+            id: '_3100002_1',
+            title: '0. 10/6 講義感想',
+            contentHandler: 'resource/x-bb-asmt-survey-link',
+            contentDetail: {
+              'resource/x-bb-asmt-survey-link': {
+                survey: { gradingColumn: { id: '_1400001_1', dueDate: '2026-10-06T14:59:00.000Z', possible: 100 } },
+              },
+            },
+          });
+        }
+        if (u.pathname === '/learn/api/v1/courses/_238205_1/gradebook/grades') {
+          seenGradeUrls.push(u.toString());
+          return okJson({
+            results: [
+              // 合計計算列（除外されるべき）
+              {
+                columnId: '_1428833_1',
+                effectiveScore: 100,
+                submissionStatus: { status: 'NO_STATUS' },
+                column: { id: '_1428833_1', columnName: '合計', calculationType: 'CUSTOM', deleted: false },
+              },
+              // 提出済み（lastAttemptId のみで lastAttempt 未展開 → attempts フォールバックで attemptDate 補完）
+              {
+                columnId: '_1432374_1',
+                status: 'NEEDS_GRADING',
+                lastAttemptId: '_17927040_1',
+                firstAttemptId: '_17927040_1',
+                column: {
+                  id: '_1432374_1',
+                  contentId: '_3100001_1',
+                  columnName: '6. 11/24 課題',
+                  calculationType: 'NON_CALCULATED',
+                  deleted: false,
+                },
+              },
+              // 未提出 0 点ダミー
+              {
+                columnId: '_1400001_1',
+                effectiveScore: 0,
+                displayGrade: { score: 0 },
+                submissionStatus: { status: 'NO_STATUS' },
+                column: {
+                  id: '_1400001_1',
+                  contentId: '_3100002_1',
+                  columnName: '0. 10/6 講義感想',
+                  calculationType: 'NON_CALCULATED',
+                  deleted: false,
+                },
+              },
+            ],
+          });
+        }
+        if (u.pathname === '/learn/api/v1/courses/_238205_1/gradebook/attempts/_17927040_1') {
+          seenAttemptUrls.push(u.pathname);
+          return okJson({
+            id: '_17927040_1',
+            status: 'COMPLETED',
+            attemptDate: '2026-12-07T20:46:14.687Z',
+          });
+        }
+        if (u.pathname === '/learn/api/v1/courses/_238205_1/conversations') return okJson({ results: [] });
+        if (u.pathname === '/learn/api/v1/streams/ultra') return okJson({ sv_streamEntries: [] });
+        return { status: 404, ok: false, headers: {}, json: {}, text: '{}' };
+      },
+      async downloadBinary() {
+        return { status: 404, ok: false, headers: {}, body: Buffer.alloc(0) };
+      },
+      async close() {},
+    };
+
+    // CleApiClient 単体でも expand=lastAttempt,column を検証
+    const apiClient = new CleApiClient({ session: mockSession, requestIntervalMs: 0 });
+    const fetchedGrades = await apiClient.fetchCourseGradebookGrades('_238205_1', '_208372_1');
+    expect(seenGradeUrls[0]).toContain('expand=lastAttempt,column');
+    expect(seenAttemptUrls).toEqual(['/learn/api/v1/courses/_238205_1/gradebook/attempts/_17927040_1']);
+    expect(fetchedGrades.find((g) => g.columnId === '_1432374_1')?.lastAttempt?.attemptDate).toBe(
+      '2026-12-07T20:46:14.687Z',
+    );
+
+    const service = new CleSyncService({
+      store,
+      attachmentsDir: join(dir, 'attachments'),
+      profileDir: join(dir, 'cle-profile'),
+      credentialsFile: join(dir, 'cle-credentials.json'),
+      configFile: join(dir, 'cle-config.json'),
+      pollerStateFile: join(dir, 'cle-poller-state.json'),
+      sessionProvider: {
+        async openAuthenticatedSession() {
+          return { ok: true, session: mockSession, loggedInViaAutoSso: false };
+        },
+      },
+      requestIntervalMs: 0,
+      clock,
+    });
+
+    const syncRes = await service.sync({ force: true, suppressWebhook: true });
+    expect(syncRes.ok).toBe(true);
+
+    const assignments = store.listCleAssignments({ status: 'all' });
+    // 合計列 (_1428833_1) は除外され、3件のみ登録される
+    expect(assignments).toHaveLength(3);
+
+    const submittedAsmt = store.getCleAssignment('_238205_1', '_3100001_1');
+    expect(submittedAsmt?.submissionStatus).toBe('submitted');
+    expect(submittedAsmt?.submittedAt).toBe('2026-12-07T20:46:14.687Z');
+
+    const dummyZeroAsmt = store.getCleAssignment('_238205_1', '_3100002_1');
+    expect(dummyZeroAsmt?.submissionStatus).toBe('unsubmitted');
+    expect(dummyZeroAsmt?.submittedAt).toBeNull();
+
+    const todoOnlyAsmt = store.getCleAssignment('_238205_1', '_888888_1');
+    expect(todoOnlyAsmt?.submissionStatus).toBe('unsubmitted');
+    expect(todoOnlyAsmt?.title).toBe('ToDo限定課題');
+
     store.close(false);
   });
 });

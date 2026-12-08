@@ -897,9 +897,12 @@ export class CleSyncService {
           });
         }
 
-        // 2) コンテンツツリーに未出現の Gradebook / ToDo 課題も取り込む
+        // 2) コンテンツツリーに未出現の Gradebook / ToDo 課題も取り込む（計算列・合計列は除外）
         for (const grade of gradeEntries) {
           if (!grade.column || grade.column.deleted) continue;
+          if (grade.column.calculationType && grade.column.calculationType !== 'NON_CALCULATED') {
+            continue;
+          }
           const colContentId = grade.column.contentId?.trim() || `column:${grade.columnId}`;
           if (seenAssignmentContentIds.has(colContentId)) continue;
           seenAssignmentContentIds.add(colContentId);
@@ -962,6 +965,53 @@ export class CleSyncService {
               dueDate: record.dueDate,
               submissionStatus: record.submissionStatus,
               submittedAt: record.submittedAt,
+              cleUrl: record.cleUrl,
+              occurredAt: nowIso,
+            });
+          }
+        }
+
+        // 2b) gradebook/grades に未掲載だが todo/studentItems に載っている課題を unsubmitted として取り込む
+        for (const todo of todoItems) {
+          if (todo.courseId !== c.id) continue;
+          const todoContentId = todo.contentId?.trim() || (todo.columnId ? `column:${todo.columnId}` : '');
+          if (!todoContentId || seenAssignmentContentIds.has(todoContentId)) continue;
+          seenAssignmentContentIds.add(todoContentId);
+
+          const prevAsmt = this.store.getCleAssignment(c.id, todoContentId);
+          const record: CleAssignmentRecord = {
+            courseId: c.id,
+            contentId: todoContentId,
+            columnId: todo.columnId,
+            title: todo.title,
+            description: '',
+            contentHandler: todo.scoreProviderHandle,
+            dueDate: todo.dueDate,
+            submissionStatus: 'unsubmitted',
+            submittedAt: null,
+            score: null,
+            possiblePoints: todo.possiblePoints,
+            cleUrl: courseUrl,
+            modifiedAt: nowIso,
+            updatedAt: nowIso,
+          };
+          this.store.upsertCleAssignment(record);
+          assignmentsUpserted += 1;
+
+          if (!prevAsmt) {
+            courseChanges.push({
+              id: todoContentId,
+              eventType: 'assignment_added',
+              title: record.title,
+              content: safeTruncate(
+                [record.dueDate ? `締切: ${record.dueDate}` : '', '提出状態: unsubmitted']
+                  .filter(Boolean)
+                  .join('\n'),
+                1200,
+              ),
+              dueDate: record.dueDate,
+              submissionStatus: record.submissionStatus,
+              submittedAt: null,
               cleUrl: record.cleUrl,
               occurredAt: nowIso,
             });
