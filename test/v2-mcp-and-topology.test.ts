@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SqliteHistoryStore } from '@orca-social-bridge/core';
-import { McpDaemonProxyHandler, McpHistoryServer, createSqliteDataProvider } from '@orca-social-bridge/orca-sink';
+import {
+  McpDaemonProxyHandler,
+  McpHistoryServer,
+  createSqliteDataProvider,
+  resolveBridgeTokenFromPaths,
+} from '@orca-social-bridge/orca-sink';
 import {
   createBridgeServer,
   loadBridgeConfig,
@@ -325,5 +330,104 @@ describe('Daemon /mcp telemetry, McpDaemonProxyHandler & OrcaTopologyInspector',
     const degraded = await missingCliInspector.inspect();
     expect(degraded.orca.available).toBe(false);
     expect(degraded.warnings.some((w) => w.code === 'orca_cli_unavailable')).toBe(true);
+  });
+
+  it('resolves BRIDGE_TOKEN from data/secrets.json and unwraps live Orca CLI result envelopes', async () => {
+    const dir = makeTempDir();
+    const dataDir = join(dir, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(
+      join(dataDir, 'secrets.json'),
+      JSON.stringify({ version: 1, secrets: { 'bridge.token': { value: 'vault-secret-tok-777', updatedAt: '2026-12-09T00:00:00Z' } } }),
+      'utf8',
+    );
+    expect(resolveBridgeTokenFromPaths({ dbFilePath: join(dataDir, 'bridge.sqlite'), cwd: dir })).toBe('vault-secret-tok-777');
+
+    const inspector = new OrcaTopologyInspector({
+      agentMcpConfigPath: join(dir, 'missing.json'),
+      agentPluginsDir: join(dir, 'missing-plugins'),
+      getVaultSecretsMetadata: () => [
+        { key: 'webhook.default.url', configured: true, maskedValue: 'ht****dc', updatedAt: '2026-12-09T00:00:00Z' },
+      ],
+      getRoutingTable: () => ({
+        version: 1,
+        defaultAction: { type: 'store_only' },
+        rules: [
+          {
+            id: 'r-dc',
+            name: 'Discord Rule',
+            priority: 100,
+            enabled: true,
+            when: { op: 'eq', field: 'source', value: 'discord' },
+            action: { type: 'deliver', targetBotId: 'Router Bot', webhookRef: 'default' },
+          },
+        ],
+      }),
+      execRunner: async (_file, args) => {
+        const joined = args.join(' ');
+        if (joined.startsWith('bot list')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              ok: true,
+              result: { bots: [{ id: 'bot-uuid-1', name: 'Router Bot', paused: false }] },
+            }),
+          };
+        }
+        if (joined.startsWith('automations list')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                automations: [
+                  {
+                    id: 'auto-1',
+                    name: 'Discord Inbound',
+                    bot: { botId: 'bot-uuid-1' },
+                    enabled: true,
+                    on: [{ source: 'webhook' }],
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (joined.startsWith('webhooks list')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                hooks: [{ hookId: 'wh_12345', state: 'live', automationName: 'Discord Inbound' }],
+              },
+            }),
+          };
+        }
+        if (joined.startsWith('bot tools')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({
+              ok: true,
+              result: { own: [{ name: 'orca-social-bridge' }], inherited: [], problems: {} },
+            }),
+          };
+        }
+        return { exitCode: 1, stderr: 'unknown', stdout: '' };
+      },
+    });
+
+    const snap = await inspector.inspect();
+    expect(snap.orca.available).toBe(true);
+    expect(snap.orca.bots).toEqual([{ id: 'bot-uuid-1', name: 'Router Bot', status: 'active' }]);
+    expect(snap.orca.automations[0]?.bot).toBe('Router Bot');
+    expect(snap.orca.automations[0]?.triggerType).toBe('webhook');
+    expect(snap.orca.webhooksByBot['Router Bot']?.[0]?.id).toBe('wh_12345');
+    expect(snap.warnings.filter((w) => w.code === 'rule_target_missing_vault_webhook')).toHaveLength(0);
+    expect(snap.nodes.some((n) => n.id === 'bot:default')).toBe(false);
   });
 });

@@ -38,6 +38,12 @@ export interface CleV2AdapterOptions {
   nowMs?: () => number;
   getStatusOverride?: () => Partial<CleStatusSummary>;
   onSyncTrigger?: (req: CleSyncRequest) => Promise<CleSyncResult>;
+  getLastSeenIso?: () => string | null;
+  onEnvelopesCollected?: (info: {
+    trigger: string;
+    envelopes: CanonicalEnvelope[];
+    nextLastSeenIso: string;
+  }) => Promise<void> | void;
 }
 
 /**
@@ -101,7 +107,24 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
       const subject = typeof event.payload?.subject === 'string' ? event.payload.subject : undefined;
 
       if (this.options.cleSync) {
-        await this.options.cleSync.triggerFromGmail({ courseCodes, messageId, subject });
+        const results = await this.options.cleSync.triggerFromGmail({ courseCodes, messageId, subject });
+        const hasChanges = results.some((r) => r.ok && r.executed && r.changesDetected > 0);
+        if (hasChanges && this.options.onEnvelopesCollected) {
+          const nowMs = this.nowMsFn();
+          const lastSeenIso = this.options.getLastSeenIso?.() ?? undefined;
+          const envelopes = this.collectRecentEnvelopesFromStore(
+            lastSeenIso ? { lastSeenIso } : {},
+            nowMs,
+          );
+          if (envelopes.length > 0) {
+            const nextLastSeenIso = envelopes.at(-1)?.timestamps.occurredAt ?? new Date(nowMs).toISOString();
+            await this.options.onEnvelopesCollected({
+              trigger: 'gmail',
+              envelopes,
+              nextLastSeenIso,
+            });
+          }
+        }
       } else if (this.options.onSyncTrigger) {
         await this.options.onSyncTrigger({
           courseId: courseCodes[0],
@@ -153,6 +176,10 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
       this.lastError = err instanceof Error ? err.message : String(err);
       throw err;
     }
+  }
+
+  collectEnvelopesSince(cursor: Record<string, unknown>, nowMs = this.nowMsFn()): CanonicalEnvelope[] {
+    return this.collectRecentEnvelopesFromStore(cursor, nowMs);
   }
 
   private collectRecentEnvelopesFromStore(

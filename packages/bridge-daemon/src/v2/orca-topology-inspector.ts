@@ -46,6 +46,7 @@ function defaultExecFileRunner(
 }
 
 export interface OrcaBotInfo {
+  id?: string;
   name: string;
   status?: string;
 }
@@ -196,8 +197,16 @@ function parseSkillFrontmatter(content: string, fallbackName: string): { name: s
   return { name, description };
 }
 
+function unwrapOrcaResult(parsed: unknown): unknown {
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'result' in parsed) {
+    const inner = (parsed as { result?: unknown }).result;
+    if (inner !== undefined) return inner;
+  }
+  return parsed;
+}
+
 function parseOrcaBots(stdout: string): OrcaBotInfo[] {
-  const parsed = tryParseJson(stdout);
+  const parsed = unwrapOrcaResult(tryParseJson(stdout));
   const rawList = Array.isArray(parsed)
     ? parsed
     : parsed && typeof parsed === 'object' && Array.isArray((parsed as { bots?: unknown }).bots)
@@ -213,9 +222,16 @@ function parseOrcaBots(stdout: string): OrcaBotInfo[] {
         const obj = item as Record<string, unknown>;
         const name = typeof obj.name === 'string' ? obj.name : typeof obj.id === 'string' ? obj.id : '';
         if (name.trim()) {
+          const status =
+            typeof obj.status === 'string'
+              ? obj.status
+              : typeof obj.paused === 'boolean'
+                ? (obj.paused ? 'paused' : 'active')
+                : undefined;
           out.push({
+            ...(typeof obj.id === 'string' && obj.id.trim() ? { id: obj.id.trim() } : {}),
             name: name.trim(),
-            ...(typeof obj.status === 'string' ? { status: obj.status } : {}),
+            ...(status ? { status } : {}),
           });
         }
       }
@@ -236,8 +252,11 @@ function parseOrcaBots(stdout: string): OrcaBotInfo[] {
   return out;
 }
 
-function parseOrcaAutomations(stdout: string): OrcaAutomationInfo[] {
-  const parsed = tryParseJson(stdout);
+function parseOrcaAutomations(
+  stdout: string,
+  botNameById: ReadonlyMap<string, string> = new Map(),
+): OrcaAutomationInfo[] {
+  const parsed = unwrapOrcaResult(tryParseJson(stdout));
   const rawList = Array.isArray(parsed)
     ? parsed
     : parsed && typeof parsed === 'object' && Array.isArray((parsed as { automations?: unknown }).automations)
@@ -251,34 +270,79 @@ function parseOrcaAutomations(stdout: string): OrcaAutomationInfo[] {
     const id = typeof obj.id === 'string' ? obj.id : typeof obj.name === 'string' ? obj.name : '';
     if (!id) continue;
     const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : obj.status !== 'disabled';
+    let botName: string | undefined;
+    if (typeof obj.bot === 'string') {
+      botName = botNameById.get(obj.bot) ?? obj.bot;
+    } else if (obj.bot && typeof obj.bot === 'object' && !Array.isArray(obj.bot)) {
+      const botId = (obj.bot as { botId?: unknown }).botId;
+      if (typeof botId === 'string' && botId.trim()) {
+        botName = botNameById.get(botId) ?? botId;
+      }
+    } else if (typeof obj.botId === 'string') {
+      botName = botNameById.get(obj.botId) ?? obj.botId;
+    }
+
+    let triggerType: string | undefined =
+      typeof obj.trigger === 'string'
+        ? obj.trigger
+        : typeof obj.triggerType === 'string'
+          ? obj.triggerType
+          : undefined;
+    if (!triggerType && Array.isArray(obj.on) && obj.on.length > 0) {
+      const firstOn = obj.on[0];
+      if (firstOn && typeof firstOn === 'object' && typeof (firstOn as { source?: unknown }).source === 'string') {
+        triggerType = (firstOn as { source: string }).source;
+      }
+    }
+    if (!triggerType && typeof obj.rrule === 'string' && obj.rrule.length > 0) {
+      triggerType = 'cron';
+    }
+
     out.push({
       id,
       ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
-      ...(typeof obj.bot === 'string' ? { bot: obj.bot } : typeof obj.botId === 'string' ? { bot: obj.botId } : {}),
+      ...(botName ? { bot: botName } : {}),
       enabled,
-      ...(typeof obj.trigger === 'string' ? { triggerType: obj.trigger } : typeof obj.triggerType === 'string' ? { triggerType: obj.triggerType } : {}),
+      ...(triggerType ? { triggerType } : {}),
     });
   }
   return out;
 }
 
 function parseOrcaWebhooks(bot: string, stdout: string): OrcaWebhookInfo[] {
-  const parsed = tryParseJson(stdout);
+  const parsed = unwrapOrcaResult(tryParseJson(stdout));
   const rawList = Array.isArray(parsed)
     ? parsed
-    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { webhooks?: unknown }).webhooks)
-      ? (parsed as { webhooks: unknown[] }).webhooks
+    : parsed && typeof parsed === 'object'
+      ? Array.isArray((parsed as { webhooks?: unknown }).webhooks)
+        ? (parsed as { webhooks: unknown[] }).webhooks
+        : Array.isArray((parsed as { hooks?: unknown }).hooks)
+          ? (parsed as { hooks: unknown[] }).hooks
+          : []
       : [];
 
   const out: OrcaWebhookInfo[] = [];
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
+    const id = typeof obj.hookId === 'string' ? obj.hookId : typeof obj.id === 'string' ? obj.id : undefined;
+    const name =
+      typeof obj.automationName === 'string'
+        ? obj.automationName
+        : typeof obj.name === 'string'
+          ? obj.name
+          : undefined;
+    const enabled =
+      typeof obj.enabled === 'boolean'
+        ? obj.enabled
+        : typeof obj.state === 'string'
+          ? obj.state === 'live'
+          : undefined;
     out.push({
       bot,
-      ...(typeof obj.id === 'string' ? { id: obj.id } : {}),
-      ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
-      ...(typeof obj.enabled === 'boolean' ? { enabled: obj.enabled } : {}),
+      ...(id ? { id } : {}),
+      ...(name ? { name } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
       ...(typeof obj.url === 'string' ? { target: sanitizeServerUrlDisplay(obj.url) ?? 'configured' } : {}),
     });
   }
@@ -286,23 +350,30 @@ function parseOrcaWebhooks(bot: string, stdout: string): OrcaWebhookInfo[] {
 }
 
 function parseOrcaBotTools(bot: string, stdout: string): OrcaBotToolsInfo {
-  const parsed = tryParseJson(stdout);
+  const parsed = unwrapOrcaResult(tryParseJson(stdout));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { bot, own: [], inherited: [], problems: [] };
   }
   const obj = parsed as Record<string, unknown>;
   const normalizeList = (raw: unknown): string[] => {
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .map((item) => {
-        if (typeof item === 'string') return item;
-        if (item && typeof item === 'object') {
-          const rec = item as Record<string, unknown>;
-          return String(rec.name ?? rec.id ?? rec.message ?? '');
-        }
-        return '';
-      })
-      .filter((s) => s.length > 0);
+    if (Array.isArray(raw)) {
+      return raw
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            return String(rec.name ?? rec.id ?? rec.message ?? '');
+          }
+          return '';
+        })
+        .filter((s) => s.length > 0);
+    }
+    if (raw && typeof raw === 'object') {
+      return Object.entries(raw as Record<string, unknown>)
+        .map(([k, v]) => (typeof v === 'string' ? `${k}: ${v}` : k))
+        .filter((s) => s.length > 0);
+    }
+    return [];
   };
 
   return {
@@ -394,24 +465,32 @@ export class OrcaTopologyInspector {
     const orca = await this.inspectOrcaCli(warnings);
     const agent = this.inspectAgentLocalReadOnly();
 
-    // Collect configured Vault webhooks (`webhook.<botId>.url`)
-    const vaultWebhookBots = new Set<string>();
-    for (const meta of secretMeta) {
-      const m = /^webhook\.([^.]+)\.url$/.exec(meta.key);
-      if (m && meta.configured) {
-        vaultWebhookBots.add(m[1]!);
-      }
-    }
-
-    // Collect target bots from Smart Router rules
+    // Collect target bots and webhookRef -> targetBotId correlations from Smart Router rules
     const ruleTargetBots = new Set<string>();
+    const webhookRefToBot = new Map<string, string>();
     for (const rule of routingTable.rules) {
       if (rule.enabled && rule.action.type === 'deliver') {
         ruleTargetBots.add(rule.action.targetBotId);
+        if (!webhookRefToBot.has(rule.action.webhookRef)) {
+          webhookRefToBot.set(rule.action.webhookRef, rule.action.targetBotId);
+        }
       }
     }
     if (routingTable.defaultAction.type === 'deliver') {
       ruleTargetBots.add(routingTable.defaultAction.targetBotId);
+      if (!webhookRefToBot.has(routingTable.defaultAction.webhookRef)) {
+        webhookRefToBot.set(routingTable.defaultAction.webhookRef, routingTable.defaultAction.targetBotId);
+      }
+    }
+
+    // Collect configured Vault webhooks (`webhook.<ref>.url`), correlated to targetBotId
+    const vaultWebhookBots = new Set<string>();
+    for (const meta of secretMeta) {
+      const m = /^webhook\.([^.]+)\.url$/.exec(meta.key);
+      if (m && meta.configured) {
+        const ref = m[1]!;
+        vaultWebhookBots.add(webhookRefToBot.get(ref) ?? ref);
+      }
     }
 
     // Drift detection
@@ -611,8 +690,14 @@ export class OrcaTopologyInspector {
     }
 
     const bots = parseOrcaBots(botsRes.stdout);
+    const botNameById = new Map<string, string>();
+    for (const b of bots) {
+      if (b.id) {
+        botNameById.set(b.id, b.name);
+      }
+    }
     const autoRes = await this.runOrca(['automations', 'list', '--json']);
-    const automations = autoRes.exitCode === 0 ? parseOrcaAutomations(autoRes.stdout) : [];
+    const automations = autoRes.exitCode === 0 ? parseOrcaAutomations(autoRes.stdout, botNameById) : [];
 
     const webhooksByBot: Record<string, OrcaWebhookInfo[]> = {};
     const toolsByBot: Record<string, OrcaBotToolsInfo> = {};
@@ -642,6 +727,47 @@ export class OrcaTopologyInspector {
     } catch {
       return { stdout: '', stderr: '', exitCode: 127 };
     }
+  }
+
+  /**
+   * Matches webhook URL hookIds (`wh_...`) against live `orca webhooks list` to resolve
+   * target Orca Bot names dynamically without hardcoding personal bot identifiers.
+   */
+  async resolveBotMappingForWebhookUrls(
+    urlsBySource: Partial<Record<'discord' | 'google_chat' | 'gmail' | 'cle', string | undefined>>,
+  ): Promise<Partial<Record<'discord' | 'google_chat' | 'gmail' | 'cle', string>>> {
+    const mapping: Partial<Record<'discord' | 'google_chat' | 'gmail' | 'cle', string>> = {};
+    const hookIdToSource = new Map<string, 'discord' | 'google_chat' | 'gmail' | 'cle'>();
+
+    for (const [source, rawUrl] of Object.entries(urlsBySource)) {
+      if (!rawUrl) continue;
+      const m = /\b(wh_[a-zA-Z0-9_-]+)\b/.exec(rawUrl);
+      if (m) {
+        hookIdToSource.set(m[1]!, source as 'discord' | 'google_chat' | 'gmail' | 'cle');
+      }
+    }
+    if (hookIdToSource.size === 0) {
+      return mapping;
+    }
+
+    const botsRes = await this.runOrca(['bot', 'list', '--json']);
+    if (botsRes.exitCode !== 0 && botsRes.stdout.trim().length === 0) {
+      return mapping;
+    }
+    const bots = parseOrcaBots(botsRes.stdout);
+    for (const bot of bots) {
+      const whRes = await this.runOrca(['webhooks', 'list', '--bot', bot.name, '--json']);
+      if (whRes.exitCode !== 0) continue;
+      const hooks = parseOrcaWebhooks(bot.name, whRes.stdout);
+      for (const hook of hooks) {
+        if (!hook.id) continue;
+        const src = hookIdToSource.get(hook.id);
+        if (src && !mapping[src]) {
+          mapping[src] = bot.name;
+        }
+      }
+    }
+    return mapping;
   }
 
   private inspectAgentLocalReadOnly(): OrcaTopologySnapshot['agent'] {

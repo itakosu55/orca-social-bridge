@@ -2,6 +2,7 @@ import {
   evaluateMessageEvent,
   parseNormalizedActivityEvent,
   parseNormalizedMessageEvent,
+  resolveIsSelf,
   type FilterConfig,
   type NormalizedActivityEvent,
   type NormalizedMessageEvent,
@@ -50,6 +51,7 @@ export const DISCORD_SOURCE_MANIFEST: SourceManifest = {
 export interface DiscordV2AdapterOptions {
   heartbeatTracker?: ExtensionHeartbeatTracker;
   getFilterConfig?: () => FilterConfig;
+  getSelfRolesByGuild?: () => Readonly<Record<string, readonly string[]>>;
   getChannelType?: (conversationKey: string) => number | null;
 }
 
@@ -62,47 +64,48 @@ function mapDiscordScope(scope: NormalizedMessageEvent['scope']): EnvelopeScope 
 function deriveDiscordSignals(
   event: NormalizedMessageEvent,
   filterConfig?: FilterConfig,
-): { signals: AttentionSignal[]; peerCancelable: boolean } {
+  selfRolesByGuild?: Readonly<Record<string, readonly string[]>>,
+): { signals: AttentionSignal[]; peerCancelable: boolean; extraTags: string[] } {
   const signals = new Set<AttentionSignal>();
+  const extraTags: string[] = [];
   let peerCancelable = false;
 
-  if (event.scope === 'dm' || event.scope === 'group') {
-    signals.add('direct_message');
-  }
-  if (event.message.mentionsSelf) {
-    signals.add('direct_mention');
-  }
-
   if (filterConfig) {
-    const evalRes = evaluateMessageEvent(event, filterConfig);
+    const evalRes = evaluateMessageEvent(event, filterConfig, { selfRolesByGuild });
     if (evalRes.action === 'forward' && evalRes.reason) {
       if (evalRes.reason === 'dm') signals.add('direct_message');
       else if (evalRes.reason === 'mention') signals.add('direct_mention');
       else if (evalRes.reason === 'role_mention') {
         signals.add('group_mention');
         peerCancelable = Boolean(evalRes.peerCancelable);
+      } else if (evalRes.reason === 'allowed_channel') {
+        signals.add('direct_mention');
+        extraTags.push('allowed_channel');
+      }
+      if (
+        event.message.repliedToUserId &&
+        filterConfig.selfUserIds.includes(event.message.repliedToUserId)
+      ) {
+        signals.add('reply_to_owner');
       }
     }
-  } else if ((event.message.mentionedRoleIds?.length ?? 0) > 0 || event.message.mentionsEveryone) {
-    signals.add('group_mention');
-  }
-
-  if (event.message.replyTo && event.message.repliedToUserId && event.message.repliedToUserId === event.message.authorId) {
-    // Only mark reply_to_owner if the replied-to user is in selfUserIds
-  }
-  if (
-    filterConfig &&
-    event.message.repliedToUserId &&
-    filterConfig.selfUserIds.includes(event.message.repliedToUserId)
-  ) {
-    signals.add('reply_to_owner');
+  } else {
+    if (event.scope === 'dm' || event.scope === 'group') {
+      signals.add('direct_message');
+    }
+    if (event.message.mentionsSelf) {
+      signals.add('direct_mention');
+    }
+    if ((event.message.mentionedRoleIds?.length ?? 0) > 0 || event.message.mentionsEveryone) {
+      signals.add('group_mention');
+    }
   }
 
   if (signals.size === 0) {
     signals.add('activity_only');
   }
 
-  return { signals: [...signals], peerCancelable };
+  return { signals: [...signals], peerCancelable, extraTags };
 }
 
 /**
@@ -110,7 +113,11 @@ function deriveDiscordSignals(
  */
 export function discordMessageToCanonicalEnvelope(
   event: NormalizedMessageEvent,
-  options: { filterConfig?: FilterConfig; channelType?: number | null } = {},
+  options: {
+    filterConfig?: FilterConfig;
+    selfRolesByGuild?: Readonly<Record<string, readonly string[]>>;
+    channelType?: number | null;
+  } = {},
 ): CanonicalEnvelope {
   const containers: ContainerRef[] = [];
   if (event.guild) {
@@ -146,7 +153,14 @@ export function discordMessageToCanonicalEnvelope(
     tags.push('everyone');
   }
 
-  const { signals, peerCancelable } = deriveDiscordSignals(event, options.filterConfig);
+  const { signals, peerCancelable, extraTags } = deriveDiscordSignals(
+    event,
+    options.filterConfig,
+    options.selfRolesByGuild,
+  );
+  for (const t of extraTags) {
+    if (!tags.includes(t)) tags.push(t);
+  }
   const occurredAt = event.message.timestamp ?? event.message.capturedAt;
 
   const traits: Record<string, string | number | boolean | string[]> = {
@@ -157,6 +171,7 @@ export function discordMessageToCanonicalEnvelope(
     traits.channelType = options.channelType;
   }
 
+  const isOwner = resolveIsSelf(event, options.filterConfig?.selfUserIds ?? []);
   return parseCanonicalEnvelope({
     source: 'discord',
     itemKey: event.message.id,
@@ -166,7 +181,7 @@ export function discordMessageToCanonicalEnvelope(
     sender: {
       id: event.message.authorId ?? 'unknown',
       displayName: event.message.authorName || 'Unknown',
-      kind: event.message.isSelf ? 'owner' : event.message.authorIsBot ? 'bot' : 'human',
+      kind: isOwner ? 'owner' : event.message.authorIsBot ? 'bot' : 'human',
     },
     tags,
     signals,
@@ -259,6 +274,7 @@ export class DiscordV2Adapter implements PushSourceAdapterPort {
 
   normalizePushEvent(rawPayload: unknown): CanonicalEnvelope[] {
     const filterConfig = this.options.getFilterConfig?.();
+    const selfRolesByGuild = this.options.getSelfRolesByGuild?.();
     const out: CanonicalEnvelope[] = [];
 
     const pushMessage = (rawMsg: unknown) => {
@@ -266,7 +282,11 @@ export class DiscordV2Adapter implements PushSourceAdapterPort {
       if (!parsed.ok) return;
       if (parsed.value.platform !== 'discord') return;
       const channelType = this.options.getChannelType?.(parsed.value.conversationKey) ?? null;
-      const env = discordMessageToCanonicalEnvelope(parsed.value, { filterConfig, channelType });
+      const env = discordMessageToCanonicalEnvelope(parsed.value, {
+        filterConfig,
+        selfRolesByGuild,
+        channelType,
+      });
       this.lastEventAt = env.timestamps.capturedAt;
       out.push(env);
     };

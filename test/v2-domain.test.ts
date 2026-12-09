@@ -422,6 +422,8 @@ describe('packages/domain: ThinTriggerDigest formatter', () => {
     });
 
     expect(payload.schemaVersion).toBe(2);
+    expect(payload.platform).toBe('discord');
+    expect(payload.source).toBe('discord');
     expect(payload.targetBotId).toBe('inbox-router');
     expect(payload.triggerCount).toBe(1);
     expect(payload.digest.length).toBeLessThanOrEqual(3600);

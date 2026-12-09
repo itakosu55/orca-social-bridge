@@ -4,6 +4,8 @@ import {
   DebounceWindow,
   type CanonicalEnvelope,
   type EnvelopeScope,
+  type RoutingRule,
+  type RoutingTable,
 } from '@orca-social-bridge/domain';
 import {
   SqliteConfigRepository,
@@ -30,6 +32,8 @@ export interface LegacyConfigMigratorDeps {
   secretVault: FileSecretVault;
   paths: LegacyConfigPaths;
   nowMs?: () => number;
+  seedDefaultRouting?: boolean;
+  targetBotMapping?: Partial<Record<'discord' | 'google_chat' | 'gmail' | 'cle', string>>;
 }
 
 export interface LegacyMigrationResult {
@@ -180,26 +184,29 @@ export class LegacyConfigMigrator {
     const nextEntries: Record<string, unknown> = structuredClone(currentSnapshot.entries);
 
     // 1. Parse .env without modifying the file
+    let envMap: Record<string, string> = {};
     if (this.deps.paths.envFile && existsSync(this.deps.paths.envFile)) {
-      const envMap = parseDotEnvText(readFileSync(this.deps.paths.envFile, 'utf8'));
+      envMap = parseDotEnvText(readFileSync(this.deps.paths.envFile, 'utf8'));
 
-      const secretMappings: Array<[string, string]> = [
-        ['BRIDGE_TOKEN', 'bridge.token'],
-        ['ORCA_WEBHOOK_URL', webhookUrlSecretKey('default')],
-        ['ORCA_WEBHOOK_SECRET', webhookSigningSecretKey('default')],
-        ['GOOGLE_CHAT_WEBHOOK_SECRET', 'google_chat.webhook.path_secret'],
-        ['GOOGLE_CHAT_WEBHOOK_BODY_TOKEN', 'google_chat.webhook.body_token'],
-        ['GOOGLE_CHAT_ORCA_WEBHOOK_URL', webhookUrlSecretKey('google_chat')],
-        ['GOOGLE_CHAT_ORCA_WEBHOOK_SECRET', webhookSigningSecretKey('google_chat')],
-        ['GMAIL_ORCA_WEBHOOK_URL', webhookUrlSecretKey('gmail')],
-        ['GMAIL_ORCA_WEBHOOK_SECRET', webhookSigningSecretKey('gmail')],
-        ['CLE_ORCA_WEBHOOK_URL', webhookUrlSecretKey('cle')],
-        ['CLE_ORCA_WEBHOOK_SECRET', webhookSigningSecretKey('cle')],
+      const secretMappings: Array<[readonly string[], string]> = [
+        [['BRIDGE_TOKEN'], 'bridge.token'],
+        [['ORCA_WEBHOOK_URL'], webhookUrlSecretKey('default')],
+        [['ORCA_WEBHOOK_SECRET'], webhookSigningSecretKey('default')],
+        [['GOOGLE_CHAT_WEBHOOK_SECRET'], 'google_chat.webhook.path_secret'],
+        [['GOOGLE_CHAT_WEBHOOK_BODY_TOKEN'], 'google_chat.webhook.body_token'],
+        [['GOOGLE_CHAT_ORCA_WEBHOOK_URL', 'ORCA_GOOGLE_CHAT_WEBHOOK_URL'], webhookUrlSecretKey('google_chat')],
+        [['GOOGLE_CHAT_ORCA_WEBHOOK_SECRET', 'ORCA_GOOGLE_CHAT_WEBHOOK_SECRET'], webhookSigningSecretKey('google_chat')],
+        [['ORCA_GMAIL_WEBHOOK_URL', 'GMAIL_ORCA_WEBHOOK_URL'], webhookUrlSecretKey('gmail')],
+        [['ORCA_GMAIL_WEBHOOK_SECRET', 'GMAIL_ORCA_WEBHOOK_SECRET'], webhookSigningSecretKey('gmail')],
+        [['ORCA_CLE_WEBHOOK_URL', 'CLE_ORCA_WEBHOOK_URL'], webhookUrlSecretKey('cle')],
+        [['ORCA_CLE_WEBHOOK_SECRET', 'CLE_ORCA_WEBHOOK_SECRET'], webhookSigningSecretKey('cle')],
       ];
 
-      for (const [envKey, vaultKey] of secretMappings) {
-        const val = envMap[envKey];
-        if (typeof val === 'string' && val.trim().length > 0) {
+      for (const [envKeys, vaultKey] of secretMappings) {
+        const val = envKeys
+          .map((k) => envMap[k])
+          .find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        if (val) {
           this.deps.secretVault.setSecret(vaultKey, val.trim(), nowIso);
           importedSecrets.push(vaultKey);
         }
@@ -215,8 +222,8 @@ export class LegacyConfigMigrator {
         'STARTUP_GRACE_MS',
         'DELIVER_HANDLED',
         'DB_RETENTION_DAYS',
-        'GOOGLE_CHAT_POLLER_ENABLED',
-        'GMAIL_POLLER_ENABLED',
+        'GOOGLE_CHAT_POLL_ENABLED',
+        'GMAIL_POLL_ENABLED',
         'CLE_ENABLED',
       ];
       for (const key of nonSecretKeys) {
@@ -245,6 +252,173 @@ export class LegacyConfigMigrator {
       nextEntries['cle.config'] = cleConfigObj;
     }
 
+    // 2b. Seed default v2 Smart Router table from imported webhooks if not already configured
+    if (this.deps.seedDefaultRouting !== false && !nextEntries['routing.table']) {
+      const hasDefault = Boolean(this.deps.secretVault.getSecret(webhookUrlSecretKey('default')));
+      const hasGchat = Boolean(this.deps.secretVault.getSecret(webhookUrlSecretKey('google_chat')));
+      const hasGmail = Boolean(this.deps.secretVault.getSecret(webhookUrlSecretKey('gmail')));
+      const hasCle = Boolean(this.deps.secretVault.getSecret(webhookUrlSecretKey('cle')));
+
+      if (hasDefault || hasGchat || hasGmail || hasCle) {
+        const parseMs = (raw: unknown, fallback: number): number => {
+          const num = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
+          return Number.isFinite(num) && num >= 0 ? Math.floor(num) : fallback;
+        };
+        const parseBoolFlag = (raw: unknown, fallback: boolean): boolean => {
+          if (typeof raw === 'boolean') return raw;
+          if (typeof raw === 'string') {
+            const lower = raw.trim().toLowerCase();
+            if (['1', 'true', 'yes', 'on'].includes(lower)) return true;
+            if (['0', 'false', 'no', 'off'].includes(lower)) return false;
+          }
+          return fallback;
+        };
+
+        const filtersTiming =
+          filtersObj && typeof filtersObj === 'object' && !Array.isArray(filtersObj)
+            ? ((filtersObj as Record<string, unknown>).timing as Record<string, unknown> | undefined)
+            : undefined;
+        const gmailFilterRec =
+          gmailFiltersObj && typeof gmailFiltersObj === 'object' && !Array.isArray(gmailFiltersObj)
+            ? (gmailFiltersObj as Record<string, unknown>)
+            : undefined;
+
+        const startupGraceMs = parseMs(envMap.STARTUP_GRACE_MS ?? filtersTiming?.startupGraceMs, 15_000);
+        const rules: RoutingRule[] = [];
+        const botMap = this.deps.targetBotMapping ?? {};
+
+        if (hasDefault) {
+          rules.push({
+            id: 'legacy-discord-inbox',
+            name: 'Discord Directs & Mentions',
+            priority: 100,
+            enabled: true,
+            when: {
+              op: 'all',
+              rules: [
+                { op: 'eq', field: 'source', value: 'discord' },
+                {
+                  op: 'in',
+                  field: 'signals',
+                  value: ['direct_message', 'direct_mention', 'group_mention', 'reply_to_owner', 'urgent'],
+                },
+              ],
+            },
+            action: {
+              type: 'deliver',
+              targetBotId: botMap.discord ?? 'inbox-router',
+              webhookRef: 'default',
+              debouncePolicy: {
+                slidingWindowMs: parseMs(envMap.UNREPLIED_DELAY_MS ?? filtersTiming?.unrepliedDelayMs, 1_800_000),
+                maxWaitMs: parseMs(envMap.UNREPLIED_MAX_WAIT_MS ?? filtersTiming?.maxWaitMs, 5_400_000),
+                startupGraceMs,
+              },
+              deliverHandled: parseBoolFlag(envMap.DELIVER_HANDLED ?? filtersTiming?.deliverHandled, true),
+            },
+          });
+        }
+
+        if (hasGchat) {
+          rules.push({
+            id: 'legacy-google-chat-inbox',
+            name: 'Google Chat Directs & Mentions',
+            priority: 90,
+            enabled: true,
+            when: {
+              op: 'all',
+              rules: [
+                { op: 'eq', field: 'source', value: 'google_chat' },
+                {
+                  op: 'in',
+                  field: 'signals',
+                  value: ['direct_message', 'direct_mention', 'group_mention', 'reply_to_owner', 'urgent'],
+                },
+              ],
+            },
+            action: {
+              type: 'deliver',
+              targetBotId: botMap.google_chat ?? 'inbox-router',
+              webhookRef: 'google_chat',
+              debouncePolicy: {
+                slidingWindowMs: parseMs(envMap.GOOGLE_CHAT_DEBOUNCE_MS, 1_800_000),
+                maxWaitMs: parseMs(envMap.GOOGLE_CHAT_MAX_WAIT_MS, 5_400_000),
+                startupGraceMs,
+              },
+              deliverHandled: parseBoolFlag(envMap.GOOGLE_CHAT_DELIVER_HANDLED, true),
+            },
+          });
+        }
+
+        if (hasGmail) {
+          const gmailDelayMin = parseMs(envMap.GMAIL_DELAY_MINUTES ?? gmailFilterRec?.delayMinutes, 30);
+          const gmailMaxWait =
+            envMap.GMAIL_MAX_WAIT_MINUTES !== undefined
+              ? parseMs(envMap.GMAIL_MAX_WAIT_MINUTES, 90) * 60_000
+              : parseMs(envMap.GMAIL_MAX_WAIT_MS, parseMs(gmailFilterRec?.maxWaitMinutes, 90) * 60_000);
+          rules.push({
+            id: 'legacy-gmail-inbox',
+            name: 'Gmail Filtered & Urgent Mail',
+            priority: 80,
+            enabled: true,
+            when: {
+              op: 'all',
+              rules: [
+                { op: 'eq', field: 'source', value: 'gmail' },
+                {
+                  op: 'in',
+                  field: 'signals',
+                  value: ['urgent', 'direct_message', 'direct_mention', 'reply_to_owner'],
+                },
+              ],
+            },
+            action: {
+              type: 'deliver',
+              targetBotId: botMap.gmail ?? 'inbox-router',
+              webhookRef: 'gmail',
+              debouncePolicy: {
+                slidingWindowMs: gmailDelayMin * 60_000,
+                maxWaitMs: gmailMaxWait,
+                startupGraceMs,
+              },
+              deliverHandled: parseBoolFlag(envMap.GMAIL_DELIVER_HANDLED ?? gmailFilterRec?.deliverHandled, true),
+            },
+          });
+        }
+
+        if (hasCle) {
+          rules.push({
+            id: 'legacy-cle-academic',
+            name: 'LMS / CLE Course Updates & Assignments',
+            priority: 70,
+            enabled: true,
+            when: {
+              op: 'eq',
+              field: 'source',
+              value: 'cle',
+            },
+            action: {
+              type: 'deliver',
+              targetBotId: botMap.cle ?? 'academic-bot',
+              webhookRef: 'cle',
+              debouncePolicy: {
+                slidingWindowMs: parseMs(envMap.CLE_DEBOUNCE_MS, 1_800_000),
+                maxWaitMs: parseMs(envMap.CLE_MAX_WAIT_MS, 5_400_000),
+                startupGraceMs,
+              },
+              deliverHandled: true,
+            },
+          });
+        }
+
+        const table: RoutingTable = {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'unmatched_store_only' },
+          rules,
+        };
+        nextEntries['routing.table'] = table;
+      }
+    }
+
     const importedConfigKeys = Object.keys(nextEntries);
     const revision = configRepo.commitSnapshot({
       expectedRevision: currentSnapshot.revisionId,
@@ -262,9 +436,16 @@ export class LegacyConfigMigrator {
     for (const [source, path] of pollerFiles) {
       const stateObj = readJsonIfExists(path);
       if (stateObj && typeof stateObj === 'object' && !Array.isArray(stateObj)) {
+        const normalizedCursor: Record<string, unknown> = { ...(stateObj as Record<string, unknown>) };
+        if (source === 'google_chat' && normalizedCursor.seenIds === undefined && normalizedCursor.handled !== undefined) {
+          normalizedCursor.seenIds = normalizedCursor.handled;
+        }
+        if (source === 'cle' && normalizedCursor.lastSeenIso === undefined && typeof normalizedCursor.lastSyncAt === 'string') {
+          normalizedCursor.lastSeenIso = normalizedCursor.lastSyncAt;
+        }
         cursorRepo.saveCursor({
           source,
-          cursor: stateObj as Record<string, unknown>,
+          cursor: normalizedCursor,
           lastPolledAt: null,
           lastSuccessAt: null,
           lastError: null,

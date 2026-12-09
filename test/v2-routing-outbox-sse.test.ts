@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -317,5 +317,113 @@ describe('Smart Router, Multi-Bot Webhook Sink, Outbox DLQ Replay & SSE /v2/stre
     await ssePumpPromise;
     expect(sseBuffer).toContain('event: config');
     expect(sseBuffer).toContain('event: outbox');
+  });
+
+  it('auto-migrates .env on persistent boot, avoids duplicate v1 webhooks, and accepts bot names with spaces in /v2/webhooks', async () => {
+    const dir = makeTempDir();
+    const signingSecret = 'whsec_bXVsdGlib3R0ZXN0c2VjcmV0MTIzNDU2Nzg=';
+    const received: Array<{ rawBody: string; path: string }> = [];
+
+    const receiver = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        received.push({ rawBody: Buffer.concat(chunks).toString('utf8'), path: req.url ?? '/' });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+    const port = (receiver.address() as { port: number }).port;
+    extraServers.push({ close: () => new Promise<void>((r) => receiver.close(() => r())) });
+
+    writeFileSync(
+      join(dir, '.env'),
+      [
+        'PORT=0',
+        'BRIDGE_TOKEN=auto-mig-token-123',
+        'DRY_RUN=0',
+        'UNREPLIED_DELAY_MS=0',
+        'UNREPLIED_MAX_WAIT_MS=0',
+        'STARTUP_GRACE_MS=0',
+        `ORCA_WEBHOOK_URL=http://127.0.0.1:${port}/v2hook`,
+        `ORCA_WEBHOOK_SECRET=${signingSecret}`,
+      ].join('\n'),
+      'utf8',
+    );
+
+    const cfg = loadBridgeConfig({}, { cwd: dir });
+    const handle = createBridgeServer({
+      config: cfg,
+      outboxFlushIntervalMs: 500,
+      topologyInspectorOptions: {
+        execRunner: async () => ({ exitCode: 127, stdout: '', stderr: '' }),
+      },
+    });
+    handles.push(handle);
+    const { url } = await handle.start();
+
+    // Bot names with spaces are accepted in /v2/webhooks/:botId
+    const putNamed = await fetch(`${url}/v2/webhooks/${encodeURIComponent('Router Bot')}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer auto-mig-token-123' },
+      body: JSON.stringify({ url: `http://127.0.0.1:${port}/named`, signingSecret }),
+    });
+    expect(putNamed.status).toBe(200);
+
+    // Push a Discord DM via POST /v1/events -> routed once via v2 Thin Trigger (no duplicate v1 webhook)
+    const evRes = await fetch(`${url}/v1/events`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer auto-mig-token-123' },
+      body: JSON.stringify({
+        events: [
+          {
+            schemaVersion: '1',
+            platform: 'discord',
+            source: 'browser-cdp',
+            eventType: 'message_create',
+            deliveryMode: 'realtime',
+            conversationKey: 'discord:channel:dm-999',
+            scope: 'dm',
+            guild: null,
+            channel: { id: 'dm-999', name: 'DM', parentId: null },
+            message: {
+              id: 'msg-dm-999',
+              authorId: 'u-dm-1',
+              authorName: 'Alice',
+              authorIsBot: false,
+              isSelf: false,
+              mentionsSelf: false,
+              mentionedUserIds: [],
+              repliedToUserId: null,
+              content: 'Single v2 Thin Trigger check',
+              forwards: [],
+              attachments: [],
+              embedCount: 0,
+              timestamp: '2026-12-09T09:00:00.000Z',
+              capturedAt: '2026-12-09T09:00:01.000Z',
+              jumpUrl: null,
+            },
+          },
+        ],
+      }),
+    });
+    expect(evRes.status).toBe(202);
+
+    const flushRes = await handle.v2.flushOutboxUseCase.execute();
+    expect(flushRes.deliveredCount).toBe(1);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(received).toHaveLength(1);
+    const delivered = JSON.parse(received[0]!.rawBody) as {
+      schemaVersion: number;
+      platform: string;
+      conversationKey: string;
+      digest: string;
+    };
+    expect(delivered.schemaVersion).toBe(2);
+    expect(delivered.platform).toBe('discord');
+    expect(delivered.conversationKey).toBe('discord:channel:dm-999');
+    expect(delivered.digest).toContain('Single v2 Thin Trigger check');
   });
 });

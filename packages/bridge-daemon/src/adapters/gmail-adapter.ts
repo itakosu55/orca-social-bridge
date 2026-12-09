@@ -1,6 +1,8 @@
 import {
   decodeRfc2047Header,
+  evaluateGmailMessage,
   parseEmailAddresses,
+  type GmailFilterConfig,
   type GmailHeaderEntry,
 } from '@orca-social-bridge/core';
 import {
@@ -72,6 +74,8 @@ export interface GmailV2AdapterOptions {
   oauthClient?: GoogleChatTokenProvider | null;
   eventBus?: DomainEventBusPort;
   ownerEmail?: string;
+  filterConfig?: GmailFilterConfig;
+  getFilterConfig?: () => GmailFilterConfig | null;
   immediateLabels?: readonly string[];
   cleNotificationSenders?: readonly string[];
   maxBodyChars?: number;
@@ -108,6 +112,8 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
   private readonly oauthClient: GoogleChatTokenProvider | null;
   private readonly eventBus?: DomainEventBusPort;
   private readonly ownerEmail: string | null;
+  private readonly staticFilterConfig?: GmailFilterConfig;
+  private readonly getFilterConfigFn?: () => GmailFilterConfig | null;
   private readonly immediateLabelSet: Set<string>;
   private readonly cleSenderSet: Set<string>;
   private readonly maxBodyChars: number;
@@ -125,6 +131,8 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
     this.oauthClient = options.oauthClient ?? null;
     this.eventBus = options.eventBus;
     this.ownerEmail = options.ownerEmail?.trim().toLowerCase() || null;
+    this.staticFilterConfig = options.filterConfig;
+    this.getFilterConfigFn = options.getFilterConfig;
     this.immediateLabelSet = new Set(
       (options.immediateLabels ?? ['Orca/Urgent']).map((l) => l.trim().toLowerCase()).filter(Boolean),
     );
@@ -256,18 +264,54 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
           });
         }
 
-        const hasImmediateLabel = labelNames.some((name) =>
-          this.immediateLabelSet.has(name.toLowerCase()),
-        );
+        const activeFilter = this.getFilterConfigFn?.() ?? this.staticFilterConfig ?? null;
         const signals: AttentionSignal[] = [];
-        if (hasImmediateLabel) {
-          signals.push('urgent');
-        }
-        if (!isOwner) {
-          signals.push('direct_message');
-        }
-        if (signals.length === 0) {
-          signals.push('activity_only');
+        const allTags = [...labelNames];
+        let effectiveSenderIsOwner = isOwner;
+
+        if (activeFilter) {
+          const ownerEmails = [
+            ...(effectiveOwnerEmail ? [effectiveOwnerEmail] : []),
+            ...activeFilter.ownerEmails,
+          ];
+          const decision = evaluateGmailMessage(
+            {
+              messageId: msg.id,
+              threadId: msg.threadId,
+              labelIds,
+              labelNames,
+              headers,
+            },
+            activeFilter,
+            { ownerEmails },
+          );
+          if (decision.excludeReason === 'owner_sent') {
+            effectiveSenderIsOwner = true;
+          }
+          if (decision.matched && decision.reason) {
+            if (decision.immediate) {
+              signals.push('urgent');
+            }
+            signals.push('direct_message');
+            for (const rule of decision.matchedRules) {
+              if (!allTags.includes(rule)) allTags.push(rule);
+            }
+          } else {
+            signals.push('activity_only');
+          }
+        } else {
+          const hasImmediateLabel = labelNames.some((name) =>
+            this.immediateLabelSet.has(name.toLowerCase()),
+          );
+          if (hasImmediateLabel) {
+            signals.push('urgent');
+          }
+          if (!isOwner) {
+            signals.push('direct_message');
+          }
+          if (signals.length === 0) {
+            signals.push('activity_only');
+          }
         }
 
         const internalMs = msg.internalDate ? Number(msg.internalDate) : NaN;
@@ -300,9 +344,9 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
             displayName: senderName,
             ...(senderEmail ? { address: senderEmail } : {}),
             ...(extractDomain(senderEmail) ? { domain: extractDomain(senderEmail) } : {}),
-            kind: isOwner ? 'owner' : 'human',
+            kind: effectiveSenderIsOwner ? 'owner' : 'human',
           },
-          tags: labelNames,
+          tags: allTags,
           signals,
           content: {
             rawText: previewBody,

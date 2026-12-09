@@ -124,7 +124,12 @@ async function readJsonBody(
 }
 
 function isValidBotId(botId: string): boolean {
-  return /^[a-zA-Z0-9._-]{1,64}$/.test(botId);
+  const trimmed = botId.trim();
+  return (
+    trimmed.length > 0 &&
+    !trimmed.includes('..') &&
+    /^[a-zA-Z0-9 ._-]{1,64}$/.test(trimmed)
+  );
 }
 
 function isValidSecretKey(key: string): boolean {
@@ -525,6 +530,7 @@ export class V2HttpRouter {
       const nowMs = this.nowMsFn();
       const testPayload: ThinTriggerPayload = {
         schemaVersion: 2,
+        platform: 'system',
         source: 'system',
         conversationKey: `system:webhook_test:${botId}`,
         targetBotId: botId,
@@ -1217,31 +1223,30 @@ export class V2HttpRouter {
       }
     }
 
-    // Also surface target bots referenced in current routing rules
+    // Also surface target bots referenced in current routing rules (unless their webhookRef is already configured)
     const snap = await this.ctx.manageConfig.getSnapshot();
     const rawTable = snap.entries['routing.table'];
     if (rawTable) {
       try {
         const table = parseRoutingTable(rawTable);
-        for (const r of table.rules) {
-          if (r.action.type === 'deliver' && !byBot.has(r.action.targetBotId)) {
-            byBot.set(r.action.targetBotId, {
-              urlConfigured: false,
-              maskedUrl: null,
-              secretConfigured: false,
-              maskedSecret: null,
-              updatedAt: null,
-            });
-          }
-        }
-        if (table.defaultAction.type === 'deliver' && !byBot.has(table.defaultAction.targetBotId)) {
-          byBot.set(table.defaultAction.targetBotId, {
+        const addRuleTarget = (targetBotId: string, webhookRef: string) => {
+          if (byBot.has(targetBotId)) return;
+          if (byBot.has(webhookRef)) return;
+          byBot.set(targetBotId, {
             urlConfigured: false,
             maskedUrl: null,
             secretConfigured: false,
             maskedSecret: null,
             updatedAt: null,
           });
+        };
+        for (const r of table.rules) {
+          if (r.action.type === 'deliver') {
+            addRuleTarget(r.action.targetBotId, r.action.webhookRef);
+          }
+        }
+        if (table.defaultAction.type === 'deliver') {
+          addRuleTarget(table.defaultAction.targetBotId, table.defaultAction.webhookRef);
         }
       } catch {
         // Ignore invalid routing table

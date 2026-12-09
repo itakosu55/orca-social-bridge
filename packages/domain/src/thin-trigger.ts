@@ -20,6 +20,7 @@ export interface ThinTriggerContextItem {
 
 export interface ThinTriggerPayload {
   schemaVersion: 2;
+  platform: string;
   source: string;
   conversationKey: string;
   targetBotId: string;
@@ -296,6 +297,7 @@ export function buildThinTriggerPayload(
 
   return {
     schemaVersion: 2,
+    platform: windowState.source,
     source: windowState.source,
     conversationKey: windowState.conversationKey,
     targetBotId,

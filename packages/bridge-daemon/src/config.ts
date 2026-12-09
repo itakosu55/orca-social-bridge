@@ -211,6 +211,8 @@ export interface BridgeDaemonConfig {
   cle?: CleIntegrationConfig;
   /** v2 Physical 0600 Secret Vault file path (null => ephemeral temp file for in-memory tests) */
   secretsFile?: string | null;
+  /** v2 Resolved .env file path if present (null when nonexistent or suppressed in tests) */
+  envFilePath?: string | null;
   /** v2 Allowed Chrome Extension IDs for local CSRF origin validation */
   allowedExtensionIds?: string[];
   /** v2 Extension heartbeat staleness threshold in ms (default 45,000) */
@@ -855,6 +857,8 @@ export function loadBridgeConfig(
     (merged.CLE_BASE_URL ?? 'https://www.cle.osaka-u.ac.jp').trim().replace(/\/+$/, '') ||
     'https://www.cle.osaka-u.ac.jp';
 
+  const resolvedEnvFilePath =
+    opts.envFile !== '__nonexistent__.env' && existsSync(envFilePath) ? envFilePath : null;
   const secretsFileRaw = (merged.SECRETS_FILE ?? '').trim();
   const secretsFile = secretsFileRaw
     ? resolve(cwd, secretsFileRaw)
@@ -993,6 +997,7 @@ export function loadBridgeConfig(
       baseUrl: cleBaseUrl,
     },
     secretsFile,
+    envFilePath: resolvedEnvFilePath,
     allowedExtensionIds,
     extensionHeartbeatStalenessMs,
   };

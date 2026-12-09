@@ -116,6 +116,19 @@ function readTokenFromLocalFile(tokenPath: string): string {
   }
 }
 
+function readTokenFromSecretsVault(vaultPath: string): string {
+  try {
+    if (!existsSync(vaultPath)) return '';
+    const parsed = JSON.parse(readFileSync(vaultPath, 'utf8')) as {
+      secrets?: Record<string, { value?: unknown }>;
+    };
+    const raw = parsed?.secrets?.['bridge.token']?.value;
+    return typeof raw === 'string' ? raw.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
  * MCP CLI 起動時に、`--db-file` / `--history-file` の解決済みパスおよび CWD から `BRIDGE_TOKEN` を探索する。
  * Bot ホームディレクトリ等の別 CWD から `--db-file /repo/data/bridge.sqlite` 付きで起動された場合も、
@@ -141,11 +154,17 @@ export function resolveBridgeTokenFromPaths(opts: {
     const fromRepoEnv = readTokenFromEnvFile(resolve(repoRoot, '.env'));
     if (fromRepoEnv) return fromRepoEnv;
 
+    const fromDataVault = readTokenFromSecretsVault(resolve(dataDir, 'secrets.json'));
+    if (fromDataVault) return fromDataVault;
+
     const fromDataToken = readTokenFromLocalFile(resolve(dataDir, 'bridge-token.local'));
     if (fromDataToken) return fromDataToken;
 
     const fromDataEnv = readTokenFromEnvFile(resolve(dataDir, '.env'));
     if (fromDataEnv) return fromDataEnv;
+
+    const fromRepoDataVault = readTokenFromSecretsVault(resolve(repoRoot, 'data', 'secrets.json'));
+    if (fromRepoDataVault) return fromRepoDataVault;
 
     const fromRepoDataToken = readTokenFromLocalFile(resolve(repoRoot, 'data', 'bridge-token.local'));
     if (fromRepoDataToken) return fromRepoDataToken;
@@ -153,6 +172,9 @@ export function resolveBridgeTokenFromPaths(opts: {
 
   const fromCwdEnv = readTokenFromEnvFile(resolve(baseCwd, '.env'));
   if (fromCwdEnv) return fromCwdEnv;
+
+  const fromCwdVault = readTokenFromSecretsVault(resolve(baseCwd, 'data', 'secrets.json'));
+  if (fromCwdVault) return fromCwdVault;
 
   const fromCwdToken = readTokenFromLocalFile(resolve(baseCwd, 'data', 'bridge-token.local'));
   if (fromCwdToken) return fromCwdToken;

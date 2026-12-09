@@ -13,7 +13,7 @@
 //   GET  /v1/pending        現在未反応待機中の会話メタ一覧（本文非含有）
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -33,6 +33,7 @@ import {
   parseCoverageObservation,
   parseDirectoryUpdate,
   parseFiltersObject,
+  parseGmailFilterConfig,
   parseMemberRoleUpdateEvent,
   parseNormalizedActivityEvent,
   parseNormalizedMessageDeleteEvent,
@@ -98,7 +99,14 @@ import {
   type WebhookSinkPort,
 } from '@orca-social-bridge/application';
 import {
+  DebounceWindow,
+  parseRoutingTable,
+  type CanonicalEnvelope,
+} from '@orca-social-bridge/domain';
+import {
   FileSecretVault,
+  LEGACY_MIGRATION_NAME,
+  LegacyConfigMigrator,
   migrateV2ControlPlaneSchema,
   SqliteConfigRepository,
   SqliteOutboxRepository,
@@ -578,6 +586,20 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       })
     : null;
 
+  let isV2SourceActive: (source: string) => boolean = () => false;
+
+  const cleV1Deliverer =
+    deps.cleDeliver ??
+    createWebhookDeliverer<CleOrcaWebhookPayload>({
+      url: cleConfig?.orcaWebhookUrl ?? config.orcaWebhookUrl,
+      secret: cleConfig?.orcaWebhookSecret ?? config.orcaWebhookSecret,
+      dryRun: config.dryRun || !(cleConfig?.orcaWebhookUrl ?? config.orcaWebhookUrl),
+      maxAttempts: config.webhookMaxAttempts,
+      fetch: deps.cleWebhookFetch,
+      now: deps.clock ? () => deps.clock!.now() : undefined,
+      logger,
+    });
+
   const cleSync = cleConfig?.enabled
     ? new CleSyncService({
         store,
@@ -589,7 +611,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         dailySyncTimeJst: cleConfig.dailySyncTimeJst,
         orcaWebhookUrl: cleConfig.orcaWebhookUrl ?? config.orcaWebhookUrl,
         orcaWebhookSecret: cleConfig.orcaWebhookSecret ?? config.orcaWebhookSecret,
-        dryRun: config.dryRun || !(cleConfig.orcaWebhookUrl ?? config.orcaWebhookUrl),
+        dryRun: config.dryRun || !(cleConfig?.orcaWebhookUrl ?? config.orcaWebhookUrl),
         webhookMaxAttempts: config.webhookMaxAttempts,
         debounceMs: cleConfig.debounceMs,
         maxWaitMs: cleConfig.maxWaitMs,
@@ -600,12 +622,17 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         browserPath: cleConfig.browserPath,
         baseUrl: cleConfig.baseUrl,
         sessionProvider: deps.cleSessionProvider,
-        deliver: deps.cleDeliver,
+        deliver: async (payload) => {
+          if (!deps.cleDeliver && !deps.onCleWebhookPayload && isV2SourceActive('cle')) {
+            return 'sent';
+          }
+          deps.onCleWebhookPayload?.(payload);
+          return cleV1Deliverer(payload);
+        },
         webhookFetch: deps.cleWebhookFetch,
         clock: deps.clock,
         sleep: deps.cleSleep,
         logger,
-        onWebhookPayload: deps.onCleWebhookPayload,
       })
     : null;
 
@@ -692,9 +719,25 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     nowMs: v2NowMs,
   });
 
+  isV2SourceActive = (source: string): boolean => {
+    if (source === 'discord' && (deps.deliver || deps.onWebhookPayload)) return false;
+    if (source === 'google_chat' && (deps.googleChatDeliver || deps.onGoogleChatWebhookPayload)) return false;
+    if (source === 'gmail' && (deps.gmailDeliver || deps.onGmailWebhookPayload)) return false;
+    if (source === 'cle' && (deps.cleDeliver || deps.onCleWebhookPayload)) return false;
+    const rawTable = v2ConfigRepo.getEntry<unknown>('routing.table');
+    if (!rawTable) return false;
+    try {
+      const table = parseRoutingTable(rawTable);
+      return table.rules.some((r) => r.enabled) || table.defaultAction.type === 'deliver';
+    } catch {
+      return false;
+    }
+  };
+
   const v2DiscordAdapter = new DiscordV2Adapter({
     heartbeatTracker: v2ExtensionHeartbeat,
     getFilterConfig: () => config.filter,
+    getSelfRolesByGuild: () => store.getAllSelfGuildRoles('discord'),
   });
 
   const v2GoogleChatOAuth =
@@ -733,16 +776,60 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         })
       : null);
 
+  const resolveActiveGmailFilterConfig = (): GmailFilterConfig | null => {
+    if (deps.gmailFilterConfig) return deps.gmailFilterConfig;
+    const stored = v2ConfigRepo.getEntry<unknown>('gmail.filters');
+    if (stored && typeof stored === 'object') {
+      try {
+        return parseGmailFilterConfig(stored);
+      } catch {
+        // fallback to file below
+      }
+    }
+    if (gmailPollerConfig?.filterConfigFile && existsSync(gmailPollerConfig.filterConfigFile)) {
+      try {
+        return parseGmailFilterConfig(JSON.parse(readFileSync(gmailPollerConfig.filterConfigFile, 'utf8')));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
   const v2GmailAdapter: PollableSourceAdapterPort =
     deps.gmailV2Adapter ??
     new GmailV2Adapter({
       oauthClient: v2GmailOAuth,
       eventBus: v2EventBus,
       ownerEmail: gmailPollerConfig?.ownerEmail,
+      getFilterConfig: resolveActiveGmailFilterConfig,
       maxBodyChars: gmailPollerConfig?.bodyMaxChars,
       fetch: deps.gmailV2Fetch ?? deps.gmailFetch,
       nowMs: v2NowMs,
     });
+
+  let v2IngestUseCaseRef: IngestEnvelopeUseCase | null = null;
+  const ingestCleEnvelopes = async (envelopes: CanonicalEnvelope[], nextLastSeenIso: string) => {
+    if (!v2IngestUseCaseRef || envelopes.length === 0) return;
+    for (const env of envelopes) {
+      await v2IngestUseCaseRef.execute(env);
+    }
+    const existingCursor = v2CursorRepo.getCursor('cle');
+    const nowIso = new Date(v2NowMs()).toISOString();
+    v2CursorRepo.saveCursor({
+      source: 'cle',
+      cursor: {
+        ...(existingCursor?.cursor ?? {}),
+        lastSeenIso: nextLastSeenIso,
+        lastSyncIso: nowIso,
+      },
+      lastPolledAt: existingCursor?.lastPolledAt ?? nowIso,
+      lastSuccessAt: nowIso,
+      lastError: null,
+      consecutiveFailures: 0,
+      updatedAt: nowIso,
+    });
+  };
 
   const v2CleAdapterImpl =
     deps.cleV2Adapter ??
@@ -751,6 +838,13 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       store,
       eventBus: v2EventBus,
       nowMs: v2NowMs,
+      getLastSeenIso: () => {
+        const cur = v2CursorRepo.getCursor('cle');
+        return typeof cur?.cursor?.lastSeenIso === 'string' ? cur.cursor.lastSeenIso : null;
+      },
+      onEnvelopesCollected: async ({ envelopes, nextLastSeenIso }) => {
+        await ingestCleEnvelopes(envelopes, nextLastSeenIso);
+      },
     });
 
   const v2ManifestRegistry = new SourceManifestRegistry({
@@ -777,6 +871,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       deliverHandled: config.deliverHandled,
     },
   });
+  v2IngestUseCaseRef = v2IngestUseCase;
 
   const v2ManageConfigUseCase = new ManageConfigUseCase({
     configRepo: v2ConfigRepo,
@@ -858,9 +953,25 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
 
   const v2McpDataProvider = createSqliteDataProvider(store);
   if (cleSync) {
-    v2McpDataProvider.syncCleNow = async (opts) => ({
-      ...(await cleSync.sync({ ...opts, trigger: 'mcp' })),
-    });
+    v2McpDataProvider.syncCleNow = async (opts) => {
+      const res = await cleSync.sync({ ...opts, trigger: 'mcp' });
+      if (
+        res.ok &&
+        res.executed &&
+        !opts?.suppressWebhook &&
+        res.changesDetected > 0 &&
+        v2CleAdapterImpl instanceof CleV2Adapter &&
+        isV2SourceActive('cle')
+      ) {
+        const cur = v2CursorRepo.getCursor('cle');
+        const lastSeenIso = typeof cur?.cursor?.lastSeenIso === 'string' ? cur.cursor.lastSeenIso : undefined;
+        const envs = v2CleAdapterImpl.collectEnvelopesSince(lastSeenIso ? { lastSeenIso } : {}, v2NowMs());
+        if (envs.length > 0) {
+          await ingestCleEnvelopes(envs, envs.at(-1)!.timestamps.occurredAt);
+        }
+      }
+      return { ...res };
+    };
   }
   const v2McpServer = new McpHistoryServer(v2McpDataProvider);
   const v2McpRegistry = new McpClientRegistry(v2TelemetryRepo, v2NowMs);
@@ -1696,6 +1807,25 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
 
     // 自己所属ロールの最新マップ（SQLite 永続済み）をロードしてフィルタ評価に利用
     const selfRolesByGuild = store.getAllSelfGuildRoles('discord');
+    const useV2Discord = isV2SourceActive('discord');
+    const markV2PeerHandled = (conversationKey: string, detail: string) => {
+      if (!useV2Discord) return;
+      const nowMs = v2NowMs();
+      const nowIso = new Date(nowMs).toISOString();
+      for (const batch of v2OutboxRepo.findOpenBatchesByConversation(conversationKey)) {
+        const win = DebounceWindow.restore(batch.windowState);
+        win.markHandling('peer_handled', nowMs, detail);
+        const nextState = win.snapshot();
+        v2OutboxRepo.saveBatch({
+          ...batch,
+          status: nextState.status === 'canceled' ? 'canceled' : batch.status,
+          handlingStatus: nextState.handlingStatus,
+          windowState: nextState,
+          dueAt: new Date(nextState.dueAtMs).toISOString(),
+          updatedAt: nowIso,
+        });
+      }
+    };
 
     // 2. フィルタ判定（揮発キャッシュ更新 → 同ロール他者キャンセル → DM / 個人宛て / ロール宛て / allowedChannels）
     for (const event of validEvents) {
@@ -1770,6 +1900,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             }
 
             if (peerAffected > 0) {
+              markV2PeerHandled(event.conversationKey, `peer:${authorId}`);
+              if (parentId) {
+                markV2PeerHandled(`${event.platform}:channel:${parentId}`, `peer:${authorId}`);
+              }
               if (config.deliverHandled) {
                 summary.handledByPeer += peerAffected;
                 ingestStats.handledByPeer += peerAffected;
@@ -1822,15 +1956,20 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           }
         }
       } else if (decision.action === 'forward' && decision.reason) {
-        const enq = tracker.enqueue(event, decision.reason, {
-          matchedRoleIds: decision.matchedRoleIds,
-          peerCancelable: decision.peerCancelable,
-        });
-        if (enq === 'added') {
+        if (useV2Discord) {
           summary.forwarded += 1;
           ingestStats.eventsForwarded += 1;
         } else {
-          summary.duplicates += 1;
+          const enq = tracker.enqueue(event, decision.reason, {
+            matchedRoleIds: decision.matchedRoleIds,
+            peerCancelable: decision.peerCancelable,
+          });
+          if (enq === 'added') {
+            summary.forwarded += 1;
+            ingestStats.eventsForwarded += 1;
+          } else {
+            summary.duplicates += 1;
+          }
         }
       } else {
         summary.storedOnly += 1;
@@ -2842,6 +2981,21 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             suppressWebhook,
             trigger: 'manual',
           });
+          if (
+            result.ok &&
+            result.executed &&
+            !suppressWebhook &&
+            result.changesDetected > 0 &&
+            v2CleAdapterImpl instanceof CleV2Adapter &&
+            isV2SourceActive('cle')
+          ) {
+            const cur = v2CursorRepo.getCursor('cle');
+            const lastSeenIso = typeof cur?.cursor?.lastSeenIso === 'string' ? cur.cursor.lastSeenIso : undefined;
+            const envs = v2CleAdapterImpl.collectEnvelopesSince(lastSeenIso ? { lastSeenIso } : {}, v2NowMs());
+            if (envs.length > 0) {
+              await ingestCleEnvelopes(envs, envs.at(-1)!.timestamps.occurredAt);
+            }
+          }
           if (result.rateLimited) {
             res.setHeader('Retry-After', String(result.retryAfterSec));
             sendJson(res, 429, result);
@@ -2935,6 +3089,56 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     logger,
     v2: v2Handle,
     async start() {
+      if (config.dbFile && config.dbFile !== ':memory:') {
+        const alreadyMigrated = Boolean(
+          v2Db.prepare('SELECT 1 FROM v2_migrations WHERE name = ?').get(LEGACY_MIGRATION_NAME),
+        );
+        if (!alreadyMigrated && (config.envFilePath || config.filtersFilePath)) {
+          const targetBotMapping = await v2TopologyInspector.resolveBotMappingForWebhookUrls({
+            discord: config.orcaWebhookUrl || undefined,
+            google_chat: gcPollerConfig?.orcaWebhookUrl || undefined,
+            gmail: gmailPollerConfig?.orcaWebhookUrl || undefined,
+            cle: cleConfig?.orcaWebhookUrl || undefined,
+          });
+          const migrator = new LegacyConfigMigrator({
+            db: v2Db,
+            secretVault: v2SecretVault,
+            paths: {
+              ...(config.envFilePath ? { envFile: config.envFilePath } : {}),
+              ...(config.filtersFilePath ? { filtersFile: config.filtersFilePath } : {}),
+              ...(gmailPollerConfig?.filterConfigFile && existsSync(gmailPollerConfig.filterConfigFile)
+                ? { gmailFilterConfigFile: gmailPollerConfig.filterConfigFile }
+                : {}),
+              ...(cleConfig?.configFile && existsSync(cleConfig.configFile)
+                ? { cleConfigFile: cleConfig.configFile }
+                : {}),
+              ...(config.pendingFile && existsSync(config.pendingFile)
+                ? { pendingFile: config.pendingFile }
+                : {}),
+              ...(gcPollerConfig?.stateFile && existsSync(gcPollerConfig.stateFile)
+                ? { googleChatPollerStateFile: gcPollerConfig.stateFile }
+                : {}),
+              ...(gmailPollerConfig?.stateFile && existsSync(gmailPollerConfig.stateFile)
+                ? { gmailPollerStateFile: gmailPollerConfig.stateFile }
+                : {}),
+              ...(cleConfig?.pollerStateFile && existsSync(cleConfig.pollerStateFile)
+                ? { clePollerStateFile: cleConfig.pollerStateFile }
+                : {}),
+            },
+            nowMs: v2NowMs,
+            targetBotMapping,
+          });
+          const migResult = migrator.migrate();
+          if (!migResult.alreadyMigrated) {
+            logger.info(
+              `v2 自動マイグレーションを完了しました (secrets=${migResult.importedSecrets.length}, configs=${migResult.importedConfigKeys.length}, cursors=${migResult.importedPollerCursors.length}, pending=${migResult.importedPendingBatches})`,
+            );
+          }
+        }
+        if (config.bridgeToken && !v2SecretVault.getSecret('bridge.token')) {
+          v2SecretVault.setSecret('bridge.token', config.bridgeToken, new Date(v2NowMs()).toISOString());
+        }
+      }
       attachmentManager.start();
       tracker.start();
       v2SseHub.start();
@@ -2974,7 +3178,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         if (googleChatWebhook) {
           await googleChatWebhook.start();
         }
-        if (googleChatPoller) {
+        if (googleChatPoller && !isV2SourceActive('google_chat')) {
           if (gcPollerConfig && !existsSync(gcPollerConfig.oauthTokenFile)) {
             logger.warn(
               `GOOGLE_CHAT_POLL_ENABLED=true ですが OAuth トークンファイルが見つかりません (${gcPollerConfig.oauthTokenFile})。先に pnpm run gchat:auth を実行してください。`,
@@ -2982,7 +3186,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           }
           googleChatPoller.start();
         }
-        if (gmailPoller) {
+        if (gmailPoller && !isV2SourceActive('gmail')) {
           if (gmailPollerConfig && !existsSync(gmailPollerConfig.oauthTokenFile)) {
             logger.warn(
               `GMAIL_POLL_ENABLED=true ですが OAuth トークンファイルが見つかりません (${gmailPollerConfig.oauthTokenFile})。先に pnpm run gmail:auth を実行してください。`,

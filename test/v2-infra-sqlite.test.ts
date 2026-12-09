@@ -337,4 +337,69 @@ describe('packages/infra-sqlite: Schema coexistence, metrics, maintenance, and F
 
     db.close();
   });
+
+  it('normalizes ORCA_GMAIL_WEBHOOK_URL, ORCA_CLE_WEBHOOK_URL, handled/lastSyncAt cursors, and seeds routing.table', () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, 'bridge.sqlite');
+    const vaultPath = join(dir, 'secrets.json');
+    const envFile = join(dir, '.env');
+    const gchatStateFile = join(dir, 'google-chat-poller-state.json');
+    const cleStateFile = join(dir, 'cle-poller-state.json');
+
+    writeFileSync(
+      envFile,
+      [
+        'BRIDGE_TOKEN=prod-tok-123',
+        'ORCA_WEBHOOK_URL=https://orca.local/hooks/wh_dc',
+        'ORCA_WEBHOOK_SECRET=whsec_ZGlzY29yZHNlY3JldDEyMzQ1Njc4',
+        'GOOGLE_CHAT_ORCA_WEBHOOK_URL=https://orca.local/hooks/wh_gc',
+        'ORCA_GMAIL_WEBHOOK_URL=https://orca.local/hooks/wh_gm',
+        'ORCA_CLE_WEBHOOK_URL=https://orca.local/hooks/wh_cle',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(gchatStateFile, JSON.stringify({ version: 1, handled: { 'spaces/1/messages/99': 1_800_000_000_000 } }), 'utf8');
+    writeFileSync(cleStateFile, JSON.stringify({ version: 1, lastSyncAt: '2026-12-08T18:45:00.000Z' }), 'utf8');
+
+    const db = openControlPlaneDatabase(dbPath);
+    const secretVault = new FileSecretVault(vaultPath);
+    const migrator = new LegacyConfigMigrator({
+      db,
+      secretVault,
+      paths: {
+        envFile,
+        googleChatPollerStateFile: gchatStateFile,
+        clePollerStateFile: cleStateFile,
+      },
+      targetBotMapping: {
+        discord: 'Router Alpha',
+        google_chat: 'Router Alpha',
+        gmail: 'Router Alpha',
+        cle: 'Course Bot',
+      },
+      nowMs: () => Date.parse('2026-12-09T04:00:00.000Z'),
+    });
+
+    const res = migrator.migrate();
+    expect(res.importedSecrets).toEqual(
+      expect.arrayContaining(['webhook.default.url', 'webhook.google_chat.url', 'webhook.gmail.url', 'webhook.cle.url']),
+    );
+    expect(res.importedConfigKeys).toContain('routing.table');
+
+    const cursorRepo = new SqlitePollerCursorRepository(db);
+    expect(cursorRepo.getCursor('google_chat')?.cursor).toMatchObject({
+      seenIds: { 'spaces/1/messages/99': 1_800_000_000_000 },
+    });
+    expect(cursorRepo.getCursor('cle')?.cursor).toMatchObject({
+      lastSeenIso: '2026-12-08T18:45:00.000Z',
+    });
+
+    const configRepo = new SqliteConfigRepository(db);
+    const table = configRepo.getEntry<{ rules: Array<{ action: { targetBotId: string; webhookRef: string } }> }>('routing.table');
+    expect(table?.rules).toHaveLength(4);
+    expect(table?.rules.find((r) => r.action.webhookRef === 'cle')?.action.targetBotId).toBe('Course Bot');
+    expect(table?.rules.find((r) => r.action.webhookRef === 'gmail')?.action.targetBotId).toBe('Router Alpha');
+
+    db.close();
+  });
 });
