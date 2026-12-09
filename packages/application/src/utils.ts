@@ -1,0 +1,52 @@
+import type { ClockPort, DomainEvent, DomainEventBusPort, IdGeneratorPort } from './ports.js';
+
+export const systemClockPort: ClockPort = {
+  nowMs: () => Date.now(),
+};
+
+export function toBucketHour(ms: number): string {
+  const d = new Date(ms);
+  const iso = d.toISOString();
+  return `${iso.slice(0, 13)}:00:00Z`;
+}
+
+export function sanitizeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\bwhsec_[A-Za-z0-9+/=_-]{4,}/g, 'whsec_[REDACTED]')
+    .slice(0, 500);
+}
+
+export class InMemoryDomainEventBus implements DomainEventBusPort {
+  private readonly handlers = new Set<(event: DomainEvent) => Promise<void> | void>();
+
+  async publish(event: DomainEvent): Promise<void> {
+    for (const handler of this.handlers) {
+      await handler(event);
+    }
+  }
+
+  subscribe(handler: (event: DomainEvent) => Promise<void> | void): () => void {
+    this.handlers.add(handler);
+    return () => {
+      this.handlers.delete(handler);
+    };
+  }
+}
+
+export const noopEventBus: DomainEventBusPort = {
+  publish: () => undefined,
+  subscribe: () => () => undefined,
+};
+
+export class CounterIdGenerator implements IdGeneratorPort {
+  private seq = 0;
+
+  constructor(private readonly prefix = 'id') {}
+
+  nextId(): string {
+    this.seq += 1;
+    return `${this.prefix}_${this.seq}`;
+  }
+}

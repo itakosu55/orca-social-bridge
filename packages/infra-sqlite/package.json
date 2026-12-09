@@ -1,0 +1,19 @@
+{
+  "name": "@orca-social-bridge/infra-sqlite",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@orca-social-bridge/application": "workspace:*",
+    "@orca-social-bridge/core": "workspace:*",
+    "@orca-social-bridge/domain": "workspace:*"
+  }
+}

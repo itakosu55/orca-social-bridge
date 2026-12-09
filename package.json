@@ -10,7 +10,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "pnpm run build:packages && pnpm run build:extension",
-    "build:packages": "tsc -b packages/core packages/orca-sink packages/bridge-daemon packages/extension-core packages/adapters/discord-cdp",
+    "build:packages": "tsc -b packages/core packages/orca-sink packages/bridge-daemon packages/extension-core packages/adapters/discord-cdp packages/domain packages/application packages/infra-sqlite",
     "build:extension": "pnpm --filter @orca-social-bridge/browser-extension run build",
     "check:extension": "node --check apps/browser-extension/dist/service-worker.js && node --check apps/browser-extension/dist/sidepanel/sidepanel.js && node --check apps/browser-extension/dist/options/options.js && node --check apps/browser-extension/dist/coverage/coverage.js && node apps/browser-extension/scripts/check.mjs",
     "test": "vitest run",

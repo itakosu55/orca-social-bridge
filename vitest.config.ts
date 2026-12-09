@@ -9,6 +9,9 @@ export default defineConfig({
       '@orca-social-bridge/bridge-daemon': resolve(__dirname, 'packages/bridge-daemon/src/index.ts'),
       '@orca-social-bridge/extension-core': resolve(__dirname, 'packages/extension-core/src/index.ts'),
       '@orca-social-bridge/adapter-discord-cdp': resolve(__dirname, 'packages/adapters/discord-cdp/src/index.ts'),
+      '@orca-social-bridge/domain': resolve(__dirname, 'packages/domain/src/index.ts'),
+      '@orca-social-bridge/application': resolve(__dirname, 'packages/application/src/index.ts'),
+      '@orca-social-bridge/infra-sqlite': resolve(__dirname, 'packages/infra-sqlite/src/index.ts'),
     },
   },
   test: {

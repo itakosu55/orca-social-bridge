@@ -8,7 +8,10 @@
       "@orca-social-bridge/orca-sink": ["./packages/orca-sink/src/index.ts"],
       "@orca-social-bridge/bridge-daemon": ["./packages/bridge-daemon/src/index.ts"],
       "@orca-social-bridge/extension-core": ["./packages/extension-core/src/index.ts"],
-      "@orca-social-bridge/adapter-discord-cdp": ["./packages/adapters/discord-cdp/src/index.ts"]
+      "@orca-social-bridge/adapter-discord-cdp": ["./packages/adapters/discord-cdp/src/index.ts"],
+      "@orca-social-bridge/domain": ["./packages/domain/src/index.ts"],
+      "@orca-social-bridge/application": ["./packages/application/src/index.ts"],
+      "@orca-social-bridge/infra-sqlite": ["./packages/infra-sqlite/src/index.ts"]
     }
   },
   "include": [
