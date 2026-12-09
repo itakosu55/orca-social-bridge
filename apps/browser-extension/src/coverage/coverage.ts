@@ -22,8 +22,10 @@ import {
   unwrapBridgeResponse,
 } from '../shared/coverage-helpers.js';
 import { openOptionsPageWithFallback } from '../sidepanel/open-options.js';
+import type { WebConsoleView } from '../shared/console-launcher.js';
 
 const headerProgressSummaryEl = document.getElementById('header-progress-summary') as HTMLElement;
+const openWebConsoleBtn = document.getElementById('open-web-console-btn') as HTMLButtonElement | null;
 const refreshAllBtn = document.getElementById('refresh-all-btn') as HTMLButtonElement;
 const openOptionsBtn = document.getElementById('open-options-btn') as HTMLButtonElement;
 const coverageErrorBannerEl = document.getElementById('coverage-error-banner') as HTMLElement;
@@ -673,6 +675,15 @@ refreshAllBtn.addEventListener('click', () => {
 openOptionsBtn.addEventListener('click', () => {
   void openOptionsPageWithFallback(chrome);
 });
+openWebConsoleBtn?.addEventListener('click', () => {
+  void chrome.runtime.sendMessage({ type: 'OPEN_WEB_CONSOLE', view: 'topology' });
+});
+for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-console-view]')) {
+  btn.addEventListener('click', () => {
+    const view = (btn.dataset.consoleView ?? 'topology') as WebConsoleView;
+    void chrome.runtime.sendMessage({ type: 'OPEN_WEB_CONSOLE', view });
+  });
+}
 
 spaceSearchInputEl.addEventListener('input', () => renderSpacesList());
 spaceFilterSelectEl.addEventListener('change', () => renderSpacesList());

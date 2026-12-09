@@ -353,8 +353,28 @@ export class OrcaTopologyInspector {
       this.cachedAtMs !== null &&
       nowMs - this.cachedAtMs < this.cacheTtlMs
     ) {
+      const snapshot = structuredClone(this.cachedSnapshot);
+      const liveExtension = this.options.getExtensionStatus?.() ?? null;
+      const livePollers = (await this.options.getPollersStatus?.()) ?? snapshot.pollers;
+      const liveMcpClients = this.options.getMcpClients?.() ?? snapshot.mcpClients;
+      snapshot.extension = liveExtension;
+      snapshot.pollers = livePollers;
+      snapshot.mcpClients = liveMcpClients;
+      if (liveExtension) {
+        const discordNode = snapshot.nodes.find((n) => n.id === 'source:discord');
+        if (discordNode) {
+          discordNode.status = liveExtension.stage;
+          discordNode.meta = {
+            stage: liveExtension.stage,
+            cdpAttachedCount: liveExtension.cdpAttachedCount,
+            gatewayReadyCount: liveExtension.gatewayReadyCount,
+            tabsCount: liveExtension.tabsCount,
+            attachedTabId: liveExtension.attachedTabId,
+          };
+        }
+      }
       return {
-        ...structuredClone(this.cachedSnapshot),
+        ...snapshot,
         cached: true,
       };
     }
@@ -477,6 +497,8 @@ export class OrcaTopologyInspector {
           stage: extension.stage,
           cdpAttachedCount: extension.cdpAttachedCount,
           gatewayReadyCount: extension.gatewayReadyCount,
+          tabsCount: extension.tabsCount,
+          attachedTabId: extension.attachedTabId,
         },
       });
       edges.push({ from: 'source:discord', to: 'router:smart', kind: 'ingests', label: 'push' });

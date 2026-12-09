@@ -106,9 +106,25 @@
 
         <div id="pipeline-detail" class="info-box info-muted" hidden></div>
 
+        <div id="sensor-heartbeat-summary" class="info-box info-muted">
+          センサー状態: 初期化中... (15 秒周期ハートビート)
+        </div>
+
         <div id="pipeline-cta" class="cta-banner" hidden>
           <span id="pipeline-cta-text" class="cta-text"></span>
           <button id="pipeline-open-options-btn" type="button" class="btn btn-primary btn-compact">設定を開く</button>
+        </div>
+
+        <div class="console-launcher-box" aria-label="Web 管理コンソール連携">
+          <button id="open-web-console-btn" type="button" class="btn btn-primary btn-full">
+            管理コンソールで一元管理を開く
+          </button>
+          <div class="console-deeplinks">
+            <button type="button" class="btn btn-secondary btn-compact" data-console-view="topology">トポロジ</button>
+            <button type="button" class="btn btn-secondary btn-compact" data-console-view="routing">ルーティング</button>
+            <button type="button" class="btn btn-secondary btn-compact" data-console-view="config">設定・認証</button>
+            <button type="button" class="btn btn-secondary btn-compact" data-console-view="metrics">統計・監査</button>
+          </div>
         </div>
       </section>
 

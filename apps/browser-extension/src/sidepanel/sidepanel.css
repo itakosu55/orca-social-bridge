@@ -886,3 +886,22 @@ body {
   background: var(--surface-subtle);
   color: var(--text-muted);
 }
+
+.console-launcher-box {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.console-deeplinks {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.console-deeplinks .btn {
+  padding: 4px 6px;
+  font-size: 11px;
+  text-align: center;
+}

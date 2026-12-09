@@ -22,7 +22,12 @@ const TAB_ROUTES: Record<ConsoleTabId, string> = {
 };
 
 function resolveInitialTabFromPath(): ConsoleTabId {
-  const path = typeof window !== 'undefined' ? window.location.pathname : '/';
+  if (typeof window === 'undefined') return 'topology';
+  const viewParam = new URLSearchParams(window.location.search).get('view')?.trim();
+  if (viewParam === 'routing' || viewParam === 'config' || viewParam === 'metrics' || viewParam === 'topology') {
+    return viewParam;
+  }
+  const path = window.location.pathname;
   if (path.startsWith('/routing')) return 'routing';
   if (path.startsWith('/config')) return 'config';
   if (path.startsWith('/metrics')) return 'metrics';

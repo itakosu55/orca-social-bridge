@@ -11,23 +11,54 @@
   <header class="page-header">
     <div class="header-inner">
       <div>
-        <h1>Orca Social Bridge 設定</h1>
+        <h1>Orca Social Bridge — Thin Sensor 設定</h1>
         <p class="header-subtitle">
-          ローカルブリッジ接続管理および通知フィルタ設定（正本: <code>filters.local.json</code>）
+          Chrome 拡張機能は Discord CDP 受動センサーとして動作し、ルール・Webhook・認証・統計は Daemon Web 管理コンソールで一元管理します。
         </p>
       </div>
       <nav class="section-nav" aria-label="設定セクション">
-        <a href="#section-connection" class="nav-link">1. 接続・Webhook</a>
-        <a href="#section-filters" class="nav-link">2. Discord フィルタ</a>
-        <a href="#section-timing" class="nav-link">タイミング</a>
-        <a href="#section-json" class="nav-link">3. JSON ツール</a>
+        <a href="#section-console" class="nav-link">Web 管理コンソール</a>
+        <a href="#section-connection" class="nav-link">接続・センサー</a>
         <a id="open-coverage-link-btn" href="../coverage/coverage.html" class="nav-link">履歴カバレッジ</a>
+        <a href="#legacy-filters-details" class="nav-link">旧 v1 フィルタ (互換)</a>
       </nav>
     </div>
   </header>
 
   <main class="page-main">
-    <!-- 1. ローカルブリッジ接続設定 & Orca Webhook ステータス -->
+    <!-- 0. Thin Sensor 案内 & Web 管理コンソール 1-click ランチャー -->
+    <section id="section-console" class="card thin-sensor-hero" aria-labelledby="console-heading">
+      <div class="section-header">
+        <div>
+          <h2 id="console-heading">Web 管理コンソールで一元管理</h2>
+          <p class="section-desc">
+            拡張機能は最小限の <strong>Thin Sensor</strong>（ローカル接続・自動アタッチ・15 秒ハートビート・タブ内履歴巡回）のみを担当します。スマートルーティング、Webhook / Secret Vault、保持ポリシー、OAuth / CLE MFA 再認証はすべて Daemon 上の Web 管理コンソールで管理してください。
+          </p>
+        </div>
+        <button id="open-web-console-btn" type="button" class="btn btn-primary">
+          管理コンソールで一元管理を開く
+        </button>
+      </div>
+
+      <div class="console-shortcuts-grid">
+        <button type="button" class="btn btn-secondary" data-console-view="topology">
+          1. トポロジ & 接続状況
+        </button>
+        <button type="button" class="btn btn-secondary" data-console-view="routing">
+          2. スマートルーティング & フィルタ
+        </button>
+        <button type="button" class="btn btn-secondary" data-console-view="config">
+          3. 設定・認証一元管理
+        </button>
+        <button type="button" class="btn btn-secondary" data-console-view="metrics">
+          4. 統計・監査ログ・DLQ
+        </button>
+      </div>
+
+      <div id="console-launch-feedback" class="info-box info-muted" role="status" aria-live="polite" hidden></div>
+    </section>
+
+    <!-- 1. ローカルブリッジ接続設定 & ライブセンサー制御 -->
     <section id="section-connection" class="card" aria-labelledby="connection-heading">
       <div class="section-header">
         <div>
@@ -107,6 +138,31 @@
       <div class="subcard">
         <div class="section-header">
           <div>
+            <h3>ライブセンサー状態・手動 Attach / Detach（15 秒周期ハートビート）</h3>
+            <p class="section-desc">現在の 4 段階センサー状態（<code>gateway_ready</code> / <code>cdp_detached</code> / <code>no_target_tab</code>）と対象タブ監視をここで制御できます。</p>
+          </div>
+          <span id="sensor-stage-badge" class="badge badge-idle">初期化中</span>
+        </div>
+
+        <div id="sensor-heartbeat-meta" class="info-box info-muted">
+          ハートビート待機中...
+        </div>
+
+        <div class="sensor-controls-row">
+          <label class="sr-only" for="sensor-tab-select">監視対象 Discord タブ</label>
+          <select id="sensor-tab-select" class="select-input">
+            <option value="">タブ一覧を読み込み中...</option>
+          </select>
+          <button id="sensor-refresh-tabs-btn" type="button" class="btn btn-secondary">タブ更新</button>
+          <button id="sensor-attach-btn" type="button" class="btn btn-primary">監視開始 (Attach)</button>
+          <button id="sensor-detach-btn" type="button" class="btn btn-secondary" disabled>停止 (Detach)</button>
+        </div>
+        <div id="sensor-control-feedback" class="info-box info-muted" role="status" aria-live="polite" hidden></div>
+      </div>
+
+      <div class="subcard">
+        <div class="section-header">
+          <div>
             <h3>自動アタッチ・再読み込み設定</h3>
             <p class="section-desc">PC 再起動や Discord タブ起動時に、手動操作なしで自動的に監視を開始します。</p>
           </div>
@@ -128,8 +184,23 @@
       </div>
     </section>
 
-    <!-- 2. Discord 通知フィルタ設定 (filters.local.json) -->
-    <section id="section-filters" class="card" aria-labelledby="filters-heading">
+    <!-- 2. 旧 v1 フィルタ設定（非推奨・互換用折りたたみ） -->
+    <details id="legacy-filters-details" class="card legacy-details">
+      <summary class="details-summary">
+        <span>旧 v1 フィルタ設定 (<code>filters.local.json</code> — 非推奨・互換用)</span>
+        <span class="badge badge-idle">Web コンソール /routing を推奨</span>
+      </summary>
+
+      <div class="warning-banner legacy-notice-banner" role="note">
+        <div>
+          <strong>非推奨（Legacy v1）:</strong> 新しいルールやフィルタ・保持ポリシーは Web 管理コンソールの「スマートルーティング」および「設定・認証一元管理」での管理を推奨します。既存互換編集が必要な場合のみ以下を開いてください。
+        </div>
+        <button type="button" class="btn btn-secondary btn-compact" data-console-view="routing">
+          管理コンソール (/routing) を開く
+        </button>
+      </div>
+
+      <section id="section-filters" class="legacy-inner-section" aria-labelledby="filters-heading">
       <div class="section-header">
         <div>
           <h2 id="filters-heading">2. Discord 通知フィルタ設定（filters.local.json）</h2>
@@ -585,6 +656,7 @@
         </div>
       </details>
     </section>
+    </details>
   </main>
 
   <script type="module" src="options.js"></script>

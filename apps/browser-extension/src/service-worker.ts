@@ -27,6 +27,7 @@ import {
   createEmptyBridgeDeliveryStats,
   normalizeAutoAttachSettings,
   normalizeBridgeSettings,
+  postExtensionHeartbeat,
   postIngestBatchToBridge,
   type AutoAttachSettings,
   type BridgeApiResult,
@@ -38,16 +39,29 @@ import {
   AUTO_ATTACH_SESSION_STATE_KEY,
   AUTO_ATTACH_SETTINGS_KEY,
   AutoAttachController,
+  isDiscordAppUrl,
   shouldTriggerAutoAttachOnTabUpdate,
   type AutoAttachSessionState,
 } from './shared/auto-attach.js';
+import { normalizeWebConsoleView, openWebConsoleWithTicket } from './shared/console-launcher.js';
 import { validateSafeDiscordChannelNavigationUrl } from './shared/coverage-helpers.js';
+import {
+  createInitialSensorHeartbeatView,
+  deriveSensorHeartbeatPayload,
+  HEARTBEAT_ALARM_NAME,
+  HEARTBEAT_ALARM_PERIOD_MINUTES,
+  HEARTBEAT_INTERVAL_MS,
+  isGatewayReadyForAttachedSession,
+  SensorHeartbeatScheduler,
+  type SensorHeartbeatView,
+} from './shared/heartbeat.js';
 import { isMatchingOptionsUrl } from './sidepanel/open-options.js';
 
 const SESSION_STORAGE_KEY = 'orcaSocialBridgeSessionState';
 const BRIDGE_SETTINGS_KEY = 'orcaSocialBridgeSettings';
 const BRIDGE_STATS_KEY = 'orcaSocialBridgeDeliveryStats';
 const DAEMON_STATS_KEY = 'orcaSocialBridgeDaemonStats';
+const SENSOR_HEARTBEAT_KEY = 'orcaSocialBridgeSensorHeartbeat';
 const CDP_PROTOCOL_VERSION = '1.3';
 
 interface SafeBridgeSettingsView {
@@ -63,6 +77,7 @@ interface ExtensionEnvelope {
   autoAttachSuppressed: boolean;
   bridgeStats: BridgeDeliveryStats;
   daemonStats: BridgeHealthStats | null;
+  sensorHeartbeat: SensorHeartbeatView;
 }
 
 const uiPorts = new Set<chrome.runtime.Port>();
@@ -71,11 +86,14 @@ let initPromise: Promise<void> | null = null;
 let persistScheduled = false;
 let persistRunning = false;
 let startupEventHandled = false;
+let pendingBatchCount = 0;
+let lastCdpFrameAt: string | null = null;
 
 let bridgeSettings: BridgeClientSettings = createDefaultBridgeSettings();
 let autoAttachSettings: AutoAttachSettings = createDefaultAutoAttachSettings();
 let bridgeStats: BridgeDeliveryStats = createEmptyBridgeDeliveryStats();
 let daemonStats: BridgeHealthStats | null = null;
+let sensorHeartbeat: SensorHeartbeatView = createInitialSensorHeartbeatView();
 let bridgeSendQueue: Promise<void> = Promise.resolve();
 
 function toSafeBridgeSettingsView(settings: BridgeClientSettings): SafeBridgeSettingsView {
@@ -94,6 +112,7 @@ function getEnvelope(): ExtensionEnvelope {
     autoAttachSuppressed: autoAttachController.isSuppressed(),
     bridgeStats: { ...bridgeStats },
     daemonStats: daemonStats ? structuredClone(daemonStats) : null,
+    sensorHeartbeat: { ...sensorHeartbeat },
   };
 }
 
@@ -144,6 +163,7 @@ function schedulePersistAndBroadcast(): void {
           [SESSION_STORAGE_KEY]: latest,
           [BRIDGE_STATS_KEY]: bridgeStats,
           [DAEMON_STATS_KEY]: daemonStats,
+          [SENSOR_HEARTBEAT_KEY]: sensorHeartbeat,
         });
       } while (persistScheduled);
     } catch (err) {
@@ -164,6 +184,7 @@ function enqueueBridgeBatch(batch: IngestBatchPayload): void {
   }
 
   const snapshotSettings: BridgeClientSettings = { ...bridgeSettings };
+  pendingBatchCount += 1;
   bridgeSendQueue = bridgeSendQueue
     .then(async () => {
       const res = await postIngestBatchToBridge(snapshotSettings, batch);
@@ -198,6 +219,9 @@ function enqueueBridgeBatch(batch: IngestBatchPayload): void {
     })
     .catch(() => {
       // キュー全体が停止しないよう保護
+    })
+    .finally(() => {
+      pendingBatchCount = Math.max(0, pendingBatchCount - 1);
     });
 }
 
@@ -254,6 +278,49 @@ const autoAttachController = new AutoAttachController({
   },
 });
 
+function getExtensionVersion(): string {
+  try {
+    return chrome.runtime.getManifest?.()?.version ?? '0.1.0';
+  } catch {
+    return '0.1.0';
+  }
+}
+
+const heartbeatScheduler = new SensorHeartbeatScheduler({
+  intervalMs: HEARTBEAT_INTERVAL_MS,
+  isEnabledAndConfigured: () => bridgeSettings.enabled && bridgeSettings.token.trim().length > 0,
+  buildHeartbeat: async (reason) => {
+    const tabs = await chrome.tabs.query({}).catch(() => []);
+    return deriveSensorHeartbeatPayload({
+      extensionVersion: getExtensionVersion(),
+      session: session.getSnapshot(),
+      tabs,
+      autoAttachSettings,
+      autoAttachSuppressed: autoAttachController.isSuppressed(),
+      sentEventsCount: bridgeStats.sentOk,
+      queueDepth: pendingBatchCount,
+      lastCdpFrameAt,
+      lastError: bridgeStats.lastError,
+      reason,
+    });
+  },
+  sendHeartbeat: async (payload) => {
+    const res = await postExtensionHeartbeat(bridgeSettings, payload);
+    syncHealthStatusFromApiResult(res);
+    return res;
+  },
+  onStatusChanged: (view) => {
+    sensorHeartbeat = view;
+    schedulePersistAndBroadcast();
+  },
+  registerAlarm: () => {
+    chrome.alarms?.create(HEARTBEAT_ALARM_NAME, {
+      delayInMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
+      periodInMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
+    });
+  },
+});
+
 async function updateActionBadge(status: 'idle' | 'attaching' | 'attached' | 'detaching'): Promise<void> {
   try {
     if (status === 'attached') {
@@ -282,6 +349,7 @@ async function ensureInitialized(): Promise<void> {
         BRIDGE_STATS_KEY,
         DAEMON_STATS_KEY,
         AUTO_ATTACH_SESSION_STATE_KEY,
+        SENSOR_HEARTBEAT_KEY,
       ]),
       chrome.storage.local.get([BRIDGE_SETTINGS_KEY, AUTO_ATTACH_SETTINGS_KEY]),
     ]);
@@ -309,6 +377,14 @@ async function ensureInitialized(): Promise<void> {
 
     if (sessionStored?.[DAEMON_STATS_KEY] && typeof sessionStored[DAEMON_STATS_KEY] === 'object') {
       daemonStats = sessionStored[DAEMON_STATS_KEY] as BridgeHealthStats;
+    }
+
+    if (sessionStored?.[SENSOR_HEARTBEAT_KEY] && typeof sessionStored[SENSOR_HEARTBEAT_KEY] === 'object') {
+      sensorHeartbeat = {
+        ...createInitialSensorHeartbeatView(),
+        ...(sessionStored[SENSOR_HEARTBEAT_KEY] as Partial<SensorHeartbeatView>),
+      };
+      lastCdpFrameAt = sensorHeartbeat.lastCdpFrameAt ?? lastCdpFrameAt;
     }
 
     if (sessionStored?.[SESSION_STORAGE_KEY]) {
@@ -438,6 +514,7 @@ async function attachToTab(requestedTabId?: number, options: { isManual?: boolea
     );
     schedulePersistAndBroadcast();
     await updateActionBadge('attached');
+    void heartbeatScheduler.triggerNow('attach_success');
 
     return { ok: true, ...getEnvelope() };
   } catch (err) {
@@ -451,6 +528,7 @@ async function attachToTab(requestedTabId?: number, options: { isManual?: boolea
     session.addDiagnostic('error', `アタッチ失敗: ${message}`);
     schedulePersistAndBroadcast();
     await updateActionBadge('idle');
+    void heartbeatScheduler.triggerNow('attach_failed');
     return { ok: false, error: message, ...getEnvelope() };
   }
 }
@@ -486,6 +564,7 @@ async function detachCurrentTab(reason = 'user_requested') {
 
   await session.handleDetached(reason);
   await updateActionBadge('idle');
+  void heartbeatScheduler.triggerNow(`detach_${reason}`);
   return { ok: true, ...getEnvelope() };
 }
 
@@ -532,6 +611,8 @@ chrome.runtime.onInstalled.addListener(() => {
       console.warn('[OrcaSocialBridge] setPanelBehavior 設定失敗:', err);
     }
     await ensureInitialized();
+    heartbeatScheduler.start();
+    void heartbeatScheduler.triggerNow('on_installed');
     void autoAttachController.maybeAutoAttach('on_installed');
   })();
 });
@@ -542,7 +623,18 @@ chrome.runtime.onStartup.addListener(() => {
     await ensureInitialized();
     await autoAttachController.resetForStartup();
     schedulePersistAndBroadcast();
+    heartbeatScheduler.start();
+    void heartbeatScheduler.triggerNow('on_startup');
     await autoAttachController.maybeAutoAttach('on_startup');
+  })();
+});
+
+chrome.alarms?.onAlarm?.addListener((alarm) => {
+  if (alarm?.name !== HEARTBEAT_ALARM_NAME) return;
+  void (async () => {
+    await ensureInitialized();
+    heartbeatScheduler.start();
+    await heartbeatScheduler.triggerNow('alarm');
   })();
 });
 
@@ -553,6 +645,8 @@ void (async () => {
     console.warn('[OrcaSocialBridge] setPanelBehavior 初期化失敗:', err);
   }
   await ensureInitialized();
+  heartbeatScheduler.start();
+  void heartbeatScheduler.triggerNow('sw_init');
   if (!startupEventHandled) {
     void autoAttachController.maybeAutoAttach('sw_init');
   }
@@ -562,7 +656,19 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   void (async () => {
     await ensureInitialized();
     if (typeof source.tabId !== 'number') return;
+    const prevGatewayReady = isGatewayReadyForAttachedSession(session.state);
+    const prevSelfUserId = session.state.selfUserId;
+    if (method === 'Network.webSocketFrameReceived' || method === 'Network.loadingFinished') {
+      lastCdpFrameAt = new Date().toISOString();
+    }
     await session.handleCdpEvent(source.tabId, method, params ?? {});
+    const nextGatewayReady = isGatewayReadyForAttachedSession(session.state);
+    if (
+      prevGatewayReady !== nextGatewayReady ||
+      (prevSelfUserId === null && session.state.selfUserId !== null)
+    ) {
+      void heartbeatScheduler.triggerNow(nextGatewayReady ? 'gateway_ready' : 'gateway_closed');
+    }
   })();
 });
 
@@ -586,6 +692,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
     } else if (normalizedReason === 'canceled_by_user') {
       schedulePersistAndBroadcast();
     }
+    void heartbeatScheduler.triggerNow(`debugger_detach_${normalizedReason}`);
   })();
 });
 
@@ -597,6 +704,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       await session.handleDetached('tab_closed');
       await updateActionBadge('idle');
     }
+    void heartbeatScheduler.triggerNow('tab_removed');
   })();
 });
 
@@ -610,6 +718,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         session.updateAttachedTabInfo({ url: nextUrl, title: nextTitle });
       }
       return;
+    }
+    if (typeof changeInfo.url === 'string' || isDiscordAppUrl(tab?.url)) {
+      if (changeInfo.url !== undefined || changeInfo.status === 'complete') {
+        void heartbeatScheduler.triggerNow('tab_updated');
+      }
     }
     if (
       session.state.status === 'idle' &&
@@ -693,6 +806,7 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
             `自動アタッチ設定を保存しました (autoAttach=${autoAttachSettings.autoAttach}, autoReloadOnAttach=${autoAttachSettings.autoReloadOnAttach})`,
           );
           schedulePersistAndBroadcast();
+          void heartbeatScheduler.triggerNow('auto_attach_settings_changed');
           if (autoAttachSettings.autoAttach && session.state.status === 'idle') {
             void autoAttachController.maybeAutoAttach('settings_enabled');
           }
@@ -703,6 +817,7 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
           session.clearCapturedData();
           bridgeStats = createEmptyBridgeDeliveryStats();
           schedulePersistAndBroadcast();
+          void heartbeatScheduler.triggerNow('bridge_settings_saved');
           sendResponse({ ok: true, ...getEnvelope() });
           break;
         }
@@ -730,6 +845,7 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
             `ローカルブリッジ設定を保存しました (enabled=${bridgeSettings.enabled}, url=${bridgeSettings.bridgeUrl})`,
           );
           schedulePersistAndBroadcast();
+          void heartbeatScheduler.triggerNow('bridge_settings_saved');
           sendResponse({ ok: true, ...getEnvelope() });
           break;
         }
@@ -762,6 +878,7 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
             daemonStats = null;
           }
           schedulePersistAndBroadcast();
+          void heartbeatScheduler.triggerNow('health_checked');
           if (
             health.ok &&
             autoAttachSettings.autoAttach &&
@@ -912,6 +1029,18 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
             ok: false,
             error: '監視中の Discord タブがアタッチされていません。ダッシュボードから監視を開始してください。',
           });
+          break;
+        }
+        case 'OPEN_WEB_CONSOLE': {
+          const view = normalizeWebConsoleView(message.view);
+          const launchResult = await openWebConsoleWithTicket({
+            settings: bridgeSettings,
+            view,
+            createTab: (props) => chrome.tabs.create(props),
+            focusWindow: (windowId) =>
+              chrome.windows?.update(windowId, { focused: true }) ?? Promise.resolve(),
+          });
+          sendResponse({ ...launchResult, ...getEnvelope() });
           break;
         }
         case 'OPEN_COVERAGE_PAGE': {

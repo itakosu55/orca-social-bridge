@@ -97,6 +97,42 @@ export function isAllowedLoopbackHostHeader(
 }
 
 /**
+ * Checks whether a browser `Origin` header is an allowed `chrome-extension://<id>` origin.
+ * When `allowAnyWhenEmpty` is true and `allowedExtensionIds` is empty, any syntactically valid
+ * Chrome extension ID is accepted (used for Bearer-authenticated local extension requests).
+ */
+export function isAllowedExtensionOrigin(
+  originHeader: string | undefined,
+  allowedExtensionIds: readonly string[] = [],
+  allowAnyWhenEmpty = false,
+): boolean {
+  if (!originHeader || typeof originHeader !== 'string') {
+    return false;
+  }
+  const raw = originHeader.trim();
+  if (!raw || raw === 'null') {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'chrome-extension:') {
+    return false;
+  }
+  const extId = parsed.hostname.toLowerCase();
+  if (!/^[a-z0-9_-]{16,64}$/.test(extId)) {
+    return false;
+  }
+  if (allowedExtensionIds.length === 0) {
+    return allowAnyWhenEmpty;
+  }
+  return allowedExtensionIds.some((id) => id.trim().toLowerCase() === extId);
+}
+
+/**
  * Checks whether a browser `Origin` header is an allowed loopback UI origin or configured `chrome-extension://` ID.
  */
 export function isAllowedLocalOrigin(
@@ -120,8 +156,7 @@ export function isAllowedLocalOrigin(
   }
 
   if (parsed.protocol === 'chrome-extension:') {
-    const extId = parsed.hostname.toLowerCase();
-    return allowedExtensionIds.some((id) => id.trim().toLowerCase() === extId);
+    return isAllowedExtensionOrigin(raw, allowedExtensionIds, false);
   }
 
   if (parsed.protocol !== 'http:') {
@@ -214,6 +249,14 @@ export class LocalWebSecurityMiddleware {
       return { authenticated: true, method: 'bearer' };
     }
 
+    const rawXBridgeToken = req.headers['x-bridge-token'];
+    const xBridgeToken = typeof rawXBridgeToken === 'string' ? rawXBridgeToken.trim() : '';
+    const xTokenValid =
+      xBridgeToken.length > 0 && timingSafeCompareStrings(xBridgeToken, this.options.bridgeToken);
+    if (xTokenValid) {
+      return { authenticated: true, method: 'bearer' };
+    }
+
     const cookies = parseCookieHeader(req.headers.cookie);
     const rawSessionId = cookies.get(SESSION_COOKIE_NAME);
     if (rawSessionId) {
@@ -234,7 +277,45 @@ export class LocalWebSecurityMiddleware {
     return {
       authenticated: false,
       method: 'none',
-      ...(bearerStatus === 'invalid' ? { invalidBearer: true } : {}),
+      ...(bearerStatus === 'invalid' || (xBridgeToken.length > 0 && !xTokenValid)
+        ? { invalidBearer: true }
+        : {}),
+    };
+  }
+
+  getExtensionCorsHeaders(req: IncomingMessage): Record<string, string> {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
+    if (!originHeader) return {};
+    const allowedExt = this.options.allowedExtensionIds ?? [];
+    if (!isAllowedExtensionOrigin(originHeader, allowedExt, true)) {
+      return {};
+    }
+    return {
+      'access-control-allow-origin': originHeader,
+      vary: 'Origin',
+    };
+  }
+
+  getCorsPreflightHeaders(req: IncomingMessage): Record<string, string> {
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : undefined;
+    const base: Record<string, string> = { 'cache-control': 'no-store' };
+    if (!originHeader) return base;
+    const port = this.options.getPort();
+    const expectedPort = port > 0 ? port : undefined;
+    const allowedExt = this.options.allowedExtensionIds ?? [];
+    const allowed =
+      isAllowedLocalOrigin(originHeader, expectedPort, allowedExt) ||
+      isAllowedExtensionOrigin(originHeader, allowedExt, true);
+    if (!allowed) {
+      return base;
+    }
+    return {
+      ...base,
+      'access-control-allow-origin': originHeader,
+      'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'access-control-allow-headers': 'Authorization, Content-Type, X-Bridge-Token',
+      'access-control-max-age': '600',
+      vary: 'Origin',
     };
   }
 
@@ -248,24 +329,38 @@ export class LocalWebSecurityMiddleware {
       return { ok: true };
     }
 
-    const secFetchSiteRaw = req.headers['sec-fetch-site'];
-    const secFetchSite = typeof secFetchSiteRaw === 'string' ? secFetchSiteRaw.trim().toLowerCase() : undefined;
-    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'same-site' && secFetchSite !== 'none') {
-      return { ok: false, status: 403, error: 'csrf_cross_site_rejected' };
-    }
-
     const port = this.options.getPort();
     const expectedPort = port > 0 ? port : undefined;
     const allowedExt = this.options.allowedExtensionIds ?? [];
     const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const secFetchSiteRaw = req.headers['sec-fetch-site'];
+    const secFetchSite = typeof secFetchSiteRaw === 'string' ? secFetchSiteRaw.trim().toLowerCase() : undefined;
 
     if (auth.authenticated && auth.method === 'bearer') {
       // API clients using Bearer token do not need an Origin header,
-      // but if a browser Origin header IS sent, it must be an allowed local/extension origin.
-      if (originHeader !== undefined && !isAllowedLocalOrigin(originHeader, expectedPort, allowedExt)) {
+      // but if a browser Origin header IS sent, it must be an allowed local or chrome-extension origin.
+      const isAllowedExtOrigin = isAllowedExtensionOrigin(originHeader, allowedExt, true);
+      if (
+        originHeader !== undefined &&
+        !isAllowedExtOrigin &&
+        !isAllowedLocalOrigin(originHeader, expectedPort, allowedExt)
+      ) {
         return { ok: false, status: 403, error: 'csrf_origin_rejected' };
       }
+      if (
+        !isAllowedExtOrigin &&
+        secFetchSite &&
+        secFetchSite !== 'same-origin' &&
+        secFetchSite !== 'same-site' &&
+        secFetchSite !== 'none'
+      ) {
+        return { ok: false, status: 403, error: 'csrf_cross_site_rejected' };
+      }
       return { ok: true };
+    }
+
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'same-site' && secFetchSite !== 'none') {
+      return { ok: false, status: 403, error: 'csrf_cross_site_rejected' };
     }
 
     if (auth.authenticated && auth.method === 'session') {

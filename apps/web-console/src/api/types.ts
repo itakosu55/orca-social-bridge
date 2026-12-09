@@ -20,16 +20,24 @@ export type ExtensionStage = 'disconnected' | 'no_target_tab' | 'cdp_detached' |
 
 export interface ExtensionLiveStatus {
   stage: ExtensionStage;
+  connected?: boolean;
   stale: boolean;
+  stalenessThresholdMs?: number;
   lastHeartbeatAt: string | null;
   lastHeartbeatAgeMs: number | null;
   extensionVersion: string | null;
   autoAttachEnabled: boolean;
   tabsCount: number;
+  targetTabCount?: number;
+  attachedTabId?: number | null;
   cdpAttachedCount: number;
   gatewayReadyCount: number;
   decodeErrors: number;
   queueDepth: number;
+  lastCdpFrameAt?: string | null;
+  sentEventsCount?: number;
+  lastError?: string | null;
+  detachReason?: string | null;
   tabs: Array<{
     tabId: number;
     url?: string;

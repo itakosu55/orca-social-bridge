@@ -33,6 +33,9 @@ import {
   toggleIdInList,
   type IdListKey,
 } from './filters-state.js';
+import type { PassiveCdpSnapshot } from '@orca-social-bridge/adapter-discord-cdp';
+import type { WebConsoleView } from '../shared/console-launcher.js';
+import type { SensorHeartbeatView } from '../shared/heartbeat.js';
 
 interface SafeBridgeSettingsView {
   enabled: boolean;
@@ -40,14 +43,26 @@ interface SafeBridgeSettingsView {
   hasToken: boolean;
 }
 
+interface CandidateTab {
+  id: number;
+  title: string;
+  url: string;
+  active: boolean;
+  isDiscord: boolean;
+  isLocalMock: boolean;
+}
+
 interface EnvelopeMessage {
   ok?: boolean;
   error?: string;
+  state?: PassiveCdpSnapshot;
   bridgeSettings?: SafeBridgeSettingsView;
   autoAttachSettings?: AutoAttachSettings;
   autoAttachSuppressed?: boolean;
   bridgeStats?: BridgeDeliveryStats;
   daemonStats?: BridgeHealthStats | null;
+  sensorHeartbeat?: SensorHeartbeatView;
+  tabs?: CandidateTab[];
   health?: { ok: boolean; status: string; detail: string; stats?: BridgeHealthStats };
 }
 
@@ -144,6 +159,16 @@ const jsonImportTextEl = document.getElementById('json-import-text') as HTMLText
 const jsonImportApplyBtn = document.getElementById('json-import-apply-btn') as HTMLButtonElement;
 const jsonFeedbackEl = document.getElementById('json-feedback') as HTMLElement;
 const openCoverageLinkBtn = document.getElementById('open-coverage-link-btn') as HTMLAnchorElement | null;
+const openWebConsoleBtn = document.getElementById('open-web-console-btn') as HTMLButtonElement | null;
+const consoleLaunchFeedbackEl = document.getElementById('console-launch-feedback') as HTMLElement | null;
+const legacyFiltersDetailsEl = document.getElementById('legacy-filters-details') as HTMLDetailsElement | null;
+const sensorStageBadgeEl = document.getElementById('sensor-stage-badge') as HTMLElement | null;
+const sensorHeartbeatMetaEl = document.getElementById('sensor-heartbeat-meta') as HTMLElement | null;
+const sensorTabSelectEl = document.getElementById('sensor-tab-select') as HTMLSelectElement | null;
+const sensorRefreshTabsBtn = document.getElementById('sensor-refresh-tabs-btn') as HTMLButtonElement | null;
+const sensorAttachBtn = document.getElementById('sensor-attach-btn') as HTMLButtonElement | null;
+const sensorDetachBtn = document.getElementById('sensor-detach-btn') as HTMLButtonElement | null;
+const sensorControlFeedbackEl = document.getElementById('sensor-control-feedback') as HTMLElement | null;
 
 // --- アプリケーション状態 ---
 let draftConfig: FiltersFileSchema = buildFullDraftFromRaw(null);
@@ -153,6 +178,9 @@ let observedSpaces: SpaceSummary[] = [];
 let observedConversations: ConversationSummary[] = [];
 let observedRolesData: BridgeRolesResponse | null = null;
 let bridgeFormInitialized = false;
+let legacyFiltersLoaded = false;
+let currentTabs: CandidateTab[] = [];
+let currentAttachedTabId: number | null = null;
 
 function setBadge(el: HTMLElement, kind: 'idle' | 'attached' | 'busy' | 'error', text: string): void {
   el.className = 'badge';
@@ -953,17 +981,140 @@ async function loadFiltersAndDirectories(): Promise<void> {
   filtersEditorContainerEl.hidden = false;
 }
 
+async function openWebConsole(view: WebConsoleView = 'topology'): Promise<void> {
+  if (consoleLaunchFeedbackEl) {
+    showBoxFeedback(consoleLaunchFeedbackEl, 'Web 管理コンソールを起動しています...', 'muted');
+  }
+  try {
+    const res = await chrome.runtime.sendMessage<{
+      ok?: boolean;
+      error?: string;
+      authenticatedWithTicket?: boolean;
+      url?: string;
+    }>({
+      type: 'OPEN_WEB_CONSOLE',
+      view,
+    });
+    if (!res?.ok) {
+      if (consoleLaunchFeedbackEl) {
+        showBoxFeedback(consoleLaunchFeedbackEl, res?.error ?? 'Web 管理コンソールを開けませんでした。', 'error');
+      }
+      return;
+    }
+    if (consoleLaunchFeedbackEl) {
+      const msg = res.authenticatedWithTicket
+        ? 'ワンタイムチケットで認証済みの Web 管理コンソールを開きました。'
+        : 'Web 管理コンソールを開きました（未認証またはオフライン時はログイン画面へフォールバック）。';
+      showBoxFeedback(consoleLaunchFeedbackEl, msg, res.authenticatedWithTicket ? 'ok' : 'muted');
+    }
+  } catch (err) {
+    if (consoleLaunchFeedbackEl) {
+      showBoxFeedback(
+        consoleLaunchFeedbackEl,
+        `Web 管理コンソールを開けませんでした (${err instanceof Error ? err.message : String(err)})`,
+        'error',
+      );
+    }
+  }
+}
+
+function renderSensorStatus(envelope?: EnvelopeMessage): void {
+  if (!envelope) return;
+  const st = envelope.state;
+  const hb = envelope.sensorHeartbeat;
+  currentAttachedTabId = st?.status === 'attached' ? (st.attachedTab?.id ?? null) : null;
+
+  if (sensorStageBadgeEl) {
+    if (hb?.stage === 'gateway_ready') {
+      setBadge(sensorStageBadgeEl, 'attached', 'gateway_ready');
+    } else if (st?.status === 'attaching' || st?.status === 'detaching') {
+      setBadge(sensorStageBadgeEl, 'busy', st.status);
+    } else if (hb?.stage === 'cdp_detached') {
+      setBadge(sensorStageBadgeEl, 'busy', 'cdp_detached');
+    } else if (hb?.stage === 'no_target_tab') {
+      setBadge(sensorStageBadgeEl, 'idle', 'no_target_tab');
+    } else {
+      setBadge(sensorStageBadgeEl, 'idle', st?.status ?? 'idle');
+    }
+  }
+
+  if (sensorHeartbeatMetaEl) {
+    if (hb) {
+      const reachText = hb.daemonReachable ? 'Daemon 接続可' : 'Daemon 未接続';
+      const hbAt = hb.lastHeartbeatAt ? new Date(hb.lastHeartbeatAt).toLocaleTimeString('ja-JP', { hour12: false }) : '未送信';
+      const frameAt = hb.lastCdpFrameAt ? new Date(hb.lastCdpFrameAt).toLocaleTimeString('ja-JP', { hour12: false }) : '-';
+      const errText = hb.lastHeartbeatError ? ` · エラー: ${hb.lastHeartbeatError}` : '';
+      const detachText = hb.detachReason ? ` · 理由: ${hb.detachReason}` : '';
+      sensorHeartbeatMetaEl.className = hb.lastHeartbeatError ? 'info-box info-error' : 'info-box info-muted';
+      sensorHeartbeatMetaEl.textContent =
+        `状態: ${hb.stage} · ${reachText} · 最終HB: ${hbAt} · 対象タブ: ${hb.targetTabCount} · 送信済: ${hb.sentEventsCount} · Queue: ${hb.queueDepth} · 最終CDP: ${frameAt}${detachText}${errText}`;
+    } else {
+      sensorHeartbeatMetaEl.className = 'info-box info-muted';
+      sensorHeartbeatMetaEl.textContent = 'ハートビート待機中...';
+    }
+  }
+
+  if (sensorAttachBtn) {
+    sensorAttachBtn.disabled = st?.status === 'attaching' || st?.status === 'detaching';
+  }
+  if (sensorDetachBtn) {
+    sensorDetachBtn.disabled = st?.status !== 'attached';
+  }
+  renderSensorTabOptions();
+}
+
+function renderSensorTabOptions(): void {
+  if (!sensorTabSelectEl) return;
+  const prev = sensorTabSelectEl.value;
+  sensorTabSelectEl.replaceChildren();
+  const sorted = [...currentTabs].sort((a, b) => {
+    if (a.isDiscord !== b.isDiscord) return a.isDiscord ? -1 : 1;
+    if (a.isLocalMock !== b.isLocalMock) return a.isLocalMock ? -1 : 1;
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    return 0;
+  });
+  if (sorted.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '対象タブがありません';
+    sensorTabSelectEl.appendChild(opt);
+    return;
+  }
+  for (const tab of sorted) {
+    const opt = document.createElement('option');
+    opt.value = String(tab.id);
+    const prefix = tab.isDiscord ? '[Discord] ' : tab.isLocalMock ? '[Mock] ' : '';
+    opt.textContent = `${tab.active ? '★ ' : ''}${prefix}${tab.title} (${tab.url || 'URL不明'})`;
+    sensorTabSelectEl.appendChild(opt);
+  }
+  if (currentAttachedTabId && sorted.some((t) => t.id === currentAttachedTabId)) {
+    sensorTabSelectEl.value = String(currentAttachedTabId);
+  } else if (prev && sorted.some((t) => String(t.id) === prev)) {
+    sensorTabSelectEl.value = prev;
+  }
+}
+
+async function refreshSensorTabs(): Promise<void> {
+  const res = await chrome.runtime.sendMessage<EnvelopeMessage>({ type: 'LIST_TABS' });
+  if (res?.ok && Array.isArray(res.tabs)) {
+    currentTabs = res.tabs;
+    renderSensorTabOptions();
+  }
+}
+
 async function refreshBridgeStateAndHealth(): Promise<void> {
   const stateRes = await chrome.runtime.sendMessage<EnvelopeMessage>({ type: 'GET_STATE' });
   if (stateRes?.ok) {
     renderBridgeSection(stateRes.bridgeSettings, stateRes.bridgeStats, stateRes.daemonStats, true);
     renderAutoAttachSection(stateRes.autoAttachSettings, stateRes.autoAttachSuppressed);
+    renderSensorStatus(stateRes);
   }
   if (stateRes?.bridgeSettings?.hasToken) {
     const healthRes = await chrome.runtime.sendMessage<EnvelopeMessage>({ type: 'REFRESH_BRIDGE_HEALTH' });
     if (healthRes) {
       renderBridgeSection(healthRes.bridgeSettings, healthRes.bridgeStats, healthRes.daemonStats);
       renderAutoAttachSection(healthRes.autoAttachSettings, healthRes.autoAttachSuppressed);
+      renderSensorStatus(healthRes);
     }
   }
 }
@@ -1034,8 +1185,11 @@ bridgeSaveBtn.addEventListener('click', () => {
       const healthRes = await chrome.runtime.sendMessage<EnvelopeMessage>({ type: 'REFRESH_BRIDGE_HEALTH' });
       if (healthRes) {
         renderBridgeSection(healthRes.bridgeSettings, healthRes.bridgeStats, healthRes.daemonStats);
+        renderSensorStatus(healthRes);
       }
-      await loadFiltersAndDirectories();
+      if (legacyFiltersDetailsEl?.open) {
+        await loadFiltersAndDirectories();
+      }
     } else {
       showBoxFeedback(bridgeFeedbackEl, res?.error ?? '設定の保存に失敗しました。', 'error');
     }
@@ -1051,6 +1205,7 @@ bridgeTestBtn.addEventListener('click', () => {
       token: bridgeTokenEl.value,
     });
     renderBridgeSection(res?.bridgeSettings, res?.bridgeStats, res?.daemonStats);
+    renderSensorStatus(res);
     if (res?.health?.ok) {
       showBoxFeedback(bridgeFeedbackEl, res.health.detail, 'ok');
     } else {
@@ -1070,8 +1225,11 @@ bridgeClearTokenBtn.addEventListener('click', () => {
     if (res?.ok) {
       bridgeTokenEl.value = '';
       renderBridgeSection(res.bridgeSettings, res.bridgeStats, res.daemonStats, true);
+      renderSensorStatus(res);
       showBoxFeedback(bridgeFeedbackEl, '保存済みトークンを消去しました。', 'muted');
-      await loadFiltersAndDirectories();
+      if (legacyFiltersDetailsEl?.open) {
+        await loadFiltersAndDirectories();
+      }
     }
   })();
 });
@@ -1355,8 +1513,75 @@ openCoverageLinkBtn?.addEventListener('click', (ev) => {
   void chrome.runtime.sendMessage({ type: 'OPEN_COVERAGE_PAGE' });
 });
 
+openWebConsoleBtn?.addEventListener('click', () => {
+  void openWebConsole('topology');
+});
+
+for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-console-view]')) {
+  btn.addEventListener('click', () => {
+    const view = (btn.dataset.consoleView ?? 'topology') as WebConsoleView;
+    void openWebConsole(view);
+  });
+}
+
+sensorRefreshTabsBtn?.addEventListener('click', () => {
+  void refreshSensorTabs();
+});
+
+sensorAttachBtn?.addEventListener('click', () => {
+  void (async () => {
+    const selectedId = Number(sensorTabSelectEl?.value ?? '');
+    const res = await chrome.runtime.sendMessage<EnvelopeMessage>({
+      type: 'ATTACH_TAB',
+      tabId: Number.isFinite(selectedId) && selectedId > 0 ? selectedId : undefined,
+    });
+    renderSensorStatus(res);
+    if (sensorControlFeedbackEl) {
+      if (res?.ok) {
+        showBoxFeedback(sensorControlFeedbackEl, '対象タブへの CDP 監視を開始しました。', 'ok');
+      } else {
+        showBoxFeedback(sensorControlFeedbackEl, res?.error ?? '監視開始に失敗しました。', 'error');
+      }
+    }
+  })();
+});
+
+sensorDetachBtn?.addEventListener('click', () => {
+  void (async () => {
+    const res = await chrome.runtime.sendMessage<EnvelopeMessage>({ type: 'DETACH_TAB' });
+    renderSensorStatus(res);
+    if (sensorControlFeedbackEl) {
+      showBoxFeedback(sensorControlFeedbackEl, 'CDP 監視を停止しました。', 'muted');
+    }
+  })();
+});
+
+legacyFiltersDetailsEl?.addEventListener('toggle', () => {
+  if (legacyFiltersDetailsEl.open && !legacyFiltersLoaded) {
+    legacyFiltersLoaded = true;
+    void loadFiltersAndDirectories();
+  }
+});
+
+function connectOptionsLivePort(): void {
+  try {
+    const port = chrome.runtime.connect({ name: 'sidepanel-live' });
+    port.onMessage.addListener((rawMsg) => {
+      const msg = rawMsg as EnvelopeMessage & { type?: string };
+      if (msg?.type === 'STATE_UPDATED') {
+        renderBridgeSection(msg.bridgeSettings, msg.bridgeStats, msg.daemonStats);
+        renderAutoAttachSection(msg.autoAttachSettings, msg.autoAttachSuppressed);
+        renderSensorStatus(msg);
+      }
+    });
+  } catch {
+    // テスト環境等で port 不可の場合は無視
+  }
+}
+
 // 初期化
 void (async () => {
+  connectOptionsLivePort();
   await refreshBridgeStateAndHealth();
-  await loadFiltersAndDirectories();
+  await refreshSensorTabs();
 })();

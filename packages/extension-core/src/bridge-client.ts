@@ -146,6 +146,50 @@ export interface BridgeUpdateCoveragePolicyResponse {
   policy: CrawlPolicy;
 }
 
+export interface ExtensionTabHeartbeatPayload {
+  tabId: number | string;
+  url: string;
+  cdpAttached: boolean;
+  gatewayReady: boolean;
+  guildCount: number;
+}
+
+export interface ExtensionHeartbeatRequestPayload {
+  extensionVersion: string;
+  autoAttachEnabled: boolean;
+  tabs: ExtensionTabHeartbeatPayload[];
+  decodeErrors: number;
+  queueDepth: number;
+  targetTabCount?: number;
+  attachedTabId?: number | null;
+  lastCdpFrameAt?: string | null;
+  sentEventsCount?: number;
+  lastError?: string | null;
+  detachReason?: string | null;
+  reason?: string | null;
+}
+
+export interface ExtensionHeartbeatStatusSummary {
+  stage: 'disconnected' | 'no_target_tab' | 'cdp_detached' | 'gateway_ready';
+  connected: boolean;
+  stale: boolean;
+  lastHeartbeatAt: string | null;
+  tabsCount?: number;
+  cdpAttachedCount?: number;
+  gatewayReadyCount?: number;
+}
+
+export interface ExtensionHeartbeatResponse {
+  ok: true;
+  status: ExtensionHeartbeatStatusSummary;
+}
+
+export interface ConsoleAuthTicketResponse {
+  ok: true;
+  ticket: string;
+  expiresAt: string;
+}
+
 export type BridgeApiErrorKind =
   | 'invalid_url'
   | 'missing_token'
@@ -171,7 +215,7 @@ function sanitizeBridgeError(message: string, token: string): string {
 async function requestBridgeJson<T>(
   settings: BridgeClientSettings,
   path: string,
-  init: { method: 'GET' | 'PUT' | 'PATCH'; body?: unknown } = { method: 'GET' },
+  init: { method: 'GET' | 'POST' | 'PUT' | 'PATCH'; body?: unknown } = { method: 'GET' },
   deps: BridgeClientDeps = {},
 ): Promise<BridgeApiResult<T>> {
   if (!isLoopbackUrl(settings.bridgeUrl)) {
@@ -540,6 +584,38 @@ export function updateBridgeCoveragePolicy(
 }
 
 /**
+ * Chrome 拡張機能のセンサー状態（4 段階ヘルス・タブ一覧・メタデータ）を
+ * `POST /v1/extension/heartbeat` へ送信する。
+ */
+export function postExtensionHeartbeat(
+  settings: BridgeClientSettings,
+  payload: ExtensionHeartbeatRequestPayload,
+  deps: BridgeClientDeps = {},
+): Promise<BridgeApiResult<ExtensionHeartbeatResponse>> {
+  return requestBridgeJson<ExtensionHeartbeatResponse>(
+    settings,
+    '/v1/extension/heartbeat',
+    { method: 'POST', body: payload },
+    deps,
+  );
+}
+
+/**
+ * Web 管理コンソール向けのワンタイムログインチケットを `POST /v2/auth/ticket` で発行する。
+ */
+export function requestConsoleAuthTicket(
+  settings: BridgeClientSettings,
+  deps: BridgeClientDeps = {},
+): Promise<BridgeApiResult<ConsoleAuthTicketResponse>> {
+  return requestBridgeJson<ConsoleAuthTicketResponse>(
+    settings,
+    '/v2/auth/ticket',
+    { method: 'POST', body: {} },
+    deps,
+  );
+}
+
+/**
  * ローカルブリッジ API を扱う型付きクライアントクラス。
  */
 export class BridgeClient {
@@ -624,6 +700,16 @@ export class BridgeClient {
     policy: CrawlPolicy;
   }): Promise<BridgeApiResult<BridgeUpdateCoveragePolicyResponse>> {
     return updateBridgeCoveragePolicy(this.settings, body, this.deps);
+  }
+
+  postHeartbeat(
+    payload: ExtensionHeartbeatRequestPayload,
+  ): Promise<BridgeApiResult<ExtensionHeartbeatResponse>> {
+    return postExtensionHeartbeat(this.settings, payload, this.deps);
+  }
+
+  requestAuthTicket(): Promise<BridgeApiResult<ConsoleAuthTicketResponse>> {
+    return requestConsoleAuthTicket(this.settings, this.deps);
   }
 }
 

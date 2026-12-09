@@ -1,6 +1,6 @@
 # `orca-social-bridge` v2 Architecture Specification
 
-> **Status**: Phase 3 Web Management Console (`apps/web-console`) & Unified Daemon Hosting  
+> **Status**: Phase 4 Chrome Extension Thin Sensor (`apps/browser-extension`) + Web Management Console (`apps/web-console`) & Unified Daemon Hosting  
 > **Scope**: Domain core, Application ports/use-cases, SQLite control-plane schema, physical `0600` secret vault, declarative smart-routing AST, Thin Trigger YAML digest formatting, 4 unified SourceAdapters, Domain Event Bus & PollingScheduler, `/v2/*` HTTP + SSE control plane, Daemon `/mcp` endpoint, `OrcaTopologyInspector`, Local Web Security Middleware, and the React/Vite Web Management Console hosted directly by `bridge-daemon`.
 
 ---
@@ -270,3 +270,26 @@ Once authenticated, `apps/web-console` opens `EventSource('/v2/stream', { withCr
    - `Recharts` 24h / 7d hourly pipeline traffic & Daemon `/mcp` per-bot latency charts (`GET /v2/metrics`).
    - Dead-Letter Queue (`dead_letter` batches) with single and batch 1-click Replay (`POST /v2/outbox/:id/replay`, `POST /v2/outbox/replay-batch`).
    - Searchable, sortable `@tanstack/react-table` Audit Log (`GET /v2/audit-events`) with event detail drawer.
+
+---
+
+## 9. Phase 4 Chrome Extension Thin Sensor (`apps/browser-extension`)
+
+### 9.1 Thin Sensor Architecture & 15-Second Heartbeat
+- `apps/browser-extension` focuses strictly on local browser-side sensing (Discord passive CDP WebSocket/REST capture, auto-attach/auto-reload, local tab backfill navigation) while delegating routing, filter rules, webhooks, Vault secrets, retention policies, and OAuth/MFA lifecycle to the Daemon Web Management Console (`apps/web-console`).
+- **Heartbeat Cadence & MV3 Resilience** (`apps/browser-extension/src/shared/heartbeat.ts`):
+  - Emits `POST /v1/extension/heartbeat` every **15 seconds** (`setInterval(..., 15_000)`) while the MV3 Service Worker is awake.
+  - Registers a `chrome.alarms` fallback (`periodInMinutes: 0.5`, requiring `"alarms"` permission in `manifest.json`) so suspended service workers still report sensor health periodically.
+  - Sends an **immediate heartbeat** on key lifecycle/state transitions (`onInstalled`, `onStartup`, `sw_init`, `attach` success/failure, `detach`, `chrome.debugger.onDetach`, Discord Gateway socket open/READY/close, Discord tab open/navigate/remove, auto-attach toggle, and bridge settings save/health check).
+- **4-Stage Status Model** (`ExtensionHeartbeatTracker` in `packages/bridge-daemon/src/adapters/extension-heartbeat.ts`):
+  - `no_target_tab`: No open `https://discord.com/*` (or PTB/Canary) tab exists.
+  - `cdp_detached`: Target Discord tab exists, not yet capturing Gateway frames (carries `detachReason` such as `manual_detach`, `canceled_by_user`, `auto_attach_disabled`, `attaching`, or `awaiting_gateway`).
+  - `gateway_ready`: Attached via `chrome.debugger` with an open/active Discord Gateway socket.
+  - `disconnected`: Automatic daemon-side fallback when heartbeats are unseen beyond `EXTENSION_HEARTBEAT_STALENESS_MS` (default `45,000ms`), broadcasting an `extension` SSE event on `/v2/stream` and updating Screen 1 (`TopologyScreen.tsx`) in real time.
+
+### 9.2 Extension ↔ Daemon CORS & 1-Click Ticket-Authenticated Console Deep-Link
+- `LocalWebSecurityMiddleware` and `V2HttpRouter` accept `chrome-extension://*` origins on Bearer/`x-bridge-token`-authenticated `/v1/extension/heartbeat`, `/v2/extension/heartbeat`, and `/v2/auth/ticket` requests (including `OPTIONS` preflight with exact `Origin` reflection, never wildcard `*`).
+- **1-Click Web Console Launcher** (`apps/browser-extension/src/shared/console-launcher.ts`):
+  - Extension `sidepanel`, `options`, and `coverage` pages expose a **"管理コンソールで一元管理を開く"** launcher and deep-link shortcuts (`topology` `/`, `routing` `/routing`, `config` `/config`, `metrics` `/metrics`).
+  - When `BRIDGE_TOKEN` is configured, `OPEN_WEB_CONSOLE` calls `POST <daemonUrl>/v2/auth/ticket` and opens `<daemonUrl>/<view>?ticket=<ticket>` for zero-prompt `HttpOnly; SameSite=Strict` cookie login; when offline or unconfigured, it falls back cleanly to `<daemonUrl>/<view>`.
+- Legacy `filters.local.json` editing in `options.html` is collapsed under a deprecated compatibility toggle (`#legacy-filters-details`) with direct guidance to the Web Management Console.

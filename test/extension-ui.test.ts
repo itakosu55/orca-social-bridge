@@ -85,7 +85,7 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
       permissions: string[];
       options_ui?: { page: string; open_in_tab?: boolean };
     };
-    expect(manifest.permissions).toEqual(['debugger', 'tabs', 'sidePanel', 'storage']);
+    expect(manifest.permissions).toEqual(['debugger', 'tabs', 'sidePanel', 'storage', 'alarms']);
     expect(manifest.options_ui).toEqual({
       page: 'options/options.html',
       open_in_tab: true,
@@ -101,7 +101,9 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
       'src/options/filters-state.ts',
       'src/coverage/coverage.ts',
       'src/shared/auto-attach.ts',
+      'src/shared/console-launcher.ts',
       'src/shared/coverage-helpers.ts',
+      'src/shared/heartbeat.ts',
     ];
     for (const rel of files) {
       const code = readFileSync(resolve(extRoot, rel), 'utf8');
@@ -125,6 +127,8 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(sidepanelHtml).toContain('id="stage-ext-badge"');
     expect(sidepanelHtml).toContain('id="stage-daemon-badge"');
     expect(sidepanelHtml).toContain('id="stage-webhook-badge"');
+    expect(sidepanelHtml).toContain('id="sensor-heartbeat-summary"');
+    expect(sidepanelHtml).toContain('id="open-web-console-btn"');
     expect(sidepanelHtml).not.toContain('/v1/pending');
     expect(sidepanelHtml).not.toContain('pending-list');
 
@@ -136,6 +140,12 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
 
     const optionsHtml = readFileSync(resolve(extRoot, 'src/options/options.html'), 'utf8');
     expect(optionsHtml).toContain('id="open-coverage-link-btn"');
+    expect(optionsHtml).toContain('id="open-web-console-btn"');
+    expect(optionsHtml).toContain('id="sensor-stage-badge"');
+    expect(optionsHtml).toContain('id="sensor-attach-btn"');
+    expect(optionsHtml).toContain('id="sensor-detach-btn"');
+    expect(optionsHtml).toContain('id="legacy-filters-details"');
+    expect(optionsHtml).not.toContain('<details id="legacy-filters-details" class="card legacy-details" open');
     expect(optionsHtml).toContain('id="opt-auto-attach"');
     expect(optionsHtml).toContain('id="opt-auto-reload"');
     expect(optionsHtml).toContain('id="bridge-url"');
@@ -149,6 +159,7 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(optionsHtml).toContain('id="json-tools-details"');
 
     const coverageHtml = readFileSync(resolve(extRoot, 'src/coverage/coverage.html'), 'utf8');
+    expect(coverageHtml).toContain('id="open-web-console-btn"');
     expect(coverageHtml).toContain('id="spaces-list"');
     expect(coverageHtml).toContain('id="channels-tree-container"');
     expect(coverageHtml).toContain('id="inaccessible-section"');

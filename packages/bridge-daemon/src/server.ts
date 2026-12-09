@@ -942,6 +942,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
 
   const pendingV2Ingests = new Set<Promise<unknown>>();
   let v2OutboxTimer: ReturnType<typeof setInterval> | null = null;
+  let v2ExtensionStaleTimer: ReturnType<typeof setInterval> | null = null;
 
   let webhookDelivered = 0;
   let webhookFailed = 0;
@@ -2948,6 +2949,18 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         });
       }, flushInterval);
       v2OutboxTimer.unref?.();
+      const staleCheckInterval = Math.min(
+        10_000,
+        Math.max(500, Math.floor((config.extensionHeartbeatStalenessMs ?? 45_000) / 3)),
+      );
+      v2ExtensionStaleTimer = setInterval(() => {
+        const staleStatus = v2ExtensionHeartbeat.checkStaleTransition();
+        if (staleStatus) {
+          v2TopologyInspector.invalidateCache();
+          v2SseHub.broadcast('extension', staleStatus);
+        }
+      }, staleCheckInterval);
+      v2ExtensionStaleTimer.unref?.();
       try {
         await new Promise<void>((resolveListen, rejectListen) => {
           server.once('error', rejectListen);
@@ -3005,6 +3018,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           clearInterval(v2OutboxTimer);
           v2OutboxTimer = null;
         }
+        if (v2ExtensionStaleTimer) {
+          clearInterval(v2ExtensionStaleTimer);
+          v2ExtensionStaleTimer = null;
+        }
         if (v2CleAdapterImpl instanceof CleV2Adapter) {
           v2CleAdapterImpl.stopEventSubscriptions();
         }
@@ -3028,6 +3045,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       if (v2OutboxTimer) {
         clearInterval(v2OutboxTimer);
         v2OutboxTimer = null;
+      }
+      if (v2ExtensionStaleTimer) {
+        clearInterval(v2ExtensionStaleTimer);
+        v2ExtensionStaleTimer = null;
       }
       if (v2CleAdapterImpl instanceof CleV2Adapter) {
         v2CleAdapterImpl.stopEventSubscriptions();

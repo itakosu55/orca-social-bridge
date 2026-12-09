@@ -156,10 +156,17 @@ export class V2HttpRouter {
     const path = url.pathname;
 
     // 1. Handle CORS preflight without wildcard CORS
-    if (method === 'OPTIONS' && (path.startsWith('/v2/') || path === '/mcp')) {
-      res.writeHead(204, { 'cache-control': 'no-store' });
+    if (
+      method === 'OPTIONS' &&
+      (path.startsWith('/v2/') || path === '/mcp' || path === '/v1/extension/heartbeat')
+    ) {
+      res.writeHead(204, this.ctx.security.getCorsPreflightHeaders(req));
       res.end();
       return true;
+    }
+
+    for (const [k, v] of Object.entries(this.ctx.security.getExtensionCorsHeaders(req))) {
+      res.setHeader(k, v);
     }
 
     // 2. Public v2 auth endpoints (Host check already verified by caller; CSRF checked here)
@@ -257,7 +264,15 @@ export class V2HttpRouter {
         return true;
       }
       try {
+        const prev = this.ctx.extensionHeartbeat.getStatus();
         const status = this.ctx.extensionHeartbeat.recordHeartbeat(bodyRes.value);
+        if (
+          prev.stage !== status.stage ||
+          prev.connected !== status.connected ||
+          prev.lastError !== status.lastError
+        ) {
+          this.ctx.topologyInspector.invalidateCache();
+        }
         this.ctx.sseHub.broadcast('extension', status);
         sendJson(res, 200, { ok: true, status });
       } catch (err) {

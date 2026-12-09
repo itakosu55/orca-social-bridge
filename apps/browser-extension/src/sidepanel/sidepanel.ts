@@ -35,6 +35,8 @@ import {
   unwrapBridgeResponse,
   type TimelineSegment,
 } from '../shared/coverage-helpers.js';
+import type { WebConsoleView } from '../shared/console-launcher.js';
+import type { SensorHeartbeatView } from '../shared/heartbeat.js';
 import { openOptionsPageWithFallback } from './open-options.js';
 
 interface SafeBridgeSettingsView {
@@ -69,6 +71,7 @@ interface RuntimeEnvelopeResponse {
   autoAttachSuppressed?: boolean;
   bridgeStats?: BridgeDeliveryStats;
   daemonStats?: BridgeHealthStats | null;
+  sensorHeartbeat?: SensorHeartbeatView;
   capabilities?: BrowserCapabilities;
   tabs?: CandidateTab[];
   health?: { ok: boolean; status: string; detail: string; stats?: BridgeHealthStats };
@@ -134,9 +137,11 @@ const stageExtBadgeEl = document.getElementById('stage-ext-badge') as HTMLElemen
 const stageDaemonBadgeEl = document.getElementById('stage-daemon-badge') as HTMLElement;
 const stageWebhookBadgeEl = document.getElementById('stage-webhook-badge') as HTMLElement;
 const pipelineDetailEl = document.getElementById('pipeline-detail') as HTMLElement;
+const sensorHeartbeatSummaryEl = document.getElementById('sensor-heartbeat-summary') as HTMLElement;
 const pipelineCtaEl = document.getElementById('pipeline-cta') as HTMLElement;
 const pipelineCtaTextEl = document.getElementById('pipeline-cta-text') as HTMLElement;
 const pipelineOpenOptionsBtn = document.getElementById('pipeline-open-options-btn') as HTMLButtonElement;
+const openWebConsoleBtn = document.getElementById('open-web-console-btn') as HTMLButtonElement;
 
 const appCardsContainerEl = document.getElementById('app-cards-container') as HTMLElement;
 
@@ -155,6 +160,7 @@ let currentAutoAttachSettings: AutoAttachSettings = createDefaultAutoAttachSetti
 let currentAutoAttachSuppressed = false;
 let currentBridgeStats: BridgeDeliveryStats | null = null;
 let currentDaemonStats: BridgeHealthStats | null = null;
+let currentSensorHeartbeat: SensorHeartbeatView | null = null;
 let currentTabs: CandidateTab[] = [];
 let selectedTabIdValue = '';
 
@@ -210,6 +216,28 @@ async function openOptionsPage(): Promise<void> {
     const message = err instanceof Error ? err.message : String(err);
     console.warn('[OrcaSocialBridge] 設定画面のオープンで予期しないエラー:', err);
     showSidepanelError(`設定画面を開けませんでした (${message})`);
+  }
+}
+
+async function openWebConsole(view: WebConsoleView = 'topology'): Promise<void> {
+  try {
+    const res = await chrome.runtime.sendMessage<{
+      ok?: boolean;
+      error?: string;
+      authenticatedWithTicket?: boolean;
+    }>({
+      type: 'OPEN_WEB_CONSOLE',
+      view,
+    });
+    if (!res?.ok) {
+      showSidepanelError(res?.error ?? 'Web 管理コンソールを開けませんでした。');
+    } else {
+      clearSidepanelError();
+    }
+  } catch (err) {
+    showSidepanelError(
+      `Web 管理コンソールを開けませんでした (${err instanceof Error ? err.message : String(err)})`,
+    );
   }
 }
 
@@ -653,14 +681,33 @@ function renderPipelineHealth(): void {
   const settings = currentBridgeSettings;
   const stats = currentBridgeStats;
   const daemon = currentDaemonStats;
+  const hb = currentSensorHeartbeat;
 
-  // 1. 拡張機能ステージ
-  if (st?.status === 'attached') {
-    setBadge(stageExtBadgeEl, 'attached', '監視中');
+  // 1. 拡張機能ステージ（4 段階センサー状態）
+  if (hb?.stage === 'gateway_ready') {
+    setBadge(stageExtBadgeEl, 'attached', 'gateway_ready');
   } else if (st?.status === 'attaching' || st?.status === 'detaching') {
     setBadge(stageExtBadgeEl, 'busy', st.status === 'attaching' ? '接続中' : '停止中');
+  } else if (hb?.stage === 'cdp_detached') {
+    setBadge(stageExtBadgeEl, 'busy', 'cdp_detached');
+  } else if (hb?.stage === 'no_target_tab') {
+    setBadge(stageExtBadgeEl, 'idle', 'no_target_tab');
+  } else if (st?.status === 'attached') {
+    setBadge(stageExtBadgeEl, 'attached', '監視中');
   } else {
     setBadge(stageExtBadgeEl, 'idle', '待機中');
+  }
+
+  if (hb) {
+    const reachLabel = hb.daemonReachable ? 'Daemon 接続可' : 'Daemon 未接続';
+    const hbTime = hb.lastHeartbeatAt ? formatTime(hb.lastHeartbeatAt) : '未送信';
+    const reasonPart = hb.detachReason ? ` / reason=${hb.detachReason}` : '';
+    const errPart = hb.lastHeartbeatError ? ` / err=${hb.lastHeartbeatError}` : '';
+    sensorHeartbeatSummaryEl.className = hb.lastHeartbeatError ? 'info-box info-error' : 'info-box info-muted';
+    sensorHeartbeatSummaryEl.textContent = `センサー: ${hb.stage} · ${reachLabel} · HB: ${hbTime} · Tabs: ${hb.targetTabCount}${reasonPart}${errPart}`;
+  } else {
+    sensorHeartbeatSummaryEl.className = 'info-box info-muted';
+    sensorHeartbeatSummaryEl.textContent = 'センサー状態: 初期化中... (15 秒周期ハートビート)';
   }
 
   // 2. Bridge Daemon ステージ
@@ -1367,6 +1414,7 @@ function applyEnvelope(envelope: RuntimeEnvelopeResponse): void {
   }
   if (envelope.bridgeStats) currentBridgeStats = envelope.bridgeStats;
   if (envelope.daemonStats !== undefined) currentDaemonStats = envelope.daemonStats;
+  if (envelope.sensorHeartbeat) currentSensorHeartbeat = envelope.sensorHeartbeat;
   if (envelope.state) {
     currentState = envelope.state;
 
@@ -1431,6 +1479,15 @@ openOptionsBtn.addEventListener('click', () => {
 pipelineOpenOptionsBtn.addEventListener('click', () => {
   void openOptionsPage();
 });
+openWebConsoleBtn.addEventListener('click', () => {
+  void openWebConsole('topology');
+});
+for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-console-view]')) {
+  btn.addEventListener('click', () => {
+    const view = (btn.dataset.consoleView ?? 'topology') as WebConsoleView;
+    void openWebConsole(view);
+  });
+}
 tabBtnDashboard.addEventListener('click', () => setActiveTab('dashboard'));
 tabBtnCrawl.addEventListener('click', () => setActiveTab('crawl'));
 tabBtnLogs.addEventListener('click', () => setActiveTab('logs'));

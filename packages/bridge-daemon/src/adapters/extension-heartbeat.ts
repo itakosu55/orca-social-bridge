@@ -18,6 +18,13 @@ export interface ExtensionHeartbeatPayload {
   tabs: ExtensionTabHeartbeat[];
   decodeErrors: number;
   queueDepth: number;
+  targetTabCount?: number;
+  attachedTabId?: number | null;
+  lastCdpFrameAt?: string | null;
+  sentEventsCount?: number;
+  lastError?: string | null;
+  detachReason?: string | null;
+  reason?: string | null;
 }
 
 export interface ExtensionLiveStatus {
@@ -27,14 +34,23 @@ export interface ExtensionLiveStatus {
   stalenessThresholdMs: number;
   lastHeartbeatAt: string | null;
   ageMs: number | null;
+  lastHeartbeatAgeMs: number | null;
   extensionVersion: string | null;
   autoAttachEnabled: boolean | null;
   tabs: ExtensionTabHeartbeat[];
+  tabsCount: number;
+  targetTabCount: number;
+  attachedTabId: number | null;
   cdpAttachedCount: number;
   gatewayReadyCount: number;
   totalGuildCount: number;
   decodeErrors: number;
   queueDepth: number;
+  lastCdpFrameAt: string | null;
+  sentEventsCount: number;
+  lastError: string | null;
+  detachReason: string | null;
+  lastReason: string | null;
 }
 
 export interface ExtensionHeartbeatTrackerOptions {
@@ -97,6 +113,41 @@ export function parseExtensionHeartbeatPayload(raw: unknown): ExtensionHeartbeat
     typeof obj.queueDepth === 'number' && Number.isInteger(obj.queueDepth) && obj.queueDepth >= 0
       ? obj.queueDepth
       : 0;
+  const targetTabCount =
+    typeof obj.targetTabCount === 'number' && Number.isInteger(obj.targetTabCount) && obj.targetTabCount >= 0
+      ? obj.targetTabCount
+      : tabs.length;
+
+  const firstAttachedNumericTab = tabs.find((t) => t.cdpAttached && typeof t.tabId === 'number');
+  const attachedTabId =
+    typeof obj.attachedTabId === 'number' && Number.isInteger(obj.attachedTabId)
+      ? obj.attachedTabId
+      : obj.attachedTabId === null
+        ? null
+        : typeof firstAttachedNumericTab?.tabId === 'number'
+          ? firstAttachedNumericTab.tabId
+          : null;
+
+  const lastCdpFrameAt =
+    typeof obj.lastCdpFrameAt === 'string' && obj.lastCdpFrameAt.trim().length > 0
+      ? obj.lastCdpFrameAt.trim()
+      : null;
+  const sentEventsCount =
+    typeof obj.sentEventsCount === 'number' && Number.isInteger(obj.sentEventsCount) && obj.sentEventsCount >= 0
+      ? obj.sentEventsCount
+      : 0;
+  const lastError =
+    typeof obj.lastError === 'string' && obj.lastError.trim().length > 0
+      ? obj.lastError.trim().slice(0, 500)
+      : null;
+  const detachReason =
+    typeof obj.detachReason === 'string' && obj.detachReason.trim().length > 0
+      ? obj.detachReason.trim().slice(0, 120)
+      : null;
+  const reason =
+    typeof obj.reason === 'string' && obj.reason.trim().length > 0
+      ? obj.reason.trim().slice(0, 120)
+      : null;
 
   return {
     extensionVersion: obj.extensionVersion.trim(),
@@ -104,6 +155,13 @@ export function parseExtensionHeartbeatPayload(raw: unknown): ExtensionHeartbeat
     tabs,
     decodeErrors,
     queueDepth,
+    targetTabCount,
+    attachedTabId,
+    lastCdpFrameAt,
+    sentEventsCount,
+    lastError,
+    detachReason,
+    reason,
   };
 }
 
@@ -118,6 +176,7 @@ export class ExtensionHeartbeatTracker {
 
   private lastHeartbeatMs: number | null = null;
   private lastPayload: ExtensionHeartbeatPayload | null = null;
+  private staleEmitted = false;
 
   constructor(options: ExtensionHeartbeatTrackerOptions = {}) {
     this.stalenessThresholdMs = Math.max(1_000, options.stalenessThresholdMs ?? DEFAULT_EXTENSION_STALENESS_MS);
@@ -129,6 +188,7 @@ export class ExtensionHeartbeatTracker {
     const parsed = parseExtensionHeartbeatPayload(rawPayload);
     const now = this.nowMsFn();
     this.lastHeartbeatMs = now;
+    this.staleEmitted = false;
     this.lastPayload = {
       ...parsed,
       tabs: parsed.tabs.map((t) => ({ ...t })),
@@ -136,6 +196,22 @@ export class ExtensionHeartbeatTracker {
     const status = this.getStatus(now);
     this.onHeartbeat?.(status);
     return status;
+  }
+
+  /**
+   * Returns a disconnected `ExtensionLiveStatus` once when a previously connected extension
+   * becomes stale beyond `stalenessThresholdMs`, allowing SSE listeners to react promptly.
+   */
+  checkStaleTransition(nowMs = this.nowMsFn()): ExtensionLiveStatus | null {
+    if (this.lastHeartbeatMs === null || this.lastPayload === null || this.staleEmitted) {
+      return null;
+    }
+    const status = this.getStatus(nowMs);
+    if (status.stale && status.stage === 'disconnected') {
+      this.staleEmitted = true;
+      return status;
+    }
+    return null;
   }
 
   getStatus(nowMs = this.nowMsFn()): ExtensionLiveStatus {
@@ -147,14 +223,23 @@ export class ExtensionHeartbeatTracker {
         stalenessThresholdMs: this.stalenessThresholdMs,
         lastHeartbeatAt: null,
         ageMs: null,
+        lastHeartbeatAgeMs: null,
         extensionVersion: null,
         autoAttachEnabled: null,
         tabs: [],
+        tabsCount: 0,
+        targetTabCount: 0,
+        attachedTabId: null,
         cdpAttachedCount: 0,
         gatewayReadyCount: 0,
         totalGuildCount: 0,
         decodeErrors: 0,
         queueDepth: 0,
+        lastCdpFrameAt: null,
+        sentEventsCount: 0,
+        lastError: null,
+        detachReason: null,
+        lastReason: null,
       };
     }
 
@@ -183,14 +268,23 @@ export class ExtensionHeartbeatTracker {
       stalenessThresholdMs: this.stalenessThresholdMs,
       lastHeartbeatAt: new Date(this.lastHeartbeatMs).toISOString(),
       ageMs,
+      lastHeartbeatAgeMs: ageMs,
       extensionVersion: this.lastPayload.extensionVersion,
       autoAttachEnabled: this.lastPayload.autoAttachEnabled,
       tabs,
+      tabsCount: tabs.length,
+      targetTabCount: this.lastPayload.targetTabCount ?? tabs.length,
+      attachedTabId: this.lastPayload.attachedTabId ?? null,
       cdpAttachedCount,
       gatewayReadyCount,
       totalGuildCount,
       decodeErrors: this.lastPayload.decodeErrors,
       queueDepth: this.lastPayload.queueDepth,
+      lastCdpFrameAt: this.lastPayload.lastCdpFrameAt ?? null,
+      sentEventsCount: this.lastPayload.sentEventsCount ?? 0,
+      lastError: this.lastPayload.lastError ?? null,
+      detachReason: this.lastPayload.detachReason ?? null,
+      lastReason: this.lastPayload.reason ?? null,
     };
   }
 }

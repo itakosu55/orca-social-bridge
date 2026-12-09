@@ -15,13 +15,28 @@
         <p id="header-progress-summary" class="header-subtitle">ローカル SQLite に保存された履歴の取得状況</p>
       </div>
       <div class="header-actions">
-        <button id="refresh-all-btn" type="button" class="btn btn-primary">更新</button>
+        <button id="open-web-console-btn" type="button" class="btn btn-primary">管理コンソールで一元管理を開く</button>
+        <button id="refresh-all-btn" type="button" class="btn btn-secondary">更新</button>
         <button id="open-options-btn" type="button" class="btn btn-secondary">設定を開く</button>
       </div>
     </div>
   </header>
 
   <main class="page-main">
+    <section class="thin-sensor-banner card" aria-label="Thin Sensor 案内">
+      <div class="thin-sensor-banner-row">
+        <p class="section-desc">
+          この画面は Chrome タブ上で Discord 履歴を辿る <strong>Thin Sensor バックフィル補助ツール</strong> です。スマートルーティング・Webhook・統計監査は Web 管理コンソールで一元管理できます。
+        </p>
+        <div class="thin-sensor-links">
+          <button type="button" class="btn btn-secondary btn-compact" data-console-view="topology">トポロジ</button>
+          <button type="button" class="btn btn-secondary btn-compact" data-console-view="routing">ルーティング</button>
+          <button type="button" class="btn btn-secondary btn-compact" data-console-view="config">設定・認証</button>
+          <button type="button" class="btn btn-secondary btn-compact" data-console-view="metrics">統計・監査</button>
+        </div>
+      </div>
+    </section>
+
     <div id="coverage-error-banner" class="info-box info-error" role="alert" hidden></div>
 
     <!-- 全体 KPI カード -->

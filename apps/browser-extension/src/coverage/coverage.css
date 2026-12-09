@@ -565,3 +565,21 @@ body {
   font-size: 12.5px;
   color: var(--text-muted);
 }
+
+.thin-sensor-banner {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+
+.thin-sensor-banner-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.thin-sensor-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

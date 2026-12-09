@@ -52,7 +52,15 @@ declare const chrome: {
     connect(connectInfo?: { name?: string }): chrome.runtime.Port;
     sendMessage<T = unknown>(message: unknown): Promise<T>;
     getURL(path: string): string;
+    getManifest?(): { version: string; name?: string };
     openOptionsPage(): Promise<void>;
+  };
+  alarms?: {
+    create(name: string, alarmInfo: { delayInMinutes?: number; periodInMinutes?: number }): Promise<void> | void;
+    clear?(name?: string): Promise<boolean> | void;
+    onAlarm: {
+      addListener(cb: (alarm: { name: string }) => void): void;
+    };
   };
   storage: {
     local: chrome.storage.StorageArea;

@@ -726,6 +726,27 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
               {String(ext?.autoAttachEnabled ?? false)} / {ext?.decodeErrors ?? 0} / {ext?.queueDepth ?? 0}
             </span>
           </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Attached Tab / Sent Events</span>
+            <span className="font-mono tabular-nums">
+              {ext?.attachedTabId != null ? `#${ext.attachedTabId}` : 'none'} / {ext?.sentEventsCount ?? 0}
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Last CDP Frame</span>
+            <span className="font-mono tabular-nums">{formatRelativeAge(ext?.lastCdpFrameAt, nowMs)}</span>
+          </div>
+          {ext?.detachReason && (
+            <div className="flex items-center justify-between">
+              <span className="text-muted-foreground">Detach Reason</span>
+              <span className="font-mono">{ext.detachReason}</span>
+            </div>
+          )}
+          {ext?.lastError && (
+            <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-red-600 dark:text-red-300">
+              {ext.lastError}
+            </div>
+          )}
           <div className="space-y-1.5 pt-2 border-t border-border">
             <div className="font-semibold">Attached Tabs ({ext?.tabs.length ?? 0})</div>
             {(ext?.tabs.length ?? 0) === 0 ? (

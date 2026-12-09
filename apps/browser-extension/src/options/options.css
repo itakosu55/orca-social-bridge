@@ -747,3 +747,49 @@ body {
   color: var(--text-muted);
   font-size: 12px;
 }
+
+.thin-sensor-hero {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.console-shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+@media (max-width: 800px) {
+  .console-shortcuts-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.sensor-controls-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.sensor-controls-row .select-input {
+  flex: 1 1 260px;
+}
+
+.legacy-details {
+  opacity: 0.92;
+}
+
+.legacy-notice-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.legacy-inner-section {
+  margin-top: 12px;
+}
