@@ -15,8 +15,11 @@ import {
   Activity,
   AlertTriangle,
   Bot,
+  ChevronRight,
   Cpu,
   Database,
+  LayoutGrid,
+  Network,
   Play,
   RefreshCw,
   Send,
@@ -43,6 +46,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { useToast } from '@/components/ui/toast';
+import { useIsMobile } from '@/lib/use-mobile';
 import {
   cn,
   formatBytes,
@@ -56,6 +60,8 @@ export type ConsoleTabId = 'topology' | 'routing' | 'config' | 'metrics';
 interface TopologyScreenProps {
   onNavigateTab: (tab: ConsoleTabId) => void;
 }
+
+type TopologyViewMode = 'cards' | 'graph';
 
 type DetailSelection =
   | { kind: 'discord' }
@@ -78,20 +84,29 @@ interface FlowCardNodeData extends Record<string, unknown> {
   onSelect: (sel: DetailSelection) => void;
 }
 
-function FlowCardNode({ data }: NodeProps<Node<FlowCardNodeData>>) {
+interface TopologyCardSection {
+  id: string;
+  title: string;
+  items: Array<{ id: string; data: FlowCardNodeData }>;
+}
+
+function NodeIcon({ kind, className }: { kind: FlowCardNodeData['iconKind']; className?: string }) {
   const Icon =
-    data.iconKind === 'router'
+    kind === 'router'
       ? Cpu
-      : data.iconKind === 'bot'
+      : kind === 'bot'
         ? Bot
-        : data.iconKind === 'mcp'
+        : kind === 'mcp'
           ? Server
-          : data.iconKind === 'db'
+          : kind === 'db'
             ? Database
-            : data.iconKind === 'skill'
+            : kind === 'skill'
               ? Wrench
               : Activity;
+  return <Icon className={cn('h-3.5 w-3.5 text-primary shrink-0', className)} />;
+}
 
+function FlowCardNode({ data }: NodeProps<Node<FlowCardNodeData>>) {
   return (
     <div
       role="button"
@@ -112,7 +127,7 @@ function FlowCardNode({ data }: NodeProps<Node<FlowCardNodeData>>) {
       <Handle type="source" position={Position.Right} className="!h-2 !w-2 !bg-border" />
       <div className="flex items-start justify-between gap-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
-          <Icon className="h-3.5 w-3.5 text-primary shrink-0" />
+          <NodeIcon kind={data.iconKind} />
           <span className="truncate text-xs font-semibold">{data.title}</span>
         </div>
         <Badge variant={data.badgeVariant} className="shrink-0">
@@ -198,8 +213,15 @@ function handlingBadgeVariant(status: string): 'ok' | 'warn' | 'info' | 'default
 export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
   const [selected, setSelected] = React.useState<DetailSelection | null>(null);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [viewMode, setViewMode] = React.useState<TopologyViewMode>(() => {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(max-width: 767px)').matches ? 'cards' : 'graph';
+    }
+    return 'graph';
+  });
 
   React.useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 5_000);
@@ -320,11 +342,12 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
 
   const topology = topologyQuery.data;
   const pollers = topology?.pollers ?? [];
-  const pollerMap = new Map(pollers.map((p) => [p.source, p]));
+  const pollerMap = React.useMemo(() => new Map(pollers.map((p) => [p.source, p])), [pollers]);
   const webhooks = webhooksQuery.data?.webhooks ?? [];
-  const webhookByBot = new Map(webhooks.map((w) => [w.botId, w]));
-  const mcpByBot = new Map<string, McpClientTelemetryRecord>(
-    (topology?.mcpClients ?? []).map((c) => [c.botId, c]),
+  const webhookByBot = React.useMemo(() => new Map(webhooks.map((w) => [w.botId, w])), [webhooks]);
+  const mcpByBot = React.useMemo(
+    () => new Map<string, McpClientTelemetryRecord>((topology?.mcpClients ?? []).map((c) => [c.botId, c])),
+    [topology?.mcpClients],
   );
 
   const batches = outboxQuery.data?.batches ?? [];
@@ -403,17 +426,30 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     return [...set].sort();
   }, [topology, webhooks]);
 
-  const { flowNodes, flowEdges } = React.useMemo(() => {
+  const { flowNodes, flowEdges, cardSections } = React.useMemo(() => {
     const nodes: Node<FlowCardNodeData>[] = [];
     const edges: Edge[] = [];
+    const sourceItems: Array<{ id: string; data: FlowCardNodeData }> = [];
+    const daemonItems: Array<{ id: string; data: FlowCardNodeData }> = [];
+    const botItems: Array<{ id: string; data: FlowCardNodeData }> = [];
+    const mcpSkillItems: Array<{ id: string; data: FlowCardNodeData }> = [];
+
+    const addNode = (
+      id: string,
+      position: { x: number; y: number },
+      data: FlowCardNodeData,
+      bucket: Array<{ id: string; data: FlowCardNodeData }>,
+    ) => {
+      nodes.push({ id, type: 'flowCard', position, data });
+      bucket.push({ id, data });
+    };
 
     const ext = topology?.extension;
     const extBadge = extensionStageBadge(ext?.stage);
-    nodes.push({
-      id: 'source:discord',
-      type: 'flowCard',
-      position: { x: 20, y: 20 },
-      data: {
+    addNode(
+      'source:discord',
+      { x: 20, y: 20 },
+      {
         title: 'Discord → Chrome Extension',
         subtitle: ext?.extensionVersion ? `v${ext.extensionVersion}` : 'CDP Push',
         badgeText: extBadge.label,
@@ -426,7 +462,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         selection: { kind: 'discord' },
         onSelect: setSelected,
       },
-    });
+      sourceItems,
+    );
     edges.push({
       id: 'e-discord-router',
       source: 'source:discord',
@@ -437,11 +474,10 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     });
 
     const gchat = pollerMap.get('google_chat');
-    nodes.push({
-      id: 'source:google_chat',
-      type: 'flowCard',
-      position: { x: 20, y: 150 },
-      data: {
+    addNode(
+      'source:google_chat',
+      { x: 20, y: 150 },
+      {
         title: 'Google Chat Poller',
         subtitle: gchat ? `${Math.round(gchat.intervalMs / 1000)}s interval` : 'poll',
         badgeText: gchat?.running ? 'polling' : gchat?.enabled ? gchat.authStatus : 'disabled',
@@ -459,7 +495,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         selection: { kind: 'poller', source: 'google_chat' },
         onSelect: setSelected,
       },
-    });
+      sourceItems,
+    );
     edges.push({
       id: 'e-gchat-router',
       source: 'source:google_chat',
@@ -469,11 +506,10 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     });
 
     const gmail = pollerMap.get('gmail');
-    nodes.push({
-      id: 'source:gmail',
-      type: 'flowCard',
-      position: { x: 20, y: 280 },
-      data: {
+    addNode(
+      'source:gmail',
+      { x: 20, y: 280 },
+      {
         title: 'Gmail Poller',
         subtitle: gmail ? `${Math.round(gmail.intervalMs / 1000)}s interval` : 'poll',
         badgeText: gmail?.running ? 'polling' : gmail?.enabled ? gmail.authStatus : 'disabled',
@@ -491,7 +527,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         selection: { kind: 'poller', source: 'gmail' },
         onSelect: setSelected,
       },
-    });
+      sourceItems,
+    );
     edges.push({
       id: 'e-gmail-router',
       source: 'source:gmail',
@@ -509,11 +546,10 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     });
 
     const mfaBadge = cleMfaBadge(clePoller);
-    nodes.push({
-      id: 'source:cle',
-      type: 'flowCard',
-      position: { x: 20, y: 420 },
-      data: {
+    addNode(
+      'source:cle',
+      { x: 20, y: 420 },
+      {
         title: 'CLE (LMS)',
         subtitle: `Daily ${String(clePoller?.healthDetail?.dailySyncTimeJst ?? '03:45')} JST`,
         badgeText: mfaBadge.label,
@@ -526,7 +562,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         selection: { kind: 'poller', source: 'cle' },
         onSelect: setSelected,
       },
-    });
+      sourceItems,
+    );
     edges.push({
       id: 'e-cle-router',
       source: 'source:cle',
@@ -538,11 +575,10 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     // Column 2: Daemon Core & Smart Router + Daemon /mcp
     const routerNode = topology?.nodes.find((n) => n.id === 'router:smart');
     const rulesCount = typeof routerNode?.meta?.rulesCount === 'number' ? routerNode.meta.rulesCount : 0;
-    nodes.push({
-      id: 'router:smart',
-      type: 'flowCard',
-      position: { x: 330, y: 130 },
-      data: {
+    addNode(
+      'router:smart',
+      { x: 330, y: 130 },
+      {
         title: 'Smart Router & Outbox',
         subtitle: `bridge-daemon · ${rulesCount} rules`,
         badgeText: storageQuery.data?.stats.ftsEnabled ? 'FTS5 Active' : 'Active',
@@ -555,13 +591,13 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         selection: { kind: 'router' },
         onSelect: setSelected,
       },
-    });
+      daemonItems,
+    );
 
-    nodes.push({
-      id: 'daemon:mcp',
-      type: 'flowCard',
-      position: { x: 330, y: 310 },
-      data: {
+    addNode(
+      'daemon:mcp',
+      { x: 330, y: 310 },
+      {
         title: 'Daemon /mcp & SQLite',
         subtitle: 'Orca-managed MCP Host',
         badgeText: `${topology?.mcpClients.length ?? 0} clients`,
@@ -574,7 +610,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         selection: { kind: 'daemon_mcp' },
         onSelect: setSelected,
       },
-    });
+      daemonItems,
+    );
 
     // Column 3: Webhooks & Orca Bots
     const botList = botIds.length > 0 ? botIds : ['inbox-router'];
@@ -586,11 +623,10 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       const orcaBot = topology?.orca.bots.find((b) => b.name === botId);
       const y = 30 + idx * 140;
 
-      nodes.push({
-        id: `bot:${botId}`,
-        type: 'flowCard',
-        position: { x: 640, y },
-        data: {
+      addNode(
+        `bot:${botId}`,
+        { x: 640, y },
+        {
           title: botId,
           subtitle: orcaBot ? `Orca Bot (${orcaBot.status ?? 'active'})` : 'Webhook Target',
           badgeText: configured ? 'Signed WH' : wh?.urlConfigured ? 'No whsec_' : 'Unconfigured',
@@ -608,7 +644,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
           selection: { kind: 'bot', botId },
           onSelect: setSelected,
         },
-      });
+        botItems,
+      );
 
       edges.push({
         id: `e-router-bot-${botId}`,
@@ -634,11 +671,10 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     const directServers = topology?.agent.mcpServers ?? [];
     directServers.forEach((srv, idx) => {
       const y = 30 + idx * 120;
-      nodes.push({
-        id: `direct-mcp:${srv.name}`,
-        type: 'flowCard',
-        position: { x: 940, y },
-        data: {
+      addNode(
+        `direct-mcp:${srv.name}`,
+        { x: 940, y },
+        {
           title: `Direct MCP: ${srv.name}`,
           subtitle: srv.urlDisplay ?? srv.command ?? srv.transport,
           badgeText: srv.disabled ? 'disabled' : srv.transport,
@@ -651,7 +687,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
           selection: { kind: 'direct_mcp', name: srv.name },
           onSelect: setSelected,
         },
-      });
+        mcpSkillItems,
+      );
       if (botList[0]) {
         edges.push({
           id: `e-agent-direct-${srv.name}`,
@@ -665,11 +702,10 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     });
 
     const skillsCount = topology?.agent.skills.length ?? 0;
-    nodes.push({
-      id: 'agent:skills',
-      type: 'flowCard',
-      position: { x: 940, y: 30 + directServers.length * 120 + 20 },
-      data: {
+    addNode(
+      'agent:skills',
+      { x: 940, y: 30 + directServers.length * 120 + 20 },
+      {
         title: 'Built-in CLI & Skills',
         subtitle: 'AI Agent Plugins',
         badgeText: `${skillsCount} skills`,
@@ -686,9 +722,17 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         selection: { kind: 'skills' },
         onSelect: setSelected,
       },
-    });
+      mcpSkillItems,
+    );
 
-    return { flowNodes: nodes, flowEdges: edges };
+    const sections: TopologyCardSection[] = [
+      { id: 'sources', title: '入力ソース (Sources)', items: sourceItems },
+      { id: 'daemon', title: 'Bridge Daemon', items: daemonItems },
+      { id: 'bots', title: 'Orca Bots & Webhooks', items: botItems },
+      { id: 'mcp', title: 'MCP クライアント & スキル', items: mcpSkillItems },
+    ];
+
+    return { flowNodes: nodes, flowEdges: edges, cardSections: sections };
   }, [
     topology,
     pollerMap,
@@ -712,38 +756,38 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       const ext = topo?.extension;
       return (
         <div className="space-y-3 text-xs">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Heartbeat Stage</span>
             <Badge variant={extensionStageBadge(ext?.stage).variant}>{ext?.stage ?? 'disconnected'}</Badge>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Last Heartbeat</span>
             <span className="font-mono tabular-nums">{formatRelativeAge(ext?.lastHeartbeatAt, nowMs)}</span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Auto-Attach / Decode Errors / Queue</span>
             <span className="font-mono tabular-nums">
               {String(ext?.autoAttachEnabled ?? false)} / {ext?.decodeErrors ?? 0} / {ext?.queueDepth ?? 0}
             </span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Attached Tab / Sent Events</span>
             <span className="font-mono tabular-nums">
               {ext?.attachedTabId != null ? `#${ext.attachedTabId}` : 'none'} / {ext?.sentEventsCount ?? 0}
             </span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Last CDP Frame</span>
             <span className="font-mono tabular-nums">{formatRelativeAge(ext?.lastCdpFrameAt, nowMs)}</span>
           </div>
           {ext?.detachReason && (
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-muted-foreground">Detach Reason</span>
-              <span className="font-mono">{ext.detachReason}</span>
+              <span className="font-mono break-all">{ext.detachReason}</span>
             </div>
           )}
           {ext?.lastError && (
-            <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-red-600 dark:text-red-300">
+            <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-red-600 dark:text-red-300 break-words">
               {ext.lastError}
             </div>
           )}
@@ -778,28 +822,28 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       const mfa = isCle ? cleMfaBadge(poller) : null;
       return (
         <div className="space-y-3 text-xs">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Auth / Health</span>
             <Badge variant={isCle && mfa ? mfa.variant : poller?.enabled ? 'ok' : 'default'}>
               {isCle && mfa ? mfa.label : poller?.authStatus ?? 'unknown'}
             </Badge>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Polling Interval</span>
             <span className="font-mono tabular-nums">{formatDurationMs(poller?.intervalMs)}</span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Last Poll / Latency</span>
             <span className="font-mono tabular-nums">
               {formatRelativeAge(poller?.lastPolledAt, nowMs)} ({formatDurationMs(poller?.lastLatencyMs)})
             </span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Consecutive Failures</span>
             <span className="font-mono tabular-nums">{poller?.consecutiveFailures ?? 0}</span>
           </div>
           {poller?.lastError && (
-            <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-red-600 dark:text-red-300">
+            <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-red-600 dark:text-red-300 break-words">
               {poller.lastError}
             </div>
           )}
@@ -827,20 +871,20 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       const toolsInfo = topo?.orca.toolsByBot[sel.botId];
       return (
         <div className="space-y-3 text-xs">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Webhook Vault</span>
             <Badge variant={wh?.urlConfigured && wh?.secretConfigured ? 'ok' : 'warn'}>
               {wh?.urlConfigured ? (wh.secretConfigured ? 'Configured + Signed' : 'Missing whsec_') : 'Not Configured'}
             </Badge>
           </div>
           {wh?.maskedUrl && (
-            <div className="font-mono text-[11px] bg-muted rounded px-2 py-1">{wh.maskedUrl}</div>
+            <div className="font-mono text-[11px] bg-muted rounded px-2 py-1 break-all">{wh.maskedUrl}</div>
           )}
           {botWarnings.length > 0 && (
             <div className="space-y-1">
               <div className="font-semibold text-amber-600 dark:text-amber-300">Drift Warnings</div>
               {botWarnings.map((w, i) => (
-                <div key={i} className="rounded border border-amber-500/40 bg-amber-500/10 p-2">
+                <div key={i} className="rounded border border-amber-500/40 bg-amber-500/10 p-2 break-words">
                   {w.message}
                 </div>
               ))}
@@ -852,9 +896,9 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
                 Daemon /mcp Telemetry ({client.totalCalls} calls · avg {client.avgLatencyMs}ms)
               </div>
               {Object.entries(client.tools).map(([toolName, stat]) => (
-                <div key={toolName} className="flex justify-between font-mono text-[11px] bg-muted/60 rounded px-2 py-1">
-                  <span>{toolName}</span>
-                  <span className="tabular-nums">
+                <div key={toolName} className="flex justify-between gap-2 font-mono text-[11px] bg-muted/60 rounded px-2 py-1">
+                  <span className="truncate">{toolName}</span>
+                  <span className="tabular-nums shrink-0">
                     {stat.calls} calls / {stat.errors} err
                   </span>
                 </div>
@@ -864,7 +908,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
           {toolsInfo && (
             <div className="space-y-1 pt-2 border-t border-border">
               <div className="font-semibold">Orca Bot Tools</div>
-              <div className="text-muted-foreground">
+              <div className="text-muted-foreground break-words">
                 Own: {toolsInfo.own.join(', ') || '—'} · Inherited: {toolsInfo.inherited.join(', ') || '—'}
               </div>
             </div>
@@ -904,7 +948,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
                   {c.totalCalls} calls · {c.avgLatencyMs}ms
                 </span>
               </div>
-              <div className="text-[11px] text-muted-foreground font-mono">Last: {c.lastMethod}</div>
+              <div className="text-[11px] text-muted-foreground font-mono break-all">Last: {c.lastMethod}</div>
             </div>
           ))}
         </div>
@@ -941,7 +985,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
                 <div className="font-semibold">
                   {s.name} <span className="font-mono text-[11px] text-muted-foreground">({s.plugin})</span>
                 </div>
-                {s.description && <div className="text-[11px] text-muted-foreground mt-0.5">{s.description}</div>}
+                {s.description && <div className="text-[11px] text-muted-foreground mt-0.5 break-words">{s.description}</div>}
               </div>
             ))
           )}
@@ -961,7 +1005,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
           <span className="text-muted-foreground">Dead Letter (DLQ)</span>
           <span className="font-mono tabular-nums">{outboxCounts.dead_letter}</span>
         </div>
-        <div className="flex gap-2 pt-2">
+        <div className="flex flex-wrap gap-2 pt-2">
           <Button size="sm" onClick={() => onNavigateTab('routing')}>
             スマートルーティング編集へ
           </Button>
@@ -974,15 +1018,15 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 sm:space-y-4 min-w-0">
       {/* KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
         <Card>
-          <CardHeader className="pb-1">
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
             <CardTitle className="text-xs font-medium text-muted-foreground">24h 受信イベント総数</CardTitle>
           </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold tabular-nums font-mono">{ingestedTotal.toLocaleString()}</div>
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold tabular-nums font-mono">{ingestedTotal.toLocaleString()}</div>
             <div className="mt-1 text-[11px] text-muted-foreground truncate tabular-nums">
               {Object.entries(ingestedBySource)
                 .map(([k, v]) => `${k}: ${v}`)
@@ -992,39 +1036,40 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         </Card>
 
         <Card>
-          <CardHeader className="pb-1">
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
             <CardTitle className="text-xs font-medium text-muted-foreground">24h Webhook 配送</CardTitle>
           </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold tabular-nums font-mono">
-              {deliveredTotal} <span className="text-sm font-normal text-muted-foreground">/ {deliveredTotal + failedTotal}</span>
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold tabular-nums font-mono">
+              {deliveredTotal}{' '}
+              <span className="text-xs sm:text-sm font-normal text-muted-foreground">/ {deliveredTotal + failedTotal}</span>
             </div>
-            <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              平均レイテンシ: {avgDeliveryMs !== null ? `${avgDeliveryMs}ms` : '—'} · 失敗 {failedTotal}
+            <div className="mt-1 text-[11px] text-muted-foreground truncate tabular-nums">
+              平均: {avgDeliveryMs !== null ? `${avgDeliveryMs}ms` : '—'} · 失敗 {failedTotal}
             </div>
           </CardContent>
         </Card>
 
         <Card>
-          <CardHeader className="pb-1">
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
             <CardTitle className="text-xs font-medium text-muted-foreground">デバウンス待機 (Outbox)</CardTitle>
           </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold tabular-nums font-mono">{outboxCounts.pending} 件</div>
-            <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              最短発火: {shortestDueMs !== null ? formatDurationMs(shortestDueMs) : '—'} · DLQ {outboxCounts.dead_letter} 件
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold tabular-nums font-mono">{outboxCounts.pending} 件</div>
+            <div className="mt-1 text-[11px] text-muted-foreground truncate tabular-nums">
+              最短: {shortestDueMs !== null ? formatDurationMs(shortestDueMs) : '—'} · DLQ {outboxCounts.dead_letter}
             </div>
           </CardContent>
         </Card>
 
         <Card>
-          <CardHeader className="pb-1">
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
             <CardTitle className="text-xs font-medium text-muted-foreground">24h Daemon /mcp</CardTitle>
           </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold tabular-nums font-mono">{mcpCallsTotal} calls</div>
-            <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-              平均 {avgMcpMs !== null ? `${avgMcpMs}ms` : '—'} · SQLite {formatBytes(storageQuery.data?.stats.dbSizeBytes ?? 0)}
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold tabular-nums font-mono">{mcpCallsTotal} calls</div>
+            <div className="mt-1 text-[11px] text-muted-foreground truncate tabular-nums">
+              平均 {avgMcpMs !== null ? `${avgMcpMs}ms` : '—'} · DB {formatBytes(storageQuery.data?.stats.dbSizeBytes ?? 0)}
             </div>
           </CardContent>
         </Card>
@@ -1034,11 +1079,15 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       {(topology?.warnings.length ?? 0) > 0 && (
         <Card className="border-amber-500/40 bg-amber-500/5">
           <CardContent className="py-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
               <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
               <span className="font-semibold">Configuration / Drift Diagnostics:</span>
               {topology!.warnings.slice(0, 3).map((w, idx) => (
-                <Badge key={idx} variant={w.severity === 'error' ? 'err' : w.severity === 'warning' ? 'warn' : 'info'}>
+                <Badge
+                  key={idx}
+                  variant={w.severity === 'error' ? 'err' : w.severity === 'warning' ? 'warn' : 'info'}
+                  className="max-w-full whitespace-normal text-left"
+                >
                   {w.message}
                 </Badge>
               ))}
@@ -1056,16 +1105,55 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         </Card>
       )}
 
-      {/* Interactive End-to-End Topology Graph */}
+      {/* Interactive End-to-End Topology (Card List / Graph Toggle) */}
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
-          <div>
-            <CardTitle>End-to-End Topology Map (Sources → Smart Router → Orca Bots → MCP)</CardTitle>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2">
+          <div className="min-w-0">
+            <CardTitle>End-to-End Topology (Sources → Smart Router → Orca Bots → MCP)</CardTitle>
             <p className="text-xs text-muted-foreground mt-1">
-              ノードをクリックすると右側の詳細ドロワーに診断・即時アクションを表示します。
+              {viewMode === 'cards'
+                ? 'カードをタップすると下部ドロワーに診断・即時アクションを表示します。'
+                : 'ノードをクリックすると詳細ドロワーに診断・即時アクションを表示します。'}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div
+              role="group"
+              aria-label="トポロジ表示モード"
+              className="inline-flex rounded-md border border-border bg-muted/50 p-0.5"
+            >
+              <button
+                type="button"
+                data-testid="topology-mode-cards"
+                aria-pressed={viewMode === 'cards'}
+                onClick={() => setViewMode('cards')}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 md:py-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap',
+                  viewMode === 'cards'
+                    ? 'bg-primary text-primary-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                カード一覧
+              </button>
+              <button
+                type="button"
+                data-testid="topology-mode-graph"
+                aria-pressed={viewMode === 'graph'}
+                onClick={() => setViewMode('graph')}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded px-2.5 py-1.5 md:py-1 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap',
+                  viewMode === 'graph'
+                    ? 'bg-primary text-primary-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <Network className="h-3.5 w-3.5" />
+                グラフ表示
+              </button>
+            </div>
+
             <Button
               size="sm"
               variant="outline"
@@ -1073,28 +1161,87 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
               disabled={refreshMutation.isPending}
             >
               <RefreshCw className={cn('h-3 w-3', refreshMutation.isPending && 'animate-spin')} />
-              Inspector 更新
+              <span className="hidden sm:inline">Inspector 更新</span>
+              <span className="sm:hidden">更新</span>
             </Button>
           </div>
         </CardHeader>
-        <CardContent>
-          <div className="h-[540px] w-full rounded-md border border-border bg-muted/20 overflow-hidden">
-            <ReactFlow
-              nodes={flowNodes}
-              edges={flowEdges}
-              nodeTypes={NODE_TYPES}
-              fitView
-              nodesDraggable={false}
-              nodesConnectable={false}
-              elementsSelectable={true}
+        <CardContent className="space-y-3">
+          {viewMode === 'cards' ? (
+            <div data-testid="topology-card-list" className="space-y-4">
+              {cardSections.map((section) => (
+                <div key={section.id} className="space-y-2">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    {section.title}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {section.items.map(({ id, data }) => (
+                      <button
+                        key={id}
+                        type="button"
+                        data-testid={`topology-card-${id}`}
+                        onClick={() => data.onSelect(data.selection)}
+                        className={cn(
+                          'w-full rounded-lg border bg-card p-3 text-left shadow-xs transition-colors hover:border-primary active:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer',
+                          data.driftCount && data.driftCount > 0 ? 'border-amber-500/60' : 'border-border',
+                        )}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <NodeIcon kind={data.iconKind} />
+                            <span className="truncate text-xs font-semibold">{data.title}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <Badge variant={data.badgeVariant}>{data.badgeText}</Badge>
+                            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                          </div>
+                        </div>
+                        {data.subtitle && (
+                          <div className="mt-1 truncate text-[11px] text-muted-foreground font-mono">
+                            {data.subtitle}
+                          </div>
+                        )}
+                        <div className="mt-2 space-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+                          {data.metaLines.map((line, i) => (
+                            <div key={i} className="break-words">
+                              {line}
+                            </div>
+                          ))}
+                        </div>
+                        {data.driftCount !== undefined && data.driftCount > 0 && (
+                          <div className="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-amber-600 dark:text-amber-300">
+                            <AlertTriangle className="h-3 w-3 shrink-0" />
+                            <span>{data.driftCount} config drift warning(s)</span>
+                          </div>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div
+              data-testid="topology-graph-view"
+              className="h-[58dvh] min-h-[360px] md:h-[540px] w-full rounded-md border border-border bg-muted/20 overflow-hidden"
             >
-              <Background gap={18} size={1} />
-              <Controls showInteractive={false} />
-            </ReactFlow>
-          </div>
+              <ReactFlow
+                nodes={flowNodes}
+                edges={flowEdges}
+                nodeTypes={NODE_TYPES}
+                fitView
+                nodesDraggable={false}
+                nodesConnectable={false}
+                elementsSelectable={true}
+              >
+                <Background gap={18} size={1} />
+                <Controls showInteractive={false} />
+              </ReactFlow>
+            </div>
+          )}
 
           {/* Quick-access poller action strip */}
-          <div className="mt-3 flex flex-wrap items-center gap-2">
+          <div className="pt-1 flex flex-wrap items-center gap-2">
             <span className="text-[11px] font-semibold text-muted-foreground">Quick Pollers:</span>
             {pollers.map((p) => (
               <Button
@@ -1115,7 +1262,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       {/* Pending Outbox / Debounce Queue */}
       <Card>
         <CardHeader className="flex flex-row items-center justify-between gap-2">
-          <div>
+          <div className="min-w-0">
             <CardTitle>Pending Outbox / Debounce Windows ({pendingBatches.length})</CardTitle>
             <p className="text-xs text-muted-foreground mt-1">
               デバウンス待機中の会話をリアルタイム表示します。1クリックで即時配送（Flush）または破棄（Cancel）できます。
@@ -1126,6 +1273,64 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
           {pendingBatches.length === 0 ? (
             <div className="rounded-md border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
               現在デバウンス待機中の Outbox バッチはありません。
+            </div>
+          ) : isMobile ? (
+            <div className="space-y-2.5">
+              {pendingBatches.map((batch: OutboxBatchRecord) => {
+                const dueMs = Math.max(0, Date.parse(batch.dueAt) - nowMs);
+                const maxMs = batch.maxWaitAt
+                  ? Math.max(0, Date.parse(batch.maxWaitAt) - nowMs)
+                  : null;
+                return (
+                  <div
+                    key={batch.batchId}
+                    className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-mono font-semibold text-primary shrink-0">
+                          [{batch.source}]
+                        </span>
+                        <span className="font-semibold truncate">{batch.targetBotId}</span>
+                      </div>
+                      <Badge variant={handlingBadgeVariant(batch.handlingStatus)} className="shrink-0">
+                        {batch.handlingStatus}
+                      </Badge>
+                    </div>
+                    <div className="font-mono text-xs break-all text-foreground">
+                      {batch.conversationKey}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+                      <span>Msgs: {batch.windowState.envelopes.length}</span>
+                      <span className="font-mono">
+                        Due: {formatDurationMs(dueMs)}
+                        {maxMs !== null && ` / max ${formatDurationMs(maxMs)}`}
+                      </span>
+                    </div>
+                    <div className="flex gap-2 pt-1">
+                      <Button
+                        size="default"
+                        className="flex-1 min-h-11"
+                        onClick={() => flushMutation.mutate(batch.batchId)}
+                        disabled={flushMutation.isPending}
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        即時配送
+                      </Button>
+                      <Button
+                        size="default"
+                        variant="outline"
+                        className="flex-1 min-h-11"
+                        onClick={() => cancelMutation.mutate(batch.batchId)}
+                        disabled={cancelMutation.isPending}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        破棄
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -1199,9 +1404,9 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         </CardContent>
       </Card>
 
-      {/* Interactive Node Detail Sheet */}
+      {/* Interactive Node Detail Sheet (Bottom sheet on mobile, right drawer on desktop) */}
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
-        <SheetContent>
+        <SheetContent side="responsive" data-testid="topology-detail-sheet">
           <SheetHeader>
             <SheetTitle>
               {selected?.kind === 'discord' && 'Discord → Chrome Extension (CDP)'}

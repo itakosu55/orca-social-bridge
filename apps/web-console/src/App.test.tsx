@@ -671,4 +671,37 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
       expect(screen.getByTestId('sse-status-badge')).toHaveTextContent('SSE: Live');
     });
   });
+
+  it('defaults Topology to Card List View on mobile viewports, opens detail sheet on tap, and navigates via bottom nav', async () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('max-width: 767px'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    const state: MockControlPlaneState = { authenticated: true, calls: [] };
+    vi.stubGlobal('fetch', createFetchMock(state));
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topology-card-list')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('topology-graph-view')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('topology-card-source:discord'));
+    await waitFor(() => {
+      expect(screen.getByTestId('topology-detail-sheet')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close drawer' }));
+    fireEvent.click(screen.getByTestId('mobile-nav-metrics'));
+    await waitFor(() => {
+      expect(screen.getByTestId('mobile-audit-cards')).toBeInTheDocument();
+    });
+  });
 });

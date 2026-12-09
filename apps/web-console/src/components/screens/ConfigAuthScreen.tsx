@@ -34,6 +34,7 @@ import { Input, Textarea } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { useToast } from '@/components/ui/toast';
+import { useIsMobile } from '@/lib/use-mobile';
 import { formatBytes, formatDateTimeLocal } from '@/lib/utils';
 
 const RuntimeConfigSchema = z.object({
@@ -56,6 +57,7 @@ type RuntimeConfigFormValues = z.infer<typeof RuntimeConfigSchema>;
 export function ConfigAuthScreen() {
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
 
   const configQuery = useQuery({
     queryKey: ['config'],
@@ -456,18 +458,18 @@ export function ConfigAuthScreen() {
                   </NativeSelect>
                 </label>
 
-                <label className="inline-flex items-center gap-2 pt-4">
+                <label className="inline-flex items-center gap-2 pt-2 sm:pt-4 min-h-9 sm:min-h-0">
                   <input type="checkbox" {...form.register('deliverHandled')} />
                   <span>2-Mode (deliverHandled)</span>
                 </label>
 
-                <label className="inline-flex items-center gap-2 pt-4">
+                <label className="inline-flex items-center gap-2 pt-2 sm:pt-4 min-h-9 sm:min-h-0">
                   <input type="checkbox" {...form.register('includeRoleMentions')} />
                   <span>Include Role Mentions</span>
                 </label>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2 pt-2 border-t border-border">
                 <Button type="submit" size="sm" disabled={saveConfigMutation.isPending}>
                   <Save className="h-3.5 w-3.5" />
                   設定を保存
@@ -512,18 +514,18 @@ export function ConfigAuthScreen() {
                 const reauth = info?.reauth;
                 return (
                   <div key={svc} className="rounded-md border border-border p-2.5 space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="min-w-0">
                         <span className="font-semibold">
                           {svc === 'google_chat' ? 'Google Chat OAuth' : 'Gmail OAuth'}
                         </span>
                         {info?.ownerEmail && (
-                          <span className="ml-2 font-mono text-[11px] text-muted-foreground">
+                          <span className="ml-2 font-mono text-[11px] text-muted-foreground break-all">
                             ({info.ownerEmail})
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <Badge variant={info?.tokenConfigured ? 'ok' : 'warn'}>
                           {info?.tokenConfigured ? 'Token Valid' : 'Token Missing'}
                         </Badge>
@@ -569,16 +571,16 @@ export function ConfigAuthScreen() {
 
               {/* CLE 30-Day MFA Re-auth */}
               <div className="rounded-md border border-border p-2.5 space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0">
                     <span className="font-semibold">CLE (LMS) 30日 MFA セッション</span>
                     {providers?.cle.lastReauthAt && (
-                      <span className="ml-2 text-[11px] text-muted-foreground">
+                      <span className="block sm:inline sm:ml-2 text-[11px] text-muted-foreground">
                         最終認証: {formatDateTimeLocal(providers.cle.lastReauthAt)}
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Badge
                       variant={
                         providers?.cle.authState === 'ok'
@@ -627,7 +629,7 @@ export function ConfigAuthScreen() {
                 シークレット登録 / ローテーション (Write-Only)
               </div>
               <form
-                className="flex flex-wrap items-center gap-2"
+                className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2"
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (!secretKeyInput.trim() || !secretValInput) return;
@@ -639,7 +641,7 @@ export function ConfigAuthScreen() {
               >
                 <Input
                   aria-label="Secret key"
-                  className="w-48 font-mono"
+                  className="w-full sm:w-48 font-mono"
                   placeholder="bridge.token"
                   value={secretKeyInput}
                   onChange={(e) => setSecretKeyInput(e.target.value)}
@@ -647,12 +649,12 @@ export function ConfigAuthScreen() {
                 <Input
                   aria-label="Secret value"
                   type="password"
-                  className="flex-1 min-w-[160px]"
+                  className="w-full sm:flex-1 sm:min-w-[160px]"
                   placeholder="New secret value (write-only)"
                   value={secretValInput}
                   onChange={(e) => setSecretValInput(e.target.value)}
                 />
-                <Button type="submit" size="sm" disabled={updateSecretMutation.isPending}>
+                <Button type="submit" size="sm" className="w-full sm:w-auto" disabled={updateSecretMutation.isPending}>
                   Vault に保存
                 </Button>
               </form>
@@ -688,13 +690,13 @@ export function ConfigAuthScreen() {
 
       {/* Storage Retention Policies & Maintenance */}
       <Card>
-        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
-          <div>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
             <CardTitle className="flex items-center gap-2">
-              <Database className="h-4 w-4 text-primary" />
+              <Database className="h-4 w-4 text-primary shrink-0" />
               SQLite FTS5 保持ポリシー & メンテナンス
             </CardTitle>
-            <CardDescription className="mt-1 tabular-nums">
+            <CardDescription className="mt-1 tabular-nums break-words">
               DB: {formatBytes(stats?.dbSizeBytes ?? 0)} · WAL: {formatBytes(stats?.walSizeBytes ?? 0)} ·
               Envelopes: {stats?.envelopeCount ?? 0} · Messages: {stats?.messageCount ?? 0} · FTS5:{' '}
               {stats?.ftsEnabled ? 'Enabled' : 'Disabled'}
@@ -703,6 +705,7 @@ export function ConfigAuthScreen() {
           <Button
             size="sm"
             variant="outline"
+            className="w-full sm:w-auto shrink-0"
             onClick={() => maintenanceMutation.mutate()}
             disabled={maintenanceMutation.isPending}
           >
@@ -711,31 +714,44 @@ export function ConfigAuthScreen() {
           </Button>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
-                  <th className="px-3 py-2 font-semibold">Source</th>
-                  <th className="px-3 py-2 font-semibold">Retention Mode</th>
-                  <th className="px-3 py-2 font-semibold">Window Days</th>
-                  <th className="px-3 py-2 font-semibold">Updated</th>
-                  <th className="px-3 py-2 font-semibold text-right">Apply</th>
-                </tr>
-              </thead>
-              <tbody>
-                {policies.map((item) => (
-                  <StoragePolicyRow
-                    key={item.source}
-                    item={item}
-                    saving={updatePolicyMutation.isPending}
-                    onSave={(policy) =>
-                      updatePolicyMutation.mutate({ source: item.source, policy })
-                    }
-                  />
-                ))}
-              </tbody>
-            </table>
-          </div>
+          {isMobile ? (
+            <div className="space-y-2.5">
+              {policies.map((item) => (
+                <StoragePolicyCard
+                  key={item.source}
+                  item={item}
+                  saving={updatePolicyMutation.isPending}
+                  onSave={(policy) => updatePolicyMutation.mutate({ source: item.source, policy })}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
+                    <th className="px-3 py-2 font-semibold">Source</th>
+                    <th className="px-3 py-2 font-semibold">Retention Mode</th>
+                    <th className="px-3 py-2 font-semibold">Window Days</th>
+                    <th className="px-3 py-2 font-semibold">Updated</th>
+                    <th className="px-3 py-2 font-semibold text-right">Apply</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {policies.map((item) => (
+                    <StoragePolicyRow
+                      key={item.source}
+                      item={item}
+                      saving={updatePolicyMutation.isPending}
+                      onSave={(policy) =>
+                        updatePolicyMutation.mutate({ source: item.source, policy })
+                      }
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -743,48 +759,80 @@ export function ConfigAuthScreen() {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            <History className="h-4 w-4 text-primary" />
+            <History className="h-4 w-4 text-primary shrink-0" />
             設定変更履歴 & 1クリック Rollback
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
-                  <th className="px-3 py-2 font-semibold">Rev</th>
-                  <th className="px-3 py-2 font-semibold">Changed At</th>
-                  <th className="px-3 py-2 font-semibold">Summary</th>
-                  <th className="px-3 py-2 font-semibold text-right">Rollback</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(revisionsQuery.data?.revisions ?? []).map((rev) => (
-                  <tr key={rev.revisionId} className="border-b border-border/70 hover:bg-muted/30">
-                    <td className="px-3 py-2 font-mono font-semibold">#{rev.revisionId}</td>
-                    <td className="px-3 py-2 font-mono tabular-nums text-[11px]">
+          {isMobile ? (
+            <div className="space-y-2.5">
+              {(revisionsQuery.data?.revisions ?? []).map((rev) => (
+                <div
+                  key={rev.revisionId}
+                  className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold">#{rev.revisionId}</span>
+                    <span className="font-mono tabular-nums text-[11px] text-muted-foreground">
                       {formatDateTimeLocal(rev.changedAt)}
-                    </td>
-                    <td className="px-3 py-2">{rev.summary}</td>
-                    <td className="px-3 py-2 text-right">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={
-                          rollbackMutation.isPending ||
-                          rev.revisionId === configQuery.data?.revisionId
-                        }
-                        onClick={() => rollbackMutation.mutate(rev.revisionId)}
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                        このリビジョンへ戻す
-                      </Button>
-                    </td>
+                    </span>
+                  </div>
+                  <div className="break-words text-foreground">{rev.summary}</div>
+                  <Button
+                    size="default"
+                    variant="outline"
+                    className="w-full"
+                    disabled={
+                      rollbackMutation.isPending ||
+                      rev.revisionId === configQuery.data?.revisionId
+                    }
+                    onClick={() => rollbackMutation.mutate(rev.revisionId)}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    このリビジョンへ戻す
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
+                    <th className="px-3 py-2 font-semibold">Rev</th>
+                    <th className="px-3 py-2 font-semibold">Changed At</th>
+                    <th className="px-3 py-2 font-semibold">Summary</th>
+                    <th className="px-3 py-2 font-semibold text-right">Rollback</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {(revisionsQuery.data?.revisions ?? []).map((rev) => (
+                    <tr key={rev.revisionId} className="border-b border-border/70 hover:bg-muted/30">
+                      <td className="px-3 py-2 font-mono font-semibold">#{rev.revisionId}</td>
+                      <td className="px-3 py-2 font-mono tabular-nums text-[11px]">
+                        {formatDateTimeLocal(rev.changedAt)}
+                      </td>
+                      <td className="px-3 py-2">{rev.summary}</td>
+                      <td className="px-3 py-2 text-right">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={
+                            rollbackMutation.isPending ||
+                            rev.revisionId === configQuery.data?.revisionId
+                          }
+                          onClick={() => rollbackMutation.mutate(rev.revisionId)}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          このリビジョンへ戻す
+                        </Button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -800,7 +848,7 @@ export function ConfigAuthScreen() {
           <div className="space-y-3">
             <Textarea
               aria-label="Import config JSON"
-              className="min-h-[220px] font-mono text-[11px]"
+              className="min-h-[220px] font-mono text-base md:text-[11px]"
               placeholder='{"format":"orca-social-bridge-config-export","version":2,"entries":{...}}'
               value={importJsonText}
               onChange={(e) => setImportJsonText(e.target.value)}
@@ -840,7 +888,7 @@ export function ConfigAuthScreen() {
           <div className="space-y-3">
             <Textarea
               aria-label="OAuth Client JSON"
-              className="min-h-[160px] font-mono text-[11px]"
+              className="min-h-[160px] font-mono text-base md:text-[11px]"
               placeholder='{"installed":{"client_id":"...","client_secret":"..."}}'
               value={oauthCredsJson}
               onChange={(e) => setOauthCredsJson(e.target.value)}
@@ -871,6 +919,77 @@ export function ConfigAuthScreen() {
           </div>
         </DialogContent>
       </Dialog>
+    </div>
+  );
+}
+
+function StoragePolicyCard({
+  item,
+  saving,
+  onSave,
+}: {
+  item: StoragePolicyItem;
+  saving: boolean;
+  onSave: (policy: StorageRetentionPolicy) => void;
+}) {
+  const [mode, setMode] = React.useState<StorageRetentionPolicy['mode']>(item.policy.mode);
+  const [days, setDays] = React.useState<number>(
+    item.policy.mode === 'windowed' ? item.policy.retentionDays : 30,
+  );
+
+  React.useEffect(() => {
+    setMode(item.policy.mode);
+    if (item.policy.mode === 'windowed') {
+      setDays(item.policy.retentionDays);
+    }
+  }, [item]);
+
+  return (
+    <div className="rounded-lg border border-border bg-background/60 p-3 space-y-2.5 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-semibold">
+          {item.displayName}{' '}
+          <span className="font-mono text-[11px] text-muted-foreground">({item.source})</span>
+        </span>
+        <span className="text-[11px] text-muted-foreground font-mono">
+          {item.isDefault ? 'Default' : formatDateTimeLocal(item.updatedAt)}
+        </span>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <NativeSelect
+          aria-label={`Storage mode ${item.source}`}
+          value={mode}
+          onChange={(e) => setMode(e.target.value as StorageRetentionPolicy['mode'])}
+        >
+          <option value="full">full (全量検索)</option>
+          <option value="windowed">windowed (TTL削除)</option>
+          <option value="metadata_only">metadata_only (本文非保持)</option>
+        </NativeSelect>
+        {mode === 'windowed' && (
+          <Input
+            type="number"
+            min={1}
+            className="font-mono"
+            value={days}
+            onChange={(e) => setDays(Math.max(1, Number(e.target.value) || 1))}
+          />
+        )}
+      </div>
+      <Button
+        size="default"
+        variant="outline"
+        className="w-full"
+        disabled={saving}
+        onClick={() => {
+          if (mode === 'windowed') {
+            onSave({ mode: 'windowed', retentionDays: days });
+          } else {
+            onSave({ mode });
+          }
+        }}
+      >
+        適用
+      </Button>
     </div>
   );
 }

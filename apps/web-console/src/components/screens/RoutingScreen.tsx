@@ -43,6 +43,7 @@ import { NativeSelect } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toast';
+import { useIsMobile } from '@/lib/use-mobile';
 import { cn, formatDateTimeLocal } from '@/lib/utils';
 
 const DEFAULT_SAMPLE_ENVELOPE: CanonicalEnvelope = {
@@ -103,6 +104,7 @@ function TraceTree({ node, depth = 0 }: { node: RuleTraceNode; depth?: number })
 export function RoutingScreen() {
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
 
   const manifestsQuery = useQuery({
     queryKey: ['manifests'],
@@ -375,13 +377,13 @@ export function RoutingScreen() {
                 draftTable.rules.map((rule, idx) => (
                   <div key={rule.id} className="rounded-lg border border-border bg-background/60 p-3 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
-                        <Badge variant="info" className="font-mono">
+                      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                        <Badge variant="info" className="font-mono shrink-0">
                           P{rule.priority}
                         </Badge>
                         <Input
                           aria-label={`Rule name ${rule.id}`}
-                          className="max-w-xs h-7 text-xs font-semibold"
+                          className="w-full sm:max-w-xs h-10 md:h-7 text-base md:text-xs font-semibold"
                           value={rule.name}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -391,7 +393,7 @@ export function RoutingScreen() {
                             }));
                           }}
                         />
-                        <span className="font-mono text-[11px] text-muted-foreground">{rule.id}</span>
+                        <span className="font-mono text-[11px] text-muted-foreground break-all">{rule.id}</span>
                       </div>
 
                       <div className="flex items-center gap-1.5">
@@ -458,11 +460,11 @@ export function RoutingScreen() {
                     />
 
                     {/* Action configuration */}
-                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                    <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-stretch sm:items-center gap-2 pt-1 text-xs">
                       <span className="font-semibold text-muted-foreground">Action:</span>
                       <NativeSelect
                         aria-label="Rule action type"
-                        className="w-36 h-7 text-[11px]"
+                        className="w-full sm:w-36 h-10 md:h-7 text-base md:text-[11px]"
                         value={rule.action.type}
                         onChange={(e) => {
                           const t = e.target.value as RoutingAction['type'];
@@ -498,7 +500,7 @@ export function RoutingScreen() {
                         <>
                           <NativeSelect
                             aria-label="Target Bot"
-                            className="w-44 h-7 text-[11px]"
+                            className="w-full sm:w-44 h-10 md:h-7 text-base md:text-[11px]"
                             value={rule.action.targetBotId}
                             onChange={(e) => {
                               const botId = e.target.value;
@@ -529,12 +531,12 @@ export function RoutingScreen() {
                             ))}
                           </NativeSelect>
 
-                          <label className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                          <label className="inline-flex items-center gap-1.5 text-xs sm:text-[11px] text-muted-foreground">
                             <span>Debounce(m):</span>
                             <Input
                               type="number"
                               min={0}
-                              className="w-16 h-7 text-[11px] font-mono tabular-nums"
+                              className="w-20 sm:w-16 h-10 md:h-7 text-base md:text-[11px] font-mono tabular-nums"
                               value={Math.round(
                                 (rule.action.debouncePolicy?.slidingWindowMs ?? 1_800_000) / 60_000,
                               )}
@@ -592,12 +594,12 @@ export function RoutingScreen() {
               )}
 
               {/* Default Fallback Action */}
-              <div className="rounded-md border border-border bg-muted/30 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
+              <div className="rounded-md border border-border bg-muted/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                   <span className="font-semibold">Default Fallback Action:</span>
                   <NativeSelect
                     aria-label="Default fallback action"
-                    className="w-40 h-7 text-[11px]"
+                    className="w-full sm:w-40 h-10 md:h-7 text-base md:text-[11px]"
                     value={draftTable.defaultAction.type}
                     onChange={(e) => {
                       const t = e.target.value as RoutingAction['type'];
@@ -632,7 +634,7 @@ export function RoutingScreen() {
                   {draftTable.defaultAction.type === 'deliver' && (
                     <NativeSelect
                       aria-label="Default fallback target bot"
-                      className="w-44 h-7 text-[11px]"
+                      className="w-full sm:w-44 h-10 md:h-7 text-base md:text-[11px]"
                       value={draftTable.defaultAction.targetBotId}
                       onChange={(e) => {
                         const bot = e.target.value;
@@ -662,7 +664,7 @@ export function RoutingScreen() {
             <TabsContent value="json" className="space-y-2">
               <Textarea
                 aria-label="Routing table AST JSON"
-                className="min-h-[260px] font-mono text-[11px]"
+                className="min-h-[260px] font-mono text-base md:text-[11px]"
                 value={rawJsonText}
                 onChange={(e) => {
                   const text = e.target.value;
@@ -693,12 +695,12 @@ export function RoutingScreen() {
             直近の保存済みメッセージまたは任意の CanonicalEnvelope JSON を用いて、ルール評価トレースと 4,096 文字予算内の Thin Trigger YAML ダイジェストを事前確認します。
           </CardDescription>
         </CardHeader>
-        <CardContent className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+        <CardContent className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
+          <div className="space-y-2.5 min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <NativeSelect
                 aria-label="Sample message picker"
-                className="flex-1 min-w-[200px]"
+                className="w-full sm:flex-1 sm:min-w-[200px]"
                 defaultValue=""
                 onChange={(e) => {
                   const idx = Number(e.target.value);
@@ -728,24 +730,24 @@ export function RoutingScreen() {
 
             <Textarea
               aria-label="Dry-run envelope JSON"
-              className="min-h-[240px] font-mono text-[11px]"
+              className="min-h-[220px] font-mono text-base md:text-[11px]"
               value={sampleJson}
               onChange={(e) => setSampleJson(e.target.value)}
             />
 
             {dryRunError && (
-              <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-600 dark:text-red-300">
+              <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-600 dark:text-red-300 break-words">
                 {dryRunError}
               </div>
             )}
 
-            <Button onClick={() => dryRunMutation.mutate()} disabled={dryRunMutation.isPending}>
+            <Button className="w-full sm:w-auto" onClick={() => dryRunMutation.mutate()} disabled={dryRunMutation.isPending}>
               <Play className="h-3.5 w-3.5" />
               Dry-Run を実行
             </Button>
           </div>
 
-          <div className="space-y-3">
+          <div className="space-y-3 min-w-0">
             {!dryRunResult ? (
               <div className="rounded-md border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
                 「Dry-Run を実行」を押すと、マッチ結果・Predicate AST トレース・Thin Trigger ペイロードプレビューが表示されます。
@@ -836,7 +838,7 @@ export function RoutingScreen() {
                         title={`Safe target: ${DEFAULT_MAX_DIGEST_CHARS} chars`}
                       />
                     </div>
-                    <pre className="max-h-56 overflow-auto rounded bg-muted/60 p-2 text-[11px] font-mono whitespace-pre-wrap break-words">
+                    <pre className="max-h-56 max-w-full overflow-auto rounded bg-muted/60 p-2 text-[11px] font-mono whitespace-pre-wrap break-words">
                       {JSON.stringify(
                         {
                           schemaVersion: dryRunResult.previewPayload.schemaVersion,
@@ -873,6 +875,76 @@ export function RoutingScreen() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {isMobile ? (
+            <div className="space-y-2.5">
+              {mergedWebhooks.map((w) => {
+                const driftWarnings = (topologyQuery.data?.warnings ?? []).filter(
+                  (warn) => warn.entityId === w.botId,
+                );
+                return (
+                  <div key={w.botId} className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold truncate">{w.botId}</span>
+                      {driftWarnings.length > 0 ? (
+                        <Badge variant="warn">
+                          <AlertTriangle className="h-3 w-3" />
+                          {driftWarnings.length} drift
+                        </Badge>
+                      ) : w.urlConfigured && w.secretConfigured ? (
+                        <Badge variant="ok">Synced</Badge>
+                      ) : (
+                        <Badge variant="default">Incomplete</Badge>
+                      )}
+                    </div>
+                    <div className="space-y-1 text-[11px] font-mono">
+                      <div className="break-all">
+                        <span className="text-muted-foreground font-sans">URL: </span>
+                        {w.urlConfigured ? (w.maskedUrl ?? 'Configured') : 'Not set'}
+                      </div>
+                      <div className="break-all">
+                        <span className="text-muted-foreground font-sans">Secret: </span>
+                        {w.secretConfigured ? (w.maskedSecret ?? 'whsec_****') : 'Not set'}
+                      </div>
+                    </div>
+                    {w.lastTestResult && (
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <Badge variant={w.lastTestResult.ok ? 'ok' : 'err'}>
+                          {w.lastTestResult.ok ? 'OK' : 'FAIL'} · HTTP {w.lastTestResult.statusCode ?? '—'} (
+                          {w.lastTestResult.latencyMs ?? 0}ms)
+                        </Badge>
+                        <span className="text-muted-foreground tabular-nums">
+                          {formatDateTimeLocal(w.lastTestResult.testedAt)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                      <Button
+                        size="default"
+                        variant="outline"
+                        className="flex-1"
+                        onClick={() => {
+                          setEditingBotId(w.botId);
+                          setWebhookUrlInput('');
+                          setWebhookSecretInput('');
+                        }}
+                      >
+                        URL / Secret 設定
+                      </Button>
+                      <Button
+                        size="default"
+                        className="flex-1"
+                        disabled={!w.urlConfigured || testWebhookMutation.isPending}
+                        onClick={() => testWebhookMutation.mutate(w.botId)}
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        署名付き疎通テスト
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
@@ -965,6 +1037,7 @@ export function RoutingScreen() {
               </tbody>
             </table>
           </div>
+          )}
         </CardContent>
       </Card>
 

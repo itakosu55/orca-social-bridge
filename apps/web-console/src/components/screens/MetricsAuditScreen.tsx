@@ -4,6 +4,7 @@ import {
   createColumnHelper,
   flexRender,
   getCoreRowModel,
+  getPaginationRowModel,
   getSortedRowModel,
   type SortingState,
   useReactTable,
@@ -18,7 +19,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowUpDown, Eye, RotateCw, Search } from 'lucide-react';
+import { ArrowUpDown, ChevronLeft, ChevronRight, Eye, RotateCw, Search } from 'lucide-react';
 import { api } from '@/api/client';
 import type { DeliveryEventRecord, OutboxBatchRecord } from '@/api/types';
 import { Badge } from '@/components/ui/badge';
@@ -34,6 +35,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { useToast } from '@/components/ui/toast';
+import { useIsMobile } from '@/lib/use-mobile';
 import { formatDateTimeLocal } from '@/lib/utils';
 
 const columnHelper = createColumnHelper<DeliveryEventRecord>();
@@ -54,9 +56,16 @@ function statusBadgeVariant(event: DeliveryEventRecord): 'ok' | 'warn' | 'err' |
   return 'default';
 }
 
+function isReplayableAuditEvent(event: DeliveryEventRecord): boolean {
+  return Boolean(
+    event.batchId && (event.eventType === 'dead_lettered' || event.eventType === 'canceled'),
+  );
+}
+
 export function MetricsAuditScreen() {
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
 
   const [hours, setHours] = React.useState<24 | 168>(24);
   const [sourceFilter, setSourceFilter] = React.useState('');
@@ -64,6 +73,7 @@ export function MetricsAuditScreen() {
   const [eventTypeFilter, setEventTypeFilter] = React.useState('');
   const [searchText, setSearchText] = React.useState('');
   const [sorting, setSorting] = React.useState<SortingState>([]);
+  const [pagination, setPagination] = React.useState({ pageIndex: 0, pageSize: 25 });
   const [selectedEvent, setSelectedEvent] = React.useState<DeliveryEventRecord | null>(null);
   const [selectedDlqIds, setSelectedDlqIds] = React.useState<Set<string>>(new Set());
 
@@ -159,7 +169,7 @@ export function MetricsAuditScreen() {
     return [...set].sort();
   }, [metrics, mcpClientsQuery.data]);
 
-  const hourlyData = React.useMemo(() => {
+  const { hourlyData, kpiSummary } = React.useMemo(() => {
     const byHour = new Map<
       string,
       {
@@ -174,8 +184,23 @@ export function MetricsAuditScreen() {
       }
     >();
 
+    let ingestedTotal = 0;
+    let deliveredTotal = 0;
+    let deliveredLatSum = 0;
+    let failedTotal = 0;
+    let mcpCalls = 0;
+    let mcpLatSum = 0;
+
     for (const m of metrics) {
-      if (m.pipeline === 'mcp') continue;
+      if (m.pipeline === 'mcp') {
+        if (!botFilter || m.targetBotId === botFilter) {
+          if (m.metric === 'tool_calls') {
+            mcpCalls += m.count;
+            mcpLatSum += m.sumLatencyMs;
+          }
+        }
+        continue;
+      }
       if (sourceFilter && m.pipeline !== sourceFilter) continue;
       if (botFilter && m.targetBotId !== botFilter) continue;
 
@@ -191,14 +216,20 @@ export function MetricsAuditScreen() {
         _latCount: 0,
       };
 
-      if (m.metric === 'ingested') bucket.ingested += m.count;
-      else if (m.metric === 'filtered_drop' || m.metric === 'store_only') bucket.filtered += m.count;
-      else if (m.metric === 'delivered') {
+      if (m.metric === 'ingested') {
+        bucket.ingested += m.count;
+        ingestedTotal += m.count;
+      } else if (m.metric === 'filtered_drop' || m.metric === 'store_only') {
+        bucket.filtered += m.count;
+      } else if (m.metric === 'delivered') {
         bucket.delivered += m.count;
         bucket._latSum += m.sumLatencyMs;
         bucket._latCount += m.count;
+        deliveredTotal += m.count;
+        deliveredLatSum += m.sumLatencyMs;
       } else if (m.metric === 'delivery_failed' || m.metric === 'dead_lettered') {
         bucket.failed += m.count;
+        failedTotal += m.count;
       }
 
       bucket.avgLatencyMs =
@@ -206,9 +237,19 @@ export function MetricsAuditScreen() {
       byHour.set(m.bucketHour, bucket);
     }
 
-    return [...byHour.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([, v]) => v);
+    return {
+      hourlyData: [...byHour.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, v]) => v),
+      kpiSummary: {
+        ingestedTotal,
+        deliveredTotal,
+        avgDeliveryMs: deliveredTotal > 0 ? Math.round(deliveredLatSum / deliveredTotal) : null,
+        failedTotal,
+        mcpCalls,
+        avgMcpMs: mcpCalls > 0 ? Math.round(mcpLatSum / mcpCalls) : null,
+      },
+    };
   }, [metrics, sourceFilter, botFilter]);
 
   const mcpChartData = React.useMemo(() => {
@@ -298,20 +339,80 @@ export function MetricsAuditScreen() {
   const table = useReactTable({
     data: filteredAuditEvents,
     columns,
-    state: { sorting },
+    state: { sorting, pagination },
     onSortingChange: setSorting,
+    onPaginationChange: setPagination,
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
+    getPaginationRowModel: getPaginationRowModel(),
   });
 
   const dlqBatches = dlqQuery.data?.batches ?? [];
+  const visibleRows = table.getRowModel().rows;
+  const pageCount = Math.max(1, table.getPageCount());
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 sm:space-y-4 min-w-0">
+      {/* Summary KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        <Card>
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">
+              受信 ({hours === 24 ? '24h' : '7d'})
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums">
+              {kpiSummary.ingestedTotal.toLocaleString()}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">配送成功</CardTitle>
+          </CardHeader>
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums">
+              {kpiSummary.deliveredTotal.toLocaleString()}
+            </div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+              平均 {kpiSummary.avgDeliveryMs !== null ? `${kpiSummary.avgDeliveryMs}ms` : '—'}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">失敗 / DLQ</CardTitle>
+          </CardHeader>
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums">
+              {kpiSummary.failedTotal}{' '}
+              <span className="text-xs font-normal text-muted-foreground">/ DLQ {dlqBatches.length}</span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="p-3 pb-1 sm:p-4 sm:pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">Daemon /mcp</CardTitle>
+          </CardHeader>
+          <CardContent className="p-3 pt-1 sm:p-4 sm:pt-2">
+            <div className="text-xl sm:text-2xl font-bold font-mono tabular-nums">
+              {kpiSummary.mcpCalls.toLocaleString()}
+            </div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+              平均 {kpiSummary.avgMcpMs !== null ? `${kpiSummary.avgMcpMs}ms` : '—'}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
       {/* Metrics Controls & Charts */}
       <Card>
-        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
-          <div>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="min-w-0">
             <CardTitle>Route Metrics & Daemon /mcp Latency ({hours === 24 ? '24h' : '7d'})</CardTitle>
             <CardDescription className="mt-1">
               <code className="font-mono">v2_metrics_hourly</code> に記録された時間別トラフィックとレイテンシを表示します。
@@ -322,7 +423,7 @@ export function MetricsAuditScreen() {
               <button
                 type="button"
                 onClick={() => setHours(24)}
-                className={`px-3 py-1 text-xs font-semibold cursor-pointer ${
+                className={`px-3 py-2 md:py-1 text-xs font-semibold cursor-pointer ${
                   hours === 24 ? 'bg-primary text-primary-foreground' : 'bg-card text-muted-foreground'
                 }`}
               >
@@ -331,7 +432,7 @@ export function MetricsAuditScreen() {
               <button
                 type="button"
                 onClick={() => setHours(168)}
-                className={`px-3 py-1 text-xs font-semibold cursor-pointer ${
+                className={`px-3 py-2 md:py-1 text-xs font-semibold cursor-pointer ${
                   hours === 168 ? 'bg-primary text-primary-foreground' : 'bg-card text-muted-foreground'
                 }`}
               >
@@ -341,7 +442,7 @@ export function MetricsAuditScreen() {
 
             <NativeSelect
               aria-label="Filter metrics by source"
-              className="w-36"
+              className="w-full sm:w-36"
               value={sourceFilter}
               onChange={(e) => setSourceFilter(e.target.value)}
             >
@@ -355,7 +456,7 @@ export function MetricsAuditScreen() {
 
             <NativeSelect
               aria-label="Filter metrics by bot"
-              className="w-40"
+              className="w-full sm:w-40"
               value={botFilter}
               onChange={(e) => setBotFilter(e.target.value)}
             >
@@ -368,17 +469,17 @@ export function MetricsAuditScreen() {
             </NativeSelect>
           </div>
         </CardHeader>
-        <CardContent className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="rounded-md border border-border p-3">
+        <CardContent className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
+          <div className="rounded-md border border-border p-3 min-w-0">
             <div className="text-xs font-semibold mb-2">Hourly Message Volume</div>
-            <div className="h-[240px] w-full">
-              <ResponsiveContainer width="100%" height="100%" minWidth={240} minHeight={200}>
-                <BarChart data={hourlyData}>
+            <div className="h-56 sm:h-72 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
+                <BarChart data={hourlyData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-                  <XAxis dataKey="hour" tick={{ fontSize: 11 }} />
-                  <YAxis tick={{ fontSize: 11 }} />
+                  <XAxis dataKey="hour" tick={{ fontSize: 10 }} />
+                  <YAxis tick={{ fontSize: 10 }} width={40} />
                   <RechartsTooltip />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Legend wrapperStyle={{ fontSize: 10 }} />
                   <Bar dataKey="ingested" name="Ingested" stackId="a" fill="#2563eb" />
                   <Bar dataKey="filtered" name="Filtered/Stored" stackId="a" fill="#f59e0b" />
                   <Bar dataKey="delivered" name="Delivered" stackId="a" fill="#10b981" />
@@ -388,16 +489,16 @@ export function MetricsAuditScreen() {
             </div>
           </div>
 
-          <div className="rounded-md border border-border p-3">
+          <div className="rounded-md border border-border p-3 min-w-0">
             <div className="text-xs font-semibold mb-2">Daemon /mcp Per-Bot Tool Calls & Avg Latency (ms)</div>
-            <div className="h-[240px] w-full">
-              <ResponsiveContainer width="100%" height="100%" minWidth={240} minHeight={200}>
-                <BarChart data={mcpChartData}>
+            <div className="h-56 sm:h-72 w-full min-w-0">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
+                <BarChart data={mcpChartData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" opacity={0.25} />
-                  <XAxis dataKey="botId" tick={{ fontSize: 11 }} />
-                  <YAxis tick={{ fontSize: 11 }} />
+                  <XAxis dataKey="botId" tick={{ fontSize: 10 }} />
+                  <YAxis tick={{ fontSize: 10 }} width={40} />
                   <RechartsTooltip />
-                  <Legend wrapperStyle={{ fontSize: 11 }} />
+                  <Legend wrapperStyle={{ fontSize: 10 }} />
                   <Bar dataKey="calls" name="Tool Calls" fill="#2563eb" />
                   <Bar dataKey="avgLatencyMs" name="Avg Latency (ms)" fill="#10b981" />
                   <Bar dataKey="errors" name="Errors" fill="#ef4444" />
@@ -410,8 +511,8 @@ export function MetricsAuditScreen() {
 
       {/* Dead-Letter Queue (DLQ) & 1-Click Replay */}
       <Card>
-        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
-          <div>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
             <CardTitle>Dead-Letter Queue (DLQ · {dlqBatches.length} 件)</CardTitle>
             <CardDescription className="mt-1">
               リトライ上限に達した配送失敗バッチを1クリックで再送します。
@@ -420,6 +521,7 @@ export function MetricsAuditScreen() {
           {selectedDlqIds.size > 0 && (
             <Button
               size="sm"
+              className="w-full sm:w-auto"
               disabled={replayBatchMutation.isPending}
               onClick={() => replayBatchMutation.mutate([...selectedDlqIds])}
             >
@@ -432,6 +534,56 @@ export function MetricsAuditScreen() {
           {dlqBatches.length === 0 ? (
             <div className="rounded-md border border-dashed border-border py-5 text-center text-xs text-muted-foreground">
               Dead-Letter Queue に失敗バッチはありません。
+            </div>
+          ) : isMobile ? (
+            <div className="space-y-2.5">
+              {dlqBatches.map((batch: OutboxBatchRecord) => (
+                <div
+                  key={batch.batchId}
+                  className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select DLQ ${batch.batchId}`}
+                        checked={selectedDlqIds.has(batch.batchId)}
+                        onChange={(e) => {
+                          const next = new Set(selectedDlqIds);
+                          if (e.target.checked) next.add(batch.batchId);
+                          else next.delete(batch.batchId);
+                          setSelectedDlqIds(next);
+                        }}
+                      />
+                      <span className="font-mono text-[11px] font-semibold truncate">{batch.batchId}</span>
+                    </label>
+                    <Badge variant="err" className="shrink-0">
+                      attempts: {batch.attempts}
+                    </Badge>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-mono text-primary">[{batch.source}]</span>
+                    <span className="font-semibold">{batch.targetBotId}</span>
+                  </div>
+                  <div className="font-mono text-[11px] break-all text-foreground">
+                    {batch.conversationKey}
+                  </div>
+                  {batch.lastError && (
+                    <div className="rounded border border-red-500/30 bg-red-500/10 p-2 text-[11px] text-red-600 dark:text-red-300 break-words">
+                      {batch.lastError}
+                    </div>
+                  )}
+                  <Button
+                    size="default"
+                    className="w-full min-h-11"
+                    disabled={replayOneMutation.isPending}
+                    onClick={() => replayOneMutation.mutate(batch.batchId)}
+                  >
+                    <RotateCw className="h-3.5 w-3.5" />
+                    1クリック再送
+                  </Button>
+                </div>
+              ))}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -507,32 +659,38 @@ export function MetricsAuditScreen() {
         </CardContent>
       </Card>
 
-      {/* Audit Log Table */}
+      {/* Audit Log Table (Desktop) / Card List (Mobile) */}
       <Card>
-        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
-          <div>
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="min-w-0">
             <CardTitle>Audit Log ({filteredAuditEvents.length} events)</CardTitle>
             <CardDescription className="mt-1">
               受信・フィルタ・Webhook 配送・DLQ・ポーリングの監査ログを検索・ソートできます。
             </CardDescription>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-2.5" />
+          <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2 w-full sm:w-auto">
+            <div className="relative w-full sm:w-52">
+              <Search className="h-3.5 w-3.5 text-muted-foreground absolute left-2.5 top-3 md:top-2.5" />
               <Input
                 aria-label="Search audit events"
-                className="pl-8 w-52"
+                className="pl-8 w-full"
                 placeholder="Search logs..."
                 value={searchText}
-                onChange={(e) => setSearchText(e.target.value)}
+                onChange={(e) => {
+                  setSearchText(e.target.value);
+                  setPagination((p) => ({ ...p, pageIndex: 0 }));
+                }}
               />
             </div>
 
             <NativeSelect
               aria-label="Filter audit by event type"
-              className="w-40"
+              className="w-full sm:w-40"
               value={eventTypeFilter}
-              onChange={(e) => setEventTypeFilter(e.target.value)}
+              onChange={(e) => {
+                setEventTypeFilter(e.target.value);
+                setPagination((p) => ({ ...p, pageIndex: 0 }));
+              }}
             >
               <option value="">All Event Types</option>
               <option value="delivered">delivered</option>
@@ -547,87 +705,182 @@ export function MetricsAuditScreen() {
             </NativeSelect>
           </div>
         </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                {table.getHeaderGroups().map((hg) => (
-                  <tr
-                    key={hg.id}
-                    className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40"
-                  >
-                    {hg.headers.map((header) => (
-                      <th key={header.id} className="px-3 py-2 font-semibold">
-                        {header.isPlaceholder ? null : (
-                          <button
-                            type="button"
-                            className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
-                            onClick={header.column.getToggleSortingHandler()}
-                          >
-                            {flexRender(header.column.columnDef.header, header.getContext())}
-                            {header.column.getCanSort() && <ArrowUpDown className="h-3 w-3 opacity-60" />}
-                          </button>
-                        )}
-                      </th>
-                    ))}
-                  </tr>
-                ))}
-              </thead>
-              <tbody>
-                {table.getRowModel().rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-3 py-6 text-center text-muted-foreground">
-                      条件に一致する監査イベントはありません。
-                    </td>
-                  </tr>
-                ) : (
-                  table.getRowModel().rows.map((row) => (
-                    <tr
+        <CardContent className="space-y-3">
+          {isMobile ? (
+            visibleRows.length === 0 ? (
+              <div className="rounded-md border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+                条件に一致する監査イベントはありません。
+              </div>
+            ) : (
+              <div data-testid="mobile-audit-cards" className="space-y-2.5">
+                {visibleRows.map((row) => {
+                  const ev = row.original;
+                  const replayable = isReplayableAuditEvent(ev);
+                  return (
+                    <div
                       key={row.id}
-                      onClick={() => setSelectedEvent(row.original)}
-                      className="border-b border-border/70 hover:bg-muted/30 cursor-pointer"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedEvent(ev)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedEvent(ev);
+                        }
+                      }}
+                      className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs text-left transition-colors hover:border-primary active:bg-muted/40 cursor-pointer"
                     >
-                      {row.getVisibleCells().map((cell) => (
-                        <td key={cell.id} className="px-3 py-2">
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </td>
+                      <div className="flex items-center justify-between gap-2">
+                        <Badge variant={statusBadgeVariant(ev)}>{ev.eventType}</Badge>
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {ev.latencyMs !== null && ev.latencyMs !== undefined ? `${ev.latencyMs}ms · ` : ''}
+                          {formatDateTimeLocal(ev.createdAt)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-foreground">
+                          {ev.source} → {ev.targetBotId ?? '—'}
+                        </span>
+                        <span className="text-[11px] text-primary font-medium shrink-0">詳細</span>
+                      </div>
+                      {ev.conversationKey && (
+                        <div className="font-mono text-[11px] break-all text-muted-foreground">
+                          {ev.conversationKey}
+                        </div>
+                      )}
+                      {replayable && (
+                        <div className="pt-1">
+                          <Button
+                            size="default"
+                            className="w-full min-h-10"
+                            disabled={replayOneMutation.isPending}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              replayOneMutation.mutate(ev.batchId!);
+                            }}
+                          >
+                            <RotateCw className="h-3.5 w-3.5" />
+                            Replay ({ev.batchId})
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  {table.getHeaderGroups().map((hg) => (
+                    <tr
+                      key={hg.id}
+                      className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40"
+                    >
+                      {hg.headers.map((header) => (
+                        <th key={header.id} className="px-3 py-2 font-semibold">
+                          {header.isPlaceholder ? null : (
+                            <button
+                              type="button"
+                              className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
+                              onClick={header.column.getToggleSortingHandler()}
+                            >
+                              {flexRender(header.column.columnDef.header, header.getContext())}
+                              {header.column.getCanSort() && <ArrowUpDown className="h-3 w-3 opacity-60" />}
+                            </button>
+                          )}
+                        </th>
                       ))}
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  ))}
+                </thead>
+                <tbody>
+                  {visibleRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-3 py-6 text-center text-muted-foreground">
+                        条件に一致する監査イベントはありません。
+                      </td>
+                    </tr>
+                  ) : (
+                    visibleRows.map((row) => (
+                      <tr
+                        key={row.id}
+                        onClick={() => setSelectedEvent(row.original)}
+                        className="border-b border-border/70 hover:bg-muted/30 cursor-pointer"
+                      >
+                        {row.getVisibleCells().map((cell) => (
+                          <td key={cell.id} className="px-3 py-2">
+                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                          </td>
+                        ))}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {filteredAuditEvents.length > pagination.pageSize && (
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-border text-xs">
+              <span className="text-muted-foreground tabular-nums">
+                Page {pagination.pageIndex + 1} / {pageCount} ({filteredAuditEvents.length} events)
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="min-h-10 md:min-h-7"
+                  disabled={!table.getCanPreviousPage()}
+                  onClick={() => table.previousPage()}
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  前へ
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="min-h-10 md:min-h-7"
+                  disabled={!table.getCanNextPage()}
+                  onClick={() => table.nextPage()}
+                >
+                  次へ
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
 
       {/* Audit Event Detail Drawer */}
       <Sheet open={selectedEvent !== null} onOpenChange={(open) => !open && setSelectedEvent(null)}>
-        <SheetContent>
+        <SheetContent side="responsive">
           <SheetHeader>
             <SheetTitle>Audit Event Detail</SheetTitle>
-            <SheetDescription className="font-mono">{selectedEvent?.eventId}</SheetDescription>
+            <SheetDescription className="font-mono break-all">{selectedEvent?.eventId}</SheetDescription>
           </SheetHeader>
           {selectedEvent && (
             <div className="space-y-3 text-xs">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-muted-foreground">Timestamp</span>
                 <span className="font-mono tabular-nums">{formatDateTimeLocal(selectedEvent.createdAt)}</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-muted-foreground">Event Type</span>
                 <Badge variant={statusBadgeVariant(selectedEvent)}>{selectedEvent.eventType}</Badge>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-muted-foreground">Source / Bot</span>
                 <span className="font-mono">
                   {selectedEvent.source} → {selectedEvent.targetBotId ?? '—'}
                 </span>
               </div>
               {selectedEvent.batchId && (
-                <div className="flex justify-between">
+                <div className="flex justify-between gap-2">
                   <span className="text-muted-foreground">Batch ID</span>
-                  <span className="font-mono">{selectedEvent.batchId}</span>
+                  <span className="font-mono break-all">{selectedEvent.batchId}</span>
                 </div>
               )}
               <div className="space-y-1">
@@ -636,17 +889,17 @@ export function MetricsAuditScreen() {
                   {JSON.stringify(selectedEvent.detail, null, 2)}
                 </pre>
               </div>
-              {selectedEvent.batchId &&
-                (selectedEvent.eventType === 'dead_lettered' || selectedEvent.eventType === 'canceled') && (
-                  <Button
-                    size="sm"
-                    onClick={() => replayOneMutation.mutate(selectedEvent.batchId!)}
-                    disabled={replayOneMutation.isPending}
-                  >
-                    <RotateCw className="h-3 w-3" />
-                    このバッチを再送する
-                  </Button>
-                )}
+              {isReplayableAuditEvent(selectedEvent) && (
+                <Button
+                  size="default"
+                  className="w-full sm:w-auto"
+                  onClick={() => replayOneMutation.mutate(selectedEvent.batchId!)}
+                  disabled={replayOneMutation.isPending}
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                  このバッチを再送する
+                </Button>
+              )}
             </div>
           )}
         </SheetContent>

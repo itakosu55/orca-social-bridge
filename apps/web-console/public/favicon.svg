@@ -1,5 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="8" fill="#0f172a"/>
-  <circle cx="16" cy="16" r="7" fill="#10b981"/>
-  <circle cx="16" cy="16" r="3" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="64" y1="16" x2="448" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111A2E"/>
+      <stop offset="52%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#070C16"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="256" cy="252" r="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="54%" stop-color="#6366F1" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="innerRim" x1="96" y1="16" x2="416" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC" stop-opacity="0.22"/>
+      <stop offset="48%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.20"/>
+    </linearGradient>
+    <linearGradient id="bridgeArc" x1="104" y1="366" x2="408" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="48%" stop-color="#5899F8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="signalWave" x1="168" y1="368" x2="344" y2="348" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.92"/>
+      <stop offset="48%" stop-color="#60A5FA" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="nodeCyan" x1="74" y1="342" x2="134" y2="402" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="nodeIndigo" x1="378" y1="342" x2="438" y2="402" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC"/>
+      <stop offset="45%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <linearGradient id="orcaFin" x1="220" y1="95" x2="284" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="72%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Deep-Ocean Obsidian Squircle Badge -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ambientGlow)"/>
+  <rect x="17" y="17" width="478" height="478" rx="111" fill="none" stroke="url(#innerRim)" stroke-width="2"/>
+
+  <!-- Luminous Signal Bridge Arch & Resonant Under-Wave -->
+  <path d="M 112.18 315.91 A 205.00 205.00 0 0 1 399.82 315.91 A 5.20 5.20 0 0 1 397.32 324.69 A 48.50 48.50 0 0 0 368.93 343.27 A 5.20 5.20 0 0 1 361.47 344.23 A 168.00 168.00 0 0 0 150.53 344.23 A 5.20 5.20 0 0 1 143.07 343.27 A 48.50 48.50 0 0 0 114.68 324.69 A 5.20 5.20 0 0 1 112.18 315.91 Z" fill="url(#bridgeArc)"/>
+  <path d="M 168.24 354.67 A 153.00 153.00 0 0 1 343.76 354.67 A 11.00 11.00 0 0 1 331.14 372.69 A 131.00 131.00 0 0 0 180.86 372.69 A 11.00 11.00 0 0 1 168.24 354.67 Z" fill="url(#signalWave)"/>
+
+  <!-- Connected Signal Endpoint Nodes -->
+  <circle cx="104" cy="372" r="33" fill="url(#nodeCyan)"/>
+  <circle cx="104" cy="372" r="12.5" fill="#F8FAFC"/>
+  <circle cx="408" cy="372" r="33" fill="url(#nodeIndigo)"/>
+  <circle cx="408" cy="372" r="12.5" fill="#F8FAFC"/>
+
+  <!-- Stylized Orca Dorsal Fin Crest -->
+  <path d="M 200.67 248.04 Q 192.00 250.47 194.43 241.80 C 219.27 153.22, 219.44 134.66, 273.50 96.80 C 280.22 92.10, 288.67 97.59, 286.20 105.20 C 268.90 158.46, 287.87 187.05, 310.49 240.46 Q 314.00 248.75 305.27 246.56 A 221.00 221.00 0 0 0 200.67 248.04 Z" fill="url(#orcaFin)"/>
 </svg>

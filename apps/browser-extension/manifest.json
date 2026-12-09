@@ -3,6 +3,12 @@
   "name": "Orca Social Bridge (Passive CDP)",
   "version": "0.1.0",
   "description": "chrome.debugger (CDP Network) で Discord 等の WebSocket / REST メッセージを受動的に読み取り、ローカルブリッジ経由で Orca Bot へ連携する Manifest V3 拡張機能",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "permissions": [
     "debugger",
     "tabs",
@@ -15,6 +21,12 @@
     "http://localhost/*"
   ],
   "action": {
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    },
     "default_title": "Orca Social Bridge を開く"
   },
   "side_panel": {

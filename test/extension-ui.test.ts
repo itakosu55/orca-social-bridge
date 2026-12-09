@@ -80,15 +80,29 @@ describe('browser-extension: filters-state ヘルパー', () => {
 });
 
 describe('browser-extension: マニフェスト・UI 安全性・構成チェック', () => {
-  it('manifest.json が options_ui (open_in_tab: true) を持ち、不要な権限を追加していないこと', () => {
+  it('manifest.json が options_ui (open_in_tab: true) と 16/32/48/128 アイコンを持ち、不要な権限を追加していないこと', () => {
     const manifest = JSON.parse(readFileSync(resolve(extRoot, 'manifest.json'), 'utf8')) as {
       permissions: string[];
+      icons?: Record<string, string>;
+      action?: { default_icon?: Record<string, string>; default_title?: string };
       options_ui?: { page: string; open_in_tab?: boolean };
     };
     expect(manifest.permissions).toEqual(['debugger', 'tabs', 'sidePanel', 'storage', 'alarms']);
     expect(manifest.options_ui).toEqual({
       page: 'options/options.html',
       open_in_tab: true,
+    });
+    expect(manifest.icons).toEqual({
+      '16': 'icons/icon-16.png',
+      '32': 'icons/icon-32.png',
+      '48': 'icons/icon-48.png',
+      '128': 'icons/icon-128.png',
+    });
+    expect(manifest.action?.default_icon).toEqual({
+      '16': 'icons/icon-16.png',
+      '32': 'icons/icon-32.png',
+      '48': 'icons/icon-48.png',
+      '128': 'icons/icon-128.png',
     });
   });
 
@@ -129,6 +143,7 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(sidepanelHtml).toContain('id="stage-webhook-badge"');
     expect(sidepanelHtml).toContain('id="sensor-heartbeat-summary"');
     expect(sidepanelHtml).toContain('id="open-web-console-btn"');
+    expect(sidepanelHtml).toContain('src="../icons/logo.svg"');
     expect(sidepanelHtml).not.toContain('/v1/pending');
     expect(sidepanelHtml).not.toContain('pending-list');
 
@@ -148,6 +163,7 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(optionsHtml).not.toContain('<details id="legacy-filters-details" class="card legacy-details" open');
     expect(optionsHtml).toContain('id="opt-auto-attach"');
     expect(optionsHtml).toContain('id="opt-auto-reload"');
+    expect(optionsHtml).toContain('src="../icons/logo.svg"');
     expect(optionsHtml).toContain('id="bridge-url"');
     expect(optionsHtml).toContain('id="bridge-token"');
     expect(optionsHtml).toContain('id="webhook-badge"');
@@ -164,12 +180,16 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
     expect(coverageHtml).toContain('id="channels-tree-container"');
     expect(coverageHtml).toContain('id="inaccessible-section"');
     expect(coverageHtml).toContain('id="kpi-complete"');
+    expect(coverageHtml).toContain('src="../icons/logo.svg"');
     expect(coverageHtml).not.toMatch(/\son[a-z]+\s*=/i);
 
-    // ビルド済み dist も存在すれば options / coverage 出力および dist/manifest.json 整合性を確認
+    // ビルド済み dist も存在すれば options / coverage 出力および dist/manifest.json / icons 整合性を確認
+    const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const distManifestPath = resolve(extRoot, 'dist/manifest.json');
     if (existsSync(distManifestPath)) {
       const distManifest = JSON.parse(readFileSync(distManifestPath, 'utf8')) as {
+        icons?: Record<string, string>;
+        action?: { default_icon?: Record<string, string> };
         options_ui?: { page: string; open_in_tab?: boolean };
         options_page?: string;
       };
@@ -177,6 +197,15 @@ describe('browser-extension: マニフェスト・UI 安全性・構成チェッ
       expect(optionsPagePath).toBe('options/options.html');
       expect(existsSync(resolve(extRoot, 'dist', optionsPagePath!))).toBe(true);
       expect(existsSync(resolve(extRoot, 'dist/coverage/coverage.html'))).toBe(true);
+      expect(existsSync(resolve(extRoot, 'dist/icons/logo.svg'))).toBe(true);
+      for (const size of ['16', '32', '48', '128']) {
+        const iconRel = distManifest.icons?.[size];
+        const actionIconRel = distManifest.action?.default_icon?.[size];
+        expect(iconRel).toBe(`icons/icon-${size}.png`);
+        expect(actionIconRel).toBe(`icons/icon-${size}.png`);
+        const iconBuf = readFileSync(resolve(extRoot, 'dist', iconRel!));
+        expect(iconBuf.subarray(0, 8).equals(PNG_MAGIC)).toBe(true);
+      }
     }
     const distOptionsJs = resolve(extRoot, 'dist/options/options.js');
     if (existsSync(distOptionsJs)) {

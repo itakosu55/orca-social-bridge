@@ -15,6 +15,7 @@ rmSync(distDir, { recursive: true, force: true });
 mkdirSync(resolve(distDir, 'sidepanel'), { recursive: true });
 mkdirSync(resolve(distDir, 'options'), { recursive: true });
 mkdirSync(resolve(distDir, 'coverage'), { recursive: true });
+mkdirSync(resolve(distDir, 'icons'), { recursive: true });
 
 // ワークスペース内の TypeScript ソースへ直接解決することで、単体ビルドでも最新実装を取り込む
 const workspaceAlias = {
@@ -73,5 +74,8 @@ copyFileSync(resolve(appRoot, 'src/options/options.html'), resolve(distDir, 'opt
 copyFileSync(resolve(appRoot, 'src/options/options.css'), resolve(distDir, 'options/options.css'));
 copyFileSync(resolve(appRoot, 'src/coverage/coverage.html'), resolve(distDir, 'coverage/coverage.html'));
 copyFileSync(resolve(appRoot, 'src/coverage/coverage.css'), resolve(distDir, 'coverage/coverage.css'));
+for (const iconFile of ['icon-16.png', 'icon-32.png', 'icon-48.png', 'icon-128.png', 'logo.svg']) {
+  copyFileSync(resolve(appRoot, 'icons', iconFile), resolve(distDir, 'icons', iconFile));
+}
 
 console.log(`[browser-extension] ビルド完了: ${distDir}`);

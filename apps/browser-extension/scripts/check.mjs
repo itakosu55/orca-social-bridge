@@ -33,7 +33,7 @@ function verifyHtmlLocalAssets(htmlPath, label) {
   const html = readFileSync(htmlPath, 'utf8');
   assert(html.trim().length > 0, `${label} が空です: ${htmlPath}`);
   const baseDir = dirname(htmlPath);
-  const attrRegex = /<(?:script|link)\b[^>]*(?:src|href)=["']([^"']+)["'][^>]*>/gi;
+  const attrRegex = /<(?:script|link|img)\b[^>]*(?:src|href)=["']([^"']+)["'][^>]*>/gi;
   for (const match of html.matchAll(attrRegex)) {
     const rawRef = match[1]?.trim() ?? '';
     if (
@@ -67,6 +67,22 @@ assert(manifest.manifest_version === 3, `manifest_version は 3 である必要�
 
 // Service Worker 実在確認
 resolveInsideDist(manifest.background?.service_worker, 'manifest.background.service_worker');
+
+// Icons 実在 & PNG マジックバイト確認
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+for (const size of ['16', '32', '48', '128']) {
+  const iconPath = resolveInsideDist(manifest.icons?.[size], `manifest.icons["${size}"]`);
+  assert(readFileSync(iconPath).subarray(0, 8).equals(PNG_MAGIC), `manifest.icons["${size}"] が有効な PNG ではありません`);
+  const actionIconPath = resolveInsideDist(
+    manifest.action?.default_icon?.[size],
+    `manifest.action.default_icon["${size}"]`,
+  );
+  assert(
+    readFileSync(actionIconPath).subarray(0, 8).equals(PNG_MAGIC),
+    `manifest.action.default_icon["${size}"] が有効な PNG ではありません`,
+  );
+}
+resolveInsideDist('icons/logo.svg', 'icons/logo.svg');
 
 // Side Panel 実在 & ローカルアセット確認
 const sidepanelHtmlPath = resolveInsideDist(

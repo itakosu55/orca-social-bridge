@@ -115,8 +115,45 @@ describe('Phase 3 Daemon Unified SPA Hosting, Ticket Auth, SSE Cookie & New Cont
     expect(rootRes.headers.get('content-type')).toContain('text/html');
     expect(rootRes.headers.get('x-content-type-options')).toBe('nosniff');
     expect(rootRes.headers.get('content-security-policy')).toContain("default-src 'self'");
+    expect(rootRes.headers.get('content-security-policy')).toContain("manifest-src 'self'");
     const html = await rootRes.text();
     expect(html).toContain('Orca Social Bridge');
+    expect(html).toContain('/manifest.webmanifest');
+    expect(html).toContain('/apple-touch-icon.png');
+
+    // 1b. PWA Web App Manifest & brand SVG/PNG icons are served unauthenticated with exact MIME types
+    const manifestRes = await fetch(`${url}/manifest.webmanifest`);
+    expect(manifestRes.status).toBe(200);
+    expect(manifestRes.headers.get('content-type')).toContain('application/manifest+json');
+    const manifestJson = (await manifestRes.json()) as {
+      display: string;
+      icons: Array<{ src: string; sizes: string; type: string; purpose?: string }>;
+    };
+    expect(manifestJson.display).toBe('standalone');
+    expect(manifestJson.icons.length).toBeGreaterThanOrEqual(4);
+
+    for (const svgPath of ['/favicon.svg', '/logo.svg']) {
+      const svgRes = await fetch(`${url}${svgPath}`);
+      expect(svgRes.status).toBe(200);
+      expect(svgRes.headers.get('content-type')).toContain('image/svg+xml');
+      const svgText = await svgRes.text();
+      expect(svgText).toContain('<svg');
+    }
+
+    const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    for (const pngPath of [
+      '/apple-touch-icon.png',
+      '/icons/icon-192.png',
+      '/icons/icon-512.png',
+      '/icons/icon-maskable-192.png',
+      '/icons/icon-maskable-512.png',
+    ]) {
+      const pngRes = await fetch(`${url}${pngPath}`);
+      expect(pngRes.status).toBe(200);
+      expect(pngRes.headers.get('content-type')).toContain('image/png');
+      const buf = Buffer.from(await pngRes.arrayBuffer());
+      expect(buf.subarray(0, 8).equals(PNG_MAGIC)).toBe(true);
+    }
 
     const assetMatch = /\/assets\/[^"']+\.js/.exec(html);
     expect(assetMatch).not.toBeNull();

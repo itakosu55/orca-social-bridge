@@ -210,7 +210,7 @@ export function RuleNodeEditor({
             <Badge variant="info">{node.op.toUpperCase()}</Badge>
             <NativeSelect
               aria-label="Combinator type"
-              className="w-28 h-7 text-[11px]"
+              className="w-32 sm:w-28 h-10 md:h-7 text-base md:text-[11px]"
               value={node.op}
               onChange={(e) => {
                 const nextOp = e.target.value as 'all' | 'any';
@@ -224,7 +224,7 @@ export function RuleNodeEditor({
               {node.rules.length} condition(s)
             </span>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Button
               size="sm"
               variant="outline"
@@ -284,7 +284,7 @@ export function RuleNodeEditor({
           </div>
         </div>
 
-        <div className="space-y-2 pl-3 border-l-2 border-border">
+        <div className="space-y-2 pl-2 sm:pl-3 border-l-2 border-border">
           {node.rules.length === 0 ? (
             <div className="text-[11px] text-muted-foreground py-1">
               条件がありません（「条件追加」で述語を追加してください）。
@@ -344,10 +344,10 @@ export function RuleNodeEditor({
   const candidates = getCandidateValuesForField(leaf.field, manifests, observed);
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-card p-2">
+    <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-stretch sm:items-center gap-2 sm:gap-1.5 rounded-md border border-border bg-card p-2.5 sm:p-2">
       <NativeSelect
         aria-label="Predicate field"
-        className="w-48 h-7 text-[11px]"
+        className="w-full sm:w-48 h-10 md:h-7 text-base md:text-[11px]"
         value={leaf.field}
         onChange={(e) => {
           const nextField = e.target.value as RuleFieldPath;
@@ -364,7 +364,7 @@ export function RuleNodeEditor({
 
       <NativeSelect
         aria-label="Predicate operator"
-        className="w-28 h-7 text-[11px]"
+        className="w-full sm:w-28 h-10 md:h-7 text-base md:text-[11px]"
         value={leaf.op}
         onChange={(e) => {
           const nextOp = e.target.value as LeafOperator;
@@ -385,7 +385,7 @@ export function RuleNodeEditor({
       {leaf.op === 'exists' ? (
         <NativeSelect
           aria-label="Exists value"
-          className="w-28 h-7 text-[11px]"
+          className="w-full sm:w-28 h-10 md:h-7 text-base md:text-[11px]"
           value={leaf.value === false ? 'false' : 'true'}
           onChange={(e) => onChange({ ...leaf, value: e.target.value === 'true' })}
         >
@@ -396,7 +396,7 @@ export function RuleNodeEditor({
         <>
           <Input
             aria-label="Predicate value"
-            className="flex-1 min-w-[160px] h-7 text-[11px] font-mono"
+            className="w-full sm:flex-1 sm:min-w-[160px] h-10 md:h-7 text-base md:text-[11px] font-mono"
             list={candidates.length > 0 ? datalistId : undefined}
             placeholder={
               leaf.op === 'in' || leaf.op === 'not_in'
@@ -427,20 +427,22 @@ export function RuleNodeEditor({
         </>
       )}
 
-      <label className="inline-flex items-center gap-1 text-[11px] text-muted-foreground px-1">
-        <input
-          type="checkbox"
-          checked={leaf.caseInsensitive === true}
-          onChange={(e) => onChange({ ...leaf, caseInsensitive: e.target.checked || undefined })}
-        />
-        <span>ci</span>
-      </label>
+      <div className="flex items-center justify-between sm:contents">
+        <label className="inline-flex items-center gap-1.5 text-xs sm:text-[11px] text-muted-foreground px-1 min-h-9 sm:min-h-0">
+          <input
+            type="checkbox"
+            checked={leaf.caseInsensitive === true}
+            onChange={(e) => onChange({ ...leaf, caseInsensitive: e.target.checked || undefined })}
+          />
+          <span>ci</span>
+        </label>
 
-      {onRemove && (
-        <Button size="sm" variant="ghost" onClick={onRemove} aria-label="Remove predicate">
-          <Trash2 className="h-3 w-3 text-destructive" />
-        </Button>
-      )}
+        {onRemove && (
+          <Button size="sm" variant="ghost" onClick={onRemove} aria-label="Remove predicate">
+            <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3 text-destructive" />
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

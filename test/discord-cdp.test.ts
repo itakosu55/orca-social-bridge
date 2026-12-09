@@ -46,7 +46,12 @@ describe('browser-extension: MV3 静的セキュリティチェック', () => {
   it('manifest.json が MV3 規約を満たし、host_permissions がループバックのみであること', () => {
     const manifest = JSON.parse(readFileSync(resolve(EXT_SRC_DIR, 'manifest.json'), 'utf8'));
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.icons).toBeUndefined();
+    expect(manifest.icons).toEqual({
+      '16': 'icons/icon-16.png',
+      '32': 'icons/icon-32.png',
+      '48': 'icons/icon-48.png',
+      '128': 'icons/icon-128.png',
+    });
     expect(manifest.action?.default_popup).toBeUndefined();
     expect(manifest.permissions).toEqual(expect.arrayContaining(['debugger', 'tabs', 'sidePanel', 'storage']));
     expect(manifest.host_permissions).toEqual(['http://127.0.0.1/*', 'http://localhost/*']);
