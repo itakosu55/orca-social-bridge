@@ -213,8 +213,12 @@ export interface BridgeDaemonConfig {
   secretsFile?: string | null;
   /** v2 Resolved .env file path if present (null when nonexistent or suppressed in tests) */
   envFilePath?: string | null;
-  /** v2 Allowed Chrome Extension IDs for local CSRF origin validation */
+  /** v2 Allowed Extension IDs for local CSRF origin validation */
   allowedExtensionIds?: string[];
+  /** v2 Allowed external hostnames (e.g. Tailscale Serve *.ts.net) for Host & CSRF Origin validation */
+  allowedHosts?: string[];
+  /** v2 Optional explicit allowed origins (e.g. https://host.example.ts.net) for CSRF validation */
+  allowedOrigins?: string[];
   /** v2 Extension heartbeat staleness threshold in ms (default 45,000) */
   extensionHeartbeatStalenessMs?: number;
 }
@@ -866,6 +870,8 @@ export function loadBridgeConfig(
       ? resolve(dirname(resolvedDbFile), 'secrets.json')
       : null;
   const allowedExtensionIds = parseCsvList(merged.ALLOWED_EXTENSION_IDS);
+  const allowedHosts = parseCsvList(merged.ALLOWED_HOSTS);
+  const allowedOrigins = parseCsvList(merged.ALLOWED_ORIGINS);
   const extensionHeartbeatStalenessMs = Math.max(
     1_000,
     parseNonNegInt(
@@ -999,6 +1005,8 @@ export function loadBridgeConfig(
     secretsFile,
     envFilePath: resolvedEnvFilePath,
     allowedExtensionIds,
+    allowedHosts,
+    allowedOrigins,
     extensionHeartbeatStalenessMs,
   };
 }

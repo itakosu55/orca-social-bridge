@@ -1,5 +1,5 @@
-import { request as httpRequest } from 'node:http';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,15 +16,20 @@ function sendRawRequest(
   port: number,
   path: string,
   hostHeader: string,
-): Promise<{ status: number; body: string }> {
+  opts: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+  } = {},
+): Promise<{ status: number; headers: IncomingHttpHeaders; body: string }> {
   return new Promise((resolveReq, reject) => {
     const req = httpRequest(
       {
         hostname: '127.0.0.1',
         port,
         path,
-        method: 'GET',
-        headers: { Host: hostHeader },
+        method: opts.method ?? 'GET',
+        headers: { Host: hostHeader, ...(opts.headers ?? {}) },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -32,12 +37,16 @@ function sendRawRequest(
         res.on('end', () => {
           resolveReq({
             status: res.statusCode ?? 0,
+            headers: res.headers,
             body: Buffer.concat(chunks).toString('utf8'),
           });
         });
       },
     );
     req.on('error', reject);
+    if (opts.body !== undefined) {
+      req.write(opts.body);
+    }
     req.end();
   });
 }
@@ -51,7 +60,7 @@ function makeTempDir(): string {
   return dir;
 }
 
-function makeConfig(dir: string): BridgeDaemonConfig {
+function makeConfig(dir: string, extraEnv: Record<string, string> = {}): BridgeDaemonConfig {
   return loadBridgeConfig(
     {
       PORT: '0',
@@ -59,6 +68,7 @@ function makeConfig(dir: string): BridgeDaemonConfig {
       DRY_RUN: 'true',
       DB_FILE: join(dir, 'bridge.sqlite'),
       SECRETS_FILE: join(dir, 'secrets.json'),
+      ...extraEnv,
     },
     { envFile: '__nonexistent__.env', cwd: dir },
   );
@@ -186,6 +196,9 @@ describe('Phase 3 Daemon Unified SPA Hosting, Ticket Auth, SSE Cookie & New Cont
     });
     expect(sseRes.status).toBe(200);
     expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+    expect(sseRes.headers.get('cache-control')).toContain('no-cache');
+    expect(sseRes.headers.get('cache-control')).toContain('no-transform');
+    expect(sseRes.headers.get('x-accel-buffering')).toBe('no');
 
     const reader = sseRes.body!.getReader();
     const decoder = new TextDecoder();
@@ -334,5 +347,193 @@ describe('Phase 3 Daemon Unified SPA Hosting, Ticket Auth, SSE Cookie & New Cont
 
     sseAbort.abort();
     await pump;
+  });
+
+  it('supports Tailscale Serve ALLOWED_HOSTS, HTTPS Origin CSRF, Secure cookies, and ui-cli --tailscale without bypassing auth', async () => {
+    const distDir = resolve(process.cwd(), 'apps/web-console/dist');
+    expect(existsSync(join(distDir, 'index.html'))).toBe(true);
+
+    const dir = makeTempDir();
+    const allowedHost = 'my-bridge-host.example.ts.net';
+    const explicitPortHost = 'alt-bridge-host.example.ts.net:8443';
+    const handle = createBridgeServer({
+      config: makeConfig(dir, {
+        ALLOWED_HOSTS: ` ${allowedHost} , , ${explicitPortHost} `,
+      }),
+      webConsoleDistDir: distDir,
+    });
+    handles.push(handle);
+    const { port, url } = await handle.start();
+
+    // 1. Unlisted external Host is still rejected with 403
+    const evilHost = await sendRawRequest(port, '/', 'evil.example.com');
+    expect(evilHost.status).toBe(403);
+    expect(JSON.parse(evilHost.body)).toMatchObject({ ok: false, error: 'forbidden_host' });
+
+    // 2. Bare ALLOWED_HOSTS entry accepts <host> and <host>:443 (case-insensitive), rejects arbitrary ports
+    expect((await sendRawRequest(port, '/', 'MY-BRIDGE-HOST.example.ts.net')).status).toBe(200);
+    expect((await sendRawRequest(port, '/', `${allowedHost}:443`)).status).toBe(200);
+    expect((await sendRawRequest(port, '/', `${allowedHost}:9999`)).status).toBe(403);
+
+    // Explicit port entry accepts only that port
+    expect((await sendRawRequest(port, '/', explicitPortHost)).status).toBe(200);
+    expect((await sendRawRequest(port, '/', 'alt-bridge-host.example.ts.net')).status).toBe(403);
+
+    // 3. Tailscale-User-Login header NEVER bypasses auth
+    const forgedProxyAuth = await sendRawRequest(port, '/v2/config', allowedHost, {
+      headers: { 'Tailscale-User-Login': 'someone@example.com' },
+    });
+    expect(forgedProxyAuth.status).toBe(401);
+
+    // 4. Local HTTP login sets Set-Cookie WITHOUT Secure and with >= 7-day Max-Age
+    const localLoginRes = await fetch(`${url}/v2/auth/session`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: `http://127.0.0.1:${port}`,
+      },
+      body: JSON.stringify({ token: 'phase3-hosting-token-9988' }),
+    });
+    expect(localLoginRes.status).toBe(200);
+    const localCookie = localLoginRes.headers.get('set-cookie') ?? '';
+    expect(localCookie).toContain('HttpOnly');
+    expect(localCookie).toContain('SameSite=Strict');
+    expect(localCookie).not.toContain('Secure');
+    const maxAgeMatch = /Max-Age=(\d+)/.exec(localCookie);
+    expect(maxAgeMatch).not.toBeNull();
+    expect(Number(maxAgeMatch![1])).toBeGreaterThanOrEqual(7 * 24 * 60 * 60);
+
+    // 5. HTTPS proxied login via allowed Host + HTTPS Origin + X-Forwarded-Proto: https sets Secure cookie & no CORS
+    const remoteLoginRes = await sendRawRequest(port, '/v2/auth/session', allowedHost, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: `https://${allowedHost}`,
+        'x-forwarded-proto': 'https, http',
+      },
+      body: JSON.stringify({ token: 'phase3-hosting-token-9988' }),
+    });
+    expect(remoteLoginRes.status).toBe(200);
+    expect(remoteLoginRes.headers['access-control-allow-origin']).toBeUndefined();
+    const remoteSetCookie = Array.isArray(remoteLoginRes.headers['set-cookie'])
+      ? remoteLoginRes.headers['set-cookie'][0]!
+      : (remoteLoginRes.headers['set-cookie'] ?? '');
+    expect(remoteSetCookie).toContain('osb_session=');
+    expect(remoteSetCookie).toContain('HttpOnly');
+    expect(remoteSetCookie).toContain('SameSite=Strict');
+    expect(remoteSetCookie).toContain('Secure');
+    const remoteCookiePair = remoteSetCookie.split(';')[0]!;
+
+    // Authenticated mutating POST/PUT succeeds with matching HTTPS Origin (including :443 normalized)
+    const remoteMutate = await sendRawRequest(port, '/v2/config', allowedHost, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        cookie: remoteCookiePair,
+        origin: `https://${allowedHost}:443`,
+        'x-forwarded-proto': 'https',
+        'sec-fetch-site': 'same-origin',
+      },
+      body: JSON.stringify({ patch: { 'general.tz': 'Asia/Tokyo' }, summary: 'Remote Tailscale update' }),
+    });
+    expect(remoteMutate.status).toBe(200);
+    expect(remoteMutate.headers['access-control-allow-origin']).toBeUndefined();
+
+    // Mutating POST with mismatched/evil Origin even on allowed Host is rejected (403)
+    const evilOriginLogin = await sendRawRequest(port, '/v2/auth/session', allowedHost, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://evil.example.com',
+        'x-forwarded-proto': 'https',
+      },
+      body: JSON.stringify({ token: 'phase3-hosting-token-9988' }),
+    });
+    expect(evilOriginLogin.status).toBe(403);
+    expect(JSON.parse(evilOriginLogin.body)).toMatchObject({ ok: false, error: 'csrf_origin_rejected' });
+
+    const evilOriginMutate = await sendRawRequest(port, '/v2/config', allowedHost, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/json',
+        cookie: remoteCookiePair,
+        origin: 'https://evil.example.com',
+        'x-forwarded-proto': 'https',
+      },
+      body: JSON.stringify({ patch: { 'general.tz': 'UTC' }, summary: 'Evil origin' }),
+    });
+    expect(evilOriginMutate.status).toBe(403);
+
+    // Logout over HTTPS clears cookie with Secure flag
+    const remoteLogout = await sendRawRequest(port, '/v2/auth/logout', allowedHost, {
+      method: 'POST',
+      headers: {
+        cookie: remoteCookiePair,
+        origin: `https://${allowedHost}`,
+        'x-forwarded-proto': 'https',
+      },
+    });
+    expect(remoteLogout.status).toBe(200);
+    const logoutSetCookie = Array.isArray(remoteLogout.headers['set-cookie'])
+      ? remoteLogout.headers['set-cookie'][0]!
+      : (remoteLogout.headers['set-cookie'] ?? '');
+    expect(logoutSetCookie).toContain('Max-Age=0');
+    expect(logoutSetCookie).toContain('Secure');
+
+    // 6. `ui-cli` --tailscale reads ALLOWED_HOSTS from .env in cwd, mints local ticket, prints https:// URL without opening local browser
+    writeFileSync(
+      join(dir, '.env'),
+      `PORT=${port}\nBRIDGE_TOKEN=phase3-hosting-token-9988\nALLOWED_HOSTS=${allowedHost}\n`,
+      'utf8',
+    );
+    const printed: string[] = [];
+    let openedRemoteUrl: string | null = null;
+    const tailscaleCli = await runUiCli(['--tailscale'], {
+      cwd: dir,
+      env: {},
+      stdout: (msg) => printed.push(msg),
+      openBrowser: (u) => {
+        openedRemoteUrl = u;
+      },
+    });
+    expect(openedRemoteUrl).toBeNull();
+    expect(tailscaleCli).not.toBeNull();
+    expect(printed[0]).toBe(`https://${allowedHost}/?ticket=${encodeURIComponent(tailscaleCli!.ticket)}`);
+
+    // Exchanging the Tailscale CLI ticket via proxied HTTPS request yields Secure session cookie
+    const remoteTicketExchange = await sendRawRequest(port, '/v2/auth/session', allowedHost, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: `https://${allowedHost}`,
+        'x-forwarded-proto': 'https',
+      },
+      body: JSON.stringify({ ticket: tailscaleCli!.ticket }),
+    });
+    expect(remoteTicketExchange.status).toBe(200);
+    const ticketCookie = Array.isArray(remoteTicketExchange.headers['set-cookie'])
+      ? remoteTicketExchange.headers['set-cookie'][0]!
+      : (remoteTicketExchange.headers['set-cookie'] ?? '');
+    expect(ticketCookie).toContain('Secure');
+
+    // --remote with explicit --host overrides ALLOWED_HOSTS
+    const printedOverride: string[] = [];
+    const overrideCli = await runUiCli(['--remote', '--host', explicitPortHost], {
+      cwd: dir,
+      env: {},
+      stdout: (msg) => printedOverride.push(msg),
+    });
+    expect(printedOverride[0]).toBe(
+      `https://${explicitPortHost}/?ticket=${encodeURIComponent(overrideCli!.ticket)}`,
+    );
+
+    // Missing ALLOWED_HOSTS and --host fails with clear guidance
+    const emptyDir = makeTempDir();
+    await expect(
+      runUiCli(['--tailscale', '--port', String(port), '--token', 'phase3-hosting-token-9988'], {
+        cwd: emptyDir,
+        env: {},
+      }),
+    ).rejects.toThrow(/ALLOWED_HOSTS/);
   });
 });

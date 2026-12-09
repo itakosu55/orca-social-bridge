@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 const SESSION_COOKIE_NAME = 'osb_session';
-const DEFAULT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_TICKET_TTL_MS = 60 * 1000;
 
 function sha256(value: string): Buffer {
@@ -42,6 +42,60 @@ export function parseCookieHeader(cookieHeader: string | undefined): Map<string,
   return out;
 }
 
+export interface ParsedHostValue {
+  hostname: string;
+  port?: number;
+}
+
+/**
+ * Parses a host[:port] header or allowlist entry into normalized lowercase hostname and optional port.
+ */
+export function parseHostHeader(raw: string | undefined): ParsedHostValue | null {
+  if (!raw || typeof raw !== 'string') {
+    return null;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || /[\s/?#@*]/.test(trimmed)) {
+    return null;
+  }
+
+  let hostname: string;
+  let portStr: string | undefined;
+
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx < 0) return null;
+    hostname = trimmed.slice(0, closeIdx + 1);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return null;
+      portStr = rest.slice(1);
+    }
+  } else {
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx >= 0) {
+      hostname = trimmed.slice(0, colonIdx);
+      portStr = trimmed.slice(colonIdx + 1);
+      if (portStr.includes(':')) return null;
+    } else {
+      hostname = trimmed;
+    }
+  }
+
+  if (!hostname) {
+    return null;
+  }
+
+  if (portStr !== undefined) {
+    if (!/^\d+$/.test(portStr)) return null;
+    const portNum = Number(portStr);
+    if (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) return null;
+    return { hostname, port: portNum };
+  }
+
+  return { hostname };
+}
+
 /**
  * Validates the HTTP `Host` header against loopback-only hostnames (`127.0.0.1`, `localhost`, `[::1]`)
  * and optional bound port to block DNS Rebinding attacks.
@@ -50,43 +104,15 @@ export function isAllowedLoopbackHostHeader(
   hostHeader: string | undefined,
   expectedPort?: number,
 ): boolean {
-  if (!hostHeader || typeof hostHeader !== 'string') {
-    return false;
-  }
-  const trimmed = hostHeader.trim().toLowerCase();
-  if (!trimmed) return false;
+  const parsed = parseHostHeader(hostHeader);
+  if (!parsed) return false;
 
-  let hostname: string;
-  let portStr: string | undefined;
-
-  if (trimmed.startsWith('[')) {
-    const closeIdx = trimmed.indexOf(']');
-    if (closeIdx < 0) return false;
-    hostname = trimmed.slice(0, closeIdx + 1);
-    const rest = trimmed.slice(closeIdx + 1);
-    if (rest.length > 0) {
-      if (!rest.startsWith(':')) return false;
-      portStr = rest.slice(1);
-    }
-  } else {
-    const colonIdx = trimmed.indexOf(':');
-    if (colonIdx >= 0) {
-      hostname = trimmed.slice(0, colonIdx);
-      portStr = trimmed.slice(colonIdx + 1);
-    } else {
-      hostname = trimmed;
-    }
-  }
-
-  if (hostname !== '127.0.0.1' && hostname !== 'localhost' && hostname !== '[::1]') {
+  if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost' && parsed.hostname !== '[::1]') {
     return false;
   }
 
-  if (portStr !== undefined) {
-    if (!/^\d+$/.test(portStr)) return false;
-    const portNum = Number(portStr);
-    if (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) return false;
-    if (expectedPort !== undefined && expectedPort > 0 && portNum !== expectedPort) {
+  if (parsed.port !== undefined) {
+    if (expectedPort !== undefined && expectedPort > 0 && parsed.port !== expectedPort) {
       return false;
     }
   } else if (expectedPort !== undefined && expectedPort > 0 && expectedPort !== 80) {
@@ -94,6 +120,47 @@ export function isAllowedLoopbackHostHeader(
   }
 
   return true;
+}
+
+/**
+ * Validates the HTTP `Host` header against configured `ALLOWED_HOSTS` entries (e.g. Tailscale Serve hostnames).
+ * - Entry without port (`host.example.ts.net`): accepts `host.example.ts.net` and `host.example.ts.net:443`.
+ * - Entry with explicit port (`host.example.ts.net:8443`): accepts `host.example.ts.net:8443` only.
+ */
+export function isAllowedExternalHostHeader(
+  hostHeader: string | undefined,
+  allowedHosts: readonly string[] = [],
+): boolean {
+  if (allowedHosts.length === 0) return false;
+  const parsed = parseHostHeader(hostHeader);
+  if (!parsed) return false;
+
+  for (const rawEntry of allowedHosts) {
+    const entry = parseHostHeader(rawEntry);
+    if (!entry) continue;
+    if (parsed.hostname !== entry.hostname) continue;
+    if (entry.port !== undefined) {
+      if (parsed.port === entry.port) return true;
+    } else if (parsed.port === undefined || parsed.port === 443) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Validates the HTTP `Host` header against loopback hosts or configured `ALLOWED_HOSTS`.
+ */
+export function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  expectedLoopbackPort?: number,
+  allowedHosts: readonly string[] = [],
+): boolean {
+  return (
+    isAllowedLoopbackHostHeader(hostHeader, expectedLoopbackPort) ||
+    isAllowedExternalHostHeader(hostHeader, allowedHosts)
+  );
 }
 
 /**
@@ -176,6 +243,76 @@ export function isAllowedLocalOrigin(
   return true;
 }
 
+function parseExactHttpOrigin(rawOrigin: string | undefined): URL | null {
+  if (!rawOrigin || typeof rawOrigin !== 'string') {
+    return null;
+  }
+  const raw = rawOrigin.trim();
+  if (!raw || raw === 'null' || raw.endsWith('/')) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
+    return null;
+  }
+  return parsed;
+}
+
+/**
+ * Checks whether a browser `Origin` header is an HTTPS origin derived from `ALLOWED_HOSTS`.
+ */
+export function isAllowedHttpsHostOrigin(
+  originHeader: string | undefined,
+  allowedHosts: readonly string[] = [],
+): boolean {
+  if (allowedHosts.length === 0) return false;
+  const parsed = parseExactHttpOrigin(originHeader);
+  if (!parsed || parsed.protocol !== 'https:') {
+    return false;
+  }
+  const originHost = parsed.hostname.toLowerCase();
+  const originPort = parsed.port ? Number(parsed.port) : 443;
+
+  for (const rawEntry of allowedHosts) {
+    const entry = parseHostHeader(rawEntry);
+    if (!entry) continue;
+    const expectedHttpsPort = entry.port ?? 443;
+    if (originHost === entry.hostname && originPort === expectedHttpsPort) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether a browser `Origin` header matches an explicitly configured `ALLOWED_ORIGINS` entry.
+ */
+export function isAllowedExplicitOrigin(
+  originHeader: string | undefined,
+  allowedOrigins: readonly string[] = [],
+): boolean {
+  if (allowedOrigins.length === 0) return false;
+  const parsed = parseExactHttpOrigin(originHeader);
+  if (!parsed) return false;
+  const normalizedOrigin = parsed.origin.toLowerCase();
+
+  for (const rawEntry of allowedOrigins) {
+    const entryParsed = parseExactHttpOrigin(rawEntry);
+    if (entryParsed && entryParsed.origin.toLowerCase() === normalizedOrigin) {
+      return true;
+    }
+  }
+  return false;
+}
+
 interface SessionEntry {
   sessionId: string;
   method: 'token' | 'ticket';
@@ -192,6 +329,8 @@ export interface LocalWebSecurityOptions {
   bridgeToken: string;
   getPort: () => number;
   allowedExtensionIds?: readonly string[];
+  allowedHosts?: readonly string[];
+  allowedOrigins?: readonly string[];
   sessionTtlMs?: number;
   ticketTtlMs?: number;
   nowMs?: () => number;
@@ -225,7 +364,52 @@ export class LocalWebSecurityMiddleware {
 
   validateHost(req: IncomingMessage): boolean {
     const port = this.options.getPort();
-    return isAllowedLoopbackHostHeader(req.headers.host, port > 0 ? port : undefined);
+    return isAllowedHostHeader(
+      req.headers.host,
+      port > 0 ? port : undefined,
+      this.options.allowedHosts ?? [],
+    );
+  }
+
+  isHttpsRequest(req: IncomingMessage): boolean {
+    const rawForwardedProto = req.headers['x-forwarded-proto'];
+    const forwardedProtoStr = Array.isArray(rawForwardedProto)
+      ? rawForwardedProto[0]
+      : rawForwardedProto;
+    if (typeof forwardedProtoStr === 'string') {
+      const firstProto = forwardedProtoStr.split(',')[0]?.trim().toLowerCase();
+      if (firstProto === 'https') {
+        return true;
+      }
+    }
+    const socket = req.socket as { encrypted?: boolean } | undefined;
+    if (socket?.encrypted === true) {
+      return true;
+    }
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (isAllowedHttpsHostOrigin(originHeader, this.options.allowedHosts ?? [])) {
+      return true;
+    }
+    if (
+      originHeader &&
+      originHeader.trim().toLowerCase().startsWith('https://') &&
+      isAllowedExplicitOrigin(originHeader, this.options.allowedOrigins ?? [])
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isAllowedCsrfOrigin(
+    originHeader: string | undefined,
+    expectedPort: number | undefined,
+    allowedExt: readonly string[],
+  ): boolean {
+    return (
+      isAllowedLocalOrigin(originHeader, expectedPort, allowedExt) ||
+      isAllowedHttpsHostOrigin(originHeader, this.options.allowedHosts ?? []) ||
+      isAllowedExplicitOrigin(originHeader, this.options.allowedOrigins ?? [])
+    );
   }
 
   issueOneTimeTicket(ttlMs = this.ticketTtlMs): { ticket: string; expiresAt: string } {
@@ -338,12 +522,12 @@ export class LocalWebSecurityMiddleware {
 
     if (auth.authenticated && auth.method === 'bearer') {
       // API clients using Bearer token do not need an Origin header,
-      // but if a browser Origin header IS sent, it must be an allowed local or chrome-extension origin.
+      // but if a browser Origin header IS sent, it must be an allowed local, allowed-host, or chrome-extension origin.
       const isAllowedExtOrigin = isAllowedExtensionOrigin(originHeader, allowedExt, true);
       if (
         originHeader !== undefined &&
         !isAllowedExtOrigin &&
-        !isAllowedLocalOrigin(originHeader, expectedPort, allowedExt)
+        !this.isAllowedCsrfOrigin(originHeader, expectedPort, allowedExt)
       ) {
         return { ok: false, status: 403, error: 'csrf_origin_rejected' };
       }
@@ -364,7 +548,7 @@ export class LocalWebSecurityMiddleware {
     }
 
     if (auth.authenticated && auth.method === 'session') {
-      if (!isAllowedLocalOrigin(originHeader, expectedPort, allowedExt)) {
+      if (!this.isAllowedCsrfOrigin(originHeader, expectedPort, allowedExt)) {
         return { ok: false, status: 403, error: 'csrf_origin_rejected' };
       }
       return { ok: true };
@@ -372,8 +556,8 @@ export class LocalWebSecurityMiddleware {
 
     if (opts.allowAnonymousSameOrigin) {
       // Used on POST /v2/auth/session & POST /v2/auth/logout before session exists:
-      // if Origin is supplied by a browser, it MUST match local origin.
-      if (originHeader !== undefined && !isAllowedLocalOrigin(originHeader, expectedPort, allowedExt)) {
+      // if Origin is supplied by a browser, it MUST match local or allowed-host origin.
+      if (originHeader !== undefined && !this.isAllowedCsrfOrigin(originHeader, expectedPort, allowedExt)) {
         return { ok: false, status: 403, error: 'csrf_origin_rejected' };
       }
       return { ok: true };
@@ -382,10 +566,13 @@ export class LocalWebSecurityMiddleware {
     return { ok: false, status: 401, error: 'unauthorized' };
   }
 
-  createSessionFromCredentials(body: {
-    token?: unknown;
-    ticket?: unknown;
-  }): { ok: true; sessionId: string; method: 'token' | 'ticket'; expiresAt: string; cookieHeader: string } | { ok: false } {
+  createSessionFromCredentials(
+    body: {
+      token?: unknown;
+      ticket?: unknown;
+    },
+    opts?: { secure?: boolean },
+  ): { ok: true; sessionId: string; method: 'token' | 'ticket'; expiresAt: string; cookieHeader: string } | { ok: false } {
     const now = this.nowMsFn();
     this.pruneExpired(now);
 
@@ -420,7 +607,8 @@ export class LocalWebSecurityMiddleware {
     });
 
     const maxAgeSec = Math.floor(this.sessionTtlMs / 1000);
-    const cookieHeader = `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`;
+    const secureAttr = opts?.secure ? '; Secure' : '';
+    const cookieHeader = `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`;
 
     return {
       ok: true,
@@ -437,9 +625,10 @@ export class LocalWebSecurityMiddleware {
     if (sessionId) {
       this.sessions.delete(sessionId);
     }
+    const secureAttr = this.isHttpsRequest(req) ? '; Secure' : '';
     res.setHeader(
       'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+      `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
     );
   }
 

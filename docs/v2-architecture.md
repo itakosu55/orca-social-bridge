@@ -158,7 +158,7 @@ Design properties:
 
 ### 6.1 Three-Tier Separation
 
-1. **Tier 1 — Minimal `.env` Bootstrap**: Only paths and bind/runtime flags (`HOST=127.0.0.1`, `PORT`, `DB_FILE`, `SECRETS_FILE`).
+1. **Tier 1 — Minimal `.env` Bootstrap**: Only paths and bind/runtime flags (`HOST=127.0.0.1`, `PORT`, `ALLOWED_HOSTS`, `DB_FILE`, `SECRETS_FILE`).
 2. **Tier 2 — SQLite Revisioned Non-Secret Config (`v2_config_entries` & `v2_config_revisions`)**:
    - Optimistic concurrency control via `expectedRevision`.
    - Immutable revision snapshots supporting 1-click rollback (`ManageConfigUseCase.rollbackToRevision`).
@@ -180,9 +180,10 @@ All v2 tables (`v2_migrations`, `v2_envelopes`, `v2_config_entries`, `v2_config_
 ## 7. Phase 2 Control-Plane HTTP/SSE APIs & `/mcp` Contract (for Phase 3 Console)
 
 All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local Web Security Middleware**:
-- **`Host` Header Allowlist**: Only `127.0.0.1:<port>`, `localhost:<port>`, and `[::1]:<port>` are accepted; all other hosts return `403 { ok: false, error: "forbidden_host" }` to block DNS rebinding.
-- **Authentication**: Requests accept either `Authorization: Bearer <BRIDGE_TOKEN>` or an `HttpOnly; SameSite=Strict; Path=/` session cookie (`osb_session`) issued by `POST /v2/auth/session`.
-- **CSRF Protection**: Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) reject `Sec-Fetch-Site: cross-site` with `403`. Cookie-authenticated mutations must provide a matching local `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or configured `chrome-extension://<id>`). Wildcard CORS is never sent.
+- **`Host` Header Allowlist**: By default only `127.0.0.1:<port>`, `localhost:<port>`, and `[::1]:<port>` are accepted; all other hosts return `403 { ok: false, error: "forbidden_host" }` to block DNS rebinding. When `ALLOWED_HOSTS` is configured (e.g. `ALLOWED_HOSTS=my-bridge-host.example.ts.net` for Tailscale Serve HTTPS 443 -> `http://127.0.0.1:48731`), bare entries match `<host>` and `<host>:443` while `<host>:<port>` entries match that explicit port only.
+- **Authentication**: Requests accept either `Authorization: Bearer <BRIDGE_TOKEN>` or an `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` (7-day TTL) session cookie (`osb_session`) issued by `POST /v2/auth/session`. Proxy headers such as `Tailscale-User-Login` are **never** trusted to bypass `BRIDGE_TOKEN` / `?ticket=` authentication.
+- **Reverse-Proxy HTTPS `Secure` Cookie**: When `X-Forwarded-Proto` starts with `https` (or the socket is TLS / `Origin` is `https://` on an allowed host), session `Set-Cookie` headers (and logout cookie clears) include `; Secure`, while plain local `http://127.0.0.1:<port>` omits `; Secure` so local and Tailscale HTTPS sessions coexist seamlessly.
+- **CSRF Protection**: Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) reject `Sec-Fetch-Site: cross-site` with `403`. Cookie-authenticated mutations must provide a matching local `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, configured `chrome-extension://<id>`), or an HTTPS origin derived from `ALLOWED_HOSTS` (`https://my-bridge-host.example.ts.net`). CORS (`Access-Control-Allow-Origin`) is never relaxed for web origins.
 
 ### 7.1 Auth & Extension Heartbeat
 | Endpoint | Method | Request / Query | Response |
@@ -250,7 +251,10 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
   - Loopback-only `Host` header allowlist (`403 forbidden_host` on DNS rebinding attempts).
   - Strict `Content-Security-Policy` (`default-src 'self'; frame-ancestors 'none'`), `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff`.
   - Unauthenticated access to the static SPA shell so the Login Gate renders cleanly, while keeping all `/v2/*` control endpoints and `/v2/stream` protected by `osb_session` (`HttpOnly; SameSite=Strict`) or `Authorization: Bearer <BRIDGE_TOKEN>`.
-- **`pnpm ui` (`packages/bridge-daemon/src/ui-cli.ts`)**: Resolves the local `BRIDGE_TOKEN` (`.env`, `data/secrets.json`, or `data/bridge-token.local`), mints a single-use ticket via `POST /v2/auth/ticket`, prints `http://127.0.0.1:<port>/?ticket=<ticket>`, and opens the browser (unless `--no-open` / `--print-only` is passed).
+- **`pnpm ui` & Tailscale Serve Remote Access (`packages/bridge-daemon/src/ui-cli.ts`)**:
+  - `pnpm ui` resolves the local `BRIDGE_TOKEN` (`.env`, `data/secrets.json`, or `data/bridge-token.local`), mints a single-use ticket via `POST /v2/auth/ticket`, prints `http://127.0.0.1:<port>/?ticket=<ticket>`, and opens the browser (unless `--no-open` / `--print-only` is passed).
+  - `pnpm ui -- --tailscale` (or `pnpm ui:tailscale` / `--remote` / `--host <hostname[:port]>`) mints the one-time ticket locally and prints `https://my-bridge-host.example.ts.net/?ticket=<ticket>` (defaulting to print-only unless `--open` is passed), allowing remote devices on the Tailnet to access the Console via `tailscale serve --bg http://127.0.0.1:48731` while `bridge-daemon` stays bound strictly to `127.0.0.1`.
+  - SSE `/v2/stream` emits `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` to prevent proxy buffering.
 - On startup, the SPA exchanges `?ticket=...` via `POST /v2/auth/session` (setting the `HttpOnly; SameSite=Strict` cookie) and immediately strips `?ticket=...` from the browser URL via `window.history.replaceState`.
 
 ### 8.2 Live SSE Sync & 4 Console Views

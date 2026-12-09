@@ -211,6 +211,7 @@ export class V2HttpRouter {
 
       const sessionRes = this.ctx.security.createSessionFromCredentials(
         bodyRes.value as { token?: unknown; ticket?: unknown },
+        { secure: this.ctx.security.isHttpsRequest(req) },
       );
       if (!sessionRes.ok) {
         sendJson(res, 401, { ok: false, error: 'unauthorized' });

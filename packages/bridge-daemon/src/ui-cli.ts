@@ -6,12 +6,15 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { FileSecretVault } from '@orca-social-bridge/infra-sqlite';
-import { loadBridgeConfig } from './config.js';
+import { loadBridgeConfig, loadEnvFile } from './config.js';
+import { parseHostHeader } from './v2/security-middleware.js';
 
 export interface UiCliOptions {
   port: number;
   token?: string;
   openBrowser: boolean;
+  tailscale: boolean;
+  host?: string;
   help: boolean;
 }
 
@@ -29,6 +32,11 @@ function readFlagValue(argv: readonly string[], flag: string): string | undefine
   if (idx >= 0 && idx + 1 < argv.length) {
     return argv[idx + 1];
   }
+  const prefix = `${flag}=`;
+  const eqArg = argv.find((arg) => arg.startsWith(prefix));
+  if (eqArg !== undefined) {
+    return eqArg.slice(prefix.length);
+  }
   return undefined;
 }
 
@@ -41,13 +49,55 @@ export function parseUiCliArgs(
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error(`Invalid --port value: ${rawPort}`);
   }
+  const tailscale = argv.includes('--tailscale') || argv.includes('--remote');
   const noOpen = argv.includes('--no-open') || argv.includes('--print-only');
+  const explicitOpen = argv.includes('--open');
+  const host = readFlagValue(argv, '--host')?.trim() || undefined;
   return {
     port,
     token: readFlagValue(argv, '--token'),
-    openBrowser: !noOpen,
+    openBrowser: tailscale ? explicitOpen && !noOpen : !noOpen,
+    tailscale,
+    ...(host ? { host } : {}),
     help: argv.includes('--help') || argv.includes('-h'),
   };
+}
+
+function resolveTailscaleTargetHost(opts: {
+  explicitHost?: string;
+  configAllowedHosts?: readonly string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+}): string {
+  let rawTarget = opts.explicitHost?.trim() || opts.configAllowedHosts?.[0]?.trim() || '';
+
+  if (!rawTarget && opts.env.DATA_DIR?.trim()) {
+    const dataEnv = loadEnvFile(resolve(opts.cwd, opts.env.DATA_DIR.trim(), '.env'));
+    rawTarget =
+      dataEnv.ALLOWED_HOSTS?.split(',')
+        .map((s) => s.trim())
+        .find((s) => s.length > 0) ?? '';
+  }
+
+  if (!rawTarget) {
+    throw new Error(
+      'Tailscale remote URL requires ALLOWED_HOSTS in .env / environment or --host <hostname[:port]> (e.g. ALLOWED_HOSTS=my-bridge-host.example.ts.net).',
+    );
+  }
+
+  if (/^http:\/\//i.test(rawTarget)) {
+    throw new Error(`Invalid Tailscale target host (HTTPS required, got http://): ${rawTarget}`);
+  }
+
+  const stripped = rawTarget.replace(/^https:\/\//i, '').replace(/\/+$/, '');
+  const parsed = parseHostHeader(stripped);
+  if (!parsed) {
+    throw new Error(`Invalid Tailscale target host: ${rawTarget}`);
+  }
+
+  return parsed.port !== undefined && parsed.port !== 443
+    ? `${parsed.hostname}:${parsed.port}`
+    : parsed.hostname;
 }
 
 export function resolveLocalBridgeToken(opts: {
@@ -129,13 +179,25 @@ Usage:
   pnpm ui [-- [options]]
 
 Options:
-  --port <port>   Local daemon port (default: PORT from .env or 48731)
-  --token <tok>   Override BRIDGE_TOKEN
-  --no-open       Print the one-time ticket URL without opening a browser
-  --print-only    Alias for --no-open
-  --help, -h      Show this help message`);
+  --port <port>          Local daemon port (default: PORT from .env or 48731)
+  --token <tok>          Override BRIDGE_TOKEN
+  --tailscale, --remote  Print an https://<host>/?ticket=... URL for Tailscale Serve (does not open local browser unless --open is passed)
+  --host <host[:port]>   Override target hostname for --tailscale (defaults to first ALLOWED_HOSTS entry)
+  --open                 Open browser even when --tailscale/--remote is set
+  --no-open              Print the one-time ticket URL without opening a browser
+  --print-only           Alias for --no-open
+  --help, -h             Show this help message`);
     return null;
   }
+
+  const targetTailscaleHost = options.tailscale
+    ? resolveTailscaleTargetHost({
+        explicitHost: options.host,
+        configAllowedHosts: config.allowedHosts,
+        cwd,
+        env,
+      })
+    : null;
 
   const token = resolveLocalBridgeToken({
     explicitToken: options.token,
@@ -174,7 +236,9 @@ Options:
     throw new Error('Daemon did not return a one-time ticket.');
   }
 
-  const launchUrl = `${baseUrl}/?ticket=${encodeURIComponent(data.ticket)}`;
+  const launchUrl = targetTailscaleHost
+    ? `https://${targetTailscaleHost}/?ticket=${encodeURIComponent(data.ticket)}`
+    : `${baseUrl}/?ticket=${encodeURIComponent(data.ticket)}`;
   stdout(launchUrl);
   if (options.openBrowser) {
     openFn(launchUrl);

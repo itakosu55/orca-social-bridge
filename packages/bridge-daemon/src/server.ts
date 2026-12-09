@@ -277,6 +277,8 @@ export interface BridgeServerDeps {
   onCleWebhookPayload?: (payload: CleOrcaWebhookPayload) => void;
   secretsFile?: string;
   allowedExtensionIds?: string[];
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
   v2WebhookSink?: WebhookSinkPort;
   v2WebhookFetch?: typeof fetch;
   v2DryRun?: boolean;
@@ -981,6 +983,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     bridgeToken: config.bridgeToken,
     getPort: () => boundPort,
     allowedExtensionIds: deps.allowedExtensionIds ?? config.allowedExtensionIds ?? [],
+    allowedHosts: deps.allowedHosts ?? config.allowedHosts ?? [],
+    allowedOrigins: deps.allowedOrigins ?? config.allowedOrigins ?? [],
     nowMs: v2NowMs,
   });
 

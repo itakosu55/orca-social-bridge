@@ -24,7 +24,8 @@
     "cle:auth": "node packages/bridge-daemon/dist/cle-auth-cli.js",
     "cle:probe": "tsx scripts/cle-probe.ts",
     "mcp": "node packages/orca-sink/dist/mcp-cli.js",
-    "ui": "node packages/bridge-daemon/dist/ui-cli.js"
+    "ui": "node packages/bridge-daemon/dist/ui-cli.js",
+    "ui:tailscale": "node packages/bridge-daemon/dist/ui-cli.js --tailscale"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
