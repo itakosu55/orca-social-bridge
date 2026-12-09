@@ -1,0 +1,1029 @@
+import * as React from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  DEFAULT_MAX_DIGEST_CHARS,
+  ORCA_WEBHOOK_PROMPT_HARD_LIMIT,
+  parseCanonicalEnvelope,
+  parseRoutingTable,
+  type CanonicalEnvelope,
+  type RoutingAction,
+  type RoutingRule,
+  type RoutingTable,
+  type RuleTraceNode,
+} from '@orca-social-bridge/domain';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Code2,
+  Play,
+  Plus,
+  Save,
+  Send,
+  Shield,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import { api } from '@/api/client';
+import type { DryRunResponse, MaskedWebhookItem } from '@/api/types';
+import { RuleNodeEditor } from '@/components/routing/RuleNodeEditor';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input, Textarea } from '@/components/ui/input';
+import { NativeSelect } from '@/components/ui/select';
+import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useToast } from '@/components/ui/toast';
+import { cn, formatDateTimeLocal } from '@/lib/utils';
+
+const DEFAULT_SAMPLE_ENVELOPE: CanonicalEnvelope = {
+  source: 'gmail',
+  itemKey: 'sample-msg-001',
+  conversationKey: 'gmail:thread:sample-thread-001',
+  scope: 'direct',
+  containers: [{ kind: 'mailbox', id: 'INBOX', name: 'Inbox' }],
+  sender: {
+    id: 'alice@example.org',
+    displayName: 'Alice',
+    address: 'alice@example.org',
+    domain: 'example.org',
+    kind: 'human',
+  },
+  tags: ['Orca/Urgent'],
+  signals: ['urgent', 'direct_message'],
+  content: {
+    rawText: 'Could you review the draft schedule for next week?',
+    normalizedText: 'Could you review the draft schedule for next week?',
+    attachments: [],
+  },
+  traits: {
+    category: 'primary',
+    isArchived: false,
+  },
+  timestamps: {
+    occurredAt: '2026-12-09T09:00:00.000Z',
+    capturedAt: '2026-12-09T09:00:02.000Z',
+  },
+};
+
+function TraceTree({ node, depth = 0 }: { node: RuleTraceNode; depth?: number }) {
+  return (
+    <div className={cn('text-xs space-y-1', depth > 0 && 'pl-3 border-l border-border')}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {node.matched ? (
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+        ) : (
+          <XCircle className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+        )}
+        <Badge variant={node.matched ? 'ok' : 'default'}>{node.op}</Badge>
+        {node.field && <code className="font-mono text-[11px] bg-muted px-1 rounded">{node.field}</code>}
+        <span className="text-muted-foreground">{node.reason}</span>
+      </div>
+      {node.extractedValues && node.extractedValues.length > 0 && (
+        <div className="pl-5 text-[11px] font-mono text-muted-foreground">
+          extracted: {JSON.stringify(node.extractedValues)}
+        </div>
+      )}
+      {node.children?.map((child, idx) => (
+        <TraceTree key={idx} node={child} depth={depth + 1} />
+      ))}
+    </div>
+  );
+}
+
+export function RoutingScreen() {
+  const { pushToast } = useToast();
+  const queryClient = useQueryClient();
+
+  const manifestsQuery = useQuery({
+    queryKey: ['manifests'],
+    queryFn: () => api.getManifests(),
+  });
+  const rulesQuery = useQuery({
+    queryKey: ['routing-rules'],
+    queryFn: () => api.getRoutingRules(),
+  });
+  const webhooksQuery = useQuery({
+    queryKey: ['webhooks'],
+    queryFn: () => api.getWebhooks(),
+  });
+  const topologyQuery = useQuery({
+    queryKey: ['topology'],
+    queryFn: () => api.getTopology(false),
+  });
+  const recentQuery = useQuery({
+    queryKey: ['recent-messages'],
+    queryFn: () => api.getRecentMessages(undefined, 25),
+  });
+
+  const [draftTable, setDraftTable] = React.useState<RoutingTable>({
+    version: 1,
+    defaultAction: { type: 'store_only', reason: 'default' },
+    rules: [],
+  });
+  const [rawJsonText, setRawJsonText] = React.useState('');
+  const [rawJsonError, setRawJsonError] = React.useState<string | null>(null);
+  const [dirty, setDirty] = React.useState(false);
+
+  React.useEffect(() => {
+    if (rulesQuery.data && !dirty) {
+      setDraftTable(structuredClone(rulesQuery.data.routingTable));
+      setRawJsonText(JSON.stringify(rulesQuery.data.routingTable, null, 2));
+      setRawJsonError(null);
+    }
+  }, [rulesQuery.data, dirty]);
+
+  const updateDraft = (updater: (prev: RoutingTable) => RoutingTable) => {
+    setDraftTable((prev) => {
+      const next = updater(prev);
+      setRawJsonText(JSON.stringify(next, null, 2));
+      setRawJsonError(null);
+      return next;
+    });
+    setDirty(true);
+  };
+
+  const saveRulesMutation = useMutation({
+    mutationFn: (table: RoutingTable) =>
+      api.saveRoutingRules({
+        routingTable: table,
+        expectedRevision: rulesQuery.data?.revisionId,
+        summary: `Updated routing table (${table.rules.length} rules)`,
+      }),
+    onSuccess: (res) => {
+      setDirty(false);
+      queryClient.setQueryData(['routing-rules'], res);
+      void queryClient.invalidateQueries({ queryKey: ['topology'] });
+      void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+      void queryClient.invalidateQueries({ queryKey: ['config-revisions'] });
+      pushToast({ title: `ルーティングルールを保存しました (rev #${res.revisionId})`, tone: 'success' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'ルール保存エラー',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  // Dry-run state
+  const [sampleJson, setSampleJson] = React.useState(() =>
+    JSON.stringify(DEFAULT_SAMPLE_ENVELOPE, null, 2),
+  );
+  const [useDraftRules, setUseDraftRules] = React.useState(true);
+  const [dryRunResult, setDryRunResult] = React.useState<DryRunResponse | null>(null);
+  const [dryRunError, setDryRunError] = React.useState<string | null>(null);
+
+  const dryRunMutation = useMutation({
+    mutationFn: async () => {
+      const parsedEnvelope = parseCanonicalEnvelope(JSON.parse(sampleJson));
+      return api.dryRunRouting({
+        envelope: parsedEnvelope,
+        routingTable: useDraftRules ? draftTable : undefined,
+      });
+    },
+    onSuccess: (res) => {
+      setDryRunResult(res);
+      setDryRunError(null);
+    },
+    onError: (err) => {
+      setDryRunError(err instanceof Error ? err.message : 'Dry-run failed');
+    },
+  });
+
+  // Webhook edit dialog state (Write-Only)
+  const [editingBotId, setEditingBotId] = React.useState<string | null>(null);
+  const [webhookUrlInput, setWebhookUrlInput] = React.useState('');
+  const [webhookSecretInput, setWebhookSecretInput] = React.useState('');
+
+  const updateWebhookMutation = useMutation({
+    mutationFn: (params: { botId: string; url?: string; signingSecret?: string }) =>
+      api.updateWebhook(params.botId, {
+        ...(params.url !== undefined ? { url: params.url } : {}),
+        ...(params.signingSecret !== undefined ? { signingSecret: params.signingSecret } : {}),
+      }),
+    onSuccess: (_res, vars) => {
+      void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+      void queryClient.invalidateQueries({ queryKey: ['topology'] });
+      setEditingBotId(null);
+      setWebhookUrlInput('');
+      setWebhookSecretInput('');
+      pushToast({ title: `${vars.botId} Webhook を Vault (0600) に保存しました`, tone: 'success' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'Webhook 保存エラー',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const testWebhookMutation = useMutation({
+    mutationFn: (botId: string) => api.testWebhook(botId),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+      pushToast({
+        title: `${res.botId} 疎通テスト: ${res.ok ? 'OK' : 'NG'}`,
+        description: `HTTP ${res.statusCode ?? '—'} · ${res.latencyMs ?? 0}ms${res.error ? ` (${res.error})` : ''}`,
+        tone: res.ok ? 'success' : 'error',
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'Webhook テストエラー',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const manifests = manifestsQuery.data?.manifests ?? [];
+  const observed = manifestsQuery.data?.observedEntities;
+  const webhooks = webhooksQuery.data?.webhooks ?? [];
+
+  const availableBots = React.useMemo(() => {
+    const set = new Set<string>(['inbox-router', 'community-bot', 'academic-bot']);
+    for (const w of webhooks) set.add(w.botId);
+    for (const b of topologyQuery.data?.orca.bots ?? []) set.add(b.name);
+    for (const r of draftTable.rules) {
+      if (r.action.type === 'deliver') set.add(r.action.targetBotId);
+    }
+    return [...set].sort();
+  }, [webhooks, topologyQuery.data, draftTable.rules]);
+
+  // Merge bots discovered from Orca Inspector + Vault webhooks
+  const mergedWebhooks = React.useMemo(() => {
+    const map = new Map<string, MaskedWebhookItem>();
+    for (const w of webhooks) map.set(w.botId, w);
+    for (const b of topologyQuery.data?.orca.bots ?? []) {
+      if (!map.has(b.name)) {
+        map.set(b.name, {
+          botId: b.name,
+          webhookRef: b.name,
+          urlConfigured: false,
+          maskedUrl: null,
+          secretConfigured: false,
+          maskedSecret: null,
+          updatedAt: null,
+          lastTestResult: null,
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => a.botId.localeCompare(b.botId));
+  }, [webhooks, topologyQuery.data]);
+
+  const addRule = () => {
+    const firstSource = manifests[0]?.source ?? 'discord';
+    const nextPriority =
+      draftTable.rules.length > 0
+        ? Math.max(...draftTable.rules.map((r) => r.priority)) + 10
+        : 100;
+    const newRule: RoutingRule = {
+      id: `rule-${Date.now().toString(36)}`,
+      name: `Route ${firstSource} rule`,
+      priority: nextPriority,
+      enabled: true,
+      when: {
+        op: 'all',
+        rules: [{ op: 'eq', field: 'source', value: firstSource }],
+      },
+      action: {
+        type: 'deliver',
+        targetBotId: availableBots[0] ?? 'inbox-router',
+        webhookRef: availableBots[0] ?? 'inbox-router',
+        debouncePolicy: { slidingWindowMs: 1_800_000, maxWaitMs: 5_400_000 },
+        deliverHandled: true,
+      },
+    };
+    updateDraft((prev) => ({ ...prev, rules: [newRule, ...prev.rules] }));
+  };
+
+  const moveRule = (index: number, delta: -1 | 1) => {
+    updateDraft((prev) => {
+      const targetIdx = index + delta;
+      if (targetIdx < 0 || targetIdx >= prev.rules.length) return prev;
+      const nextRules = [...prev.rules];
+      const [moved] = nextRules.splice(index, 1);
+      nextRules.splice(targetIdx, 0, moved!);
+      // Re-assign descending priorities cleanly while preserving order
+      const basePriority = nextRules.length * 10;
+      const normalized = nextRules.map((r, i) => ({ ...r, priority: basePriority - i * 10 }));
+      return { ...prev, rules: normalized };
+    });
+  };
+
+  const digestChars = dryRunResult?.previewPayload?.digest.length ?? 0;
+  const budgetPct = Math.min(100, Math.round((digestChars / ORCA_WEBHOOK_PROMPT_HARD_LIMIT) * 100));
+  const safeTargetPct = Math.round((DEFAULT_MAX_DIGEST_CHARS / ORCA_WEBHOOK_PROMPT_HARD_LIMIT) * 100);
+
+  return (
+    <div className="space-y-4">
+      {/* Smart Routing Rules */}
+      <Card>
+        <CardHeader className="flex flex-wrap flex-row items-center justify-between gap-2">
+          <div>
+            <CardTitle>Smart Routing Rules (SourceManifest 動的 AST ビルダー)</CardTitle>
+            <CardDescription className="mt-1">
+              各ソースの <code className="font-mono">SourceManifest</code>（fields / traits / observedEntities）から条件を動的に構築します。
+              {rulesQuery.data && (
+                <span className="ml-2 font-mono">Revision #{rulesQuery.data.revisionId}</span>
+              )}
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" onClick={addRule}>
+              <Plus className="h-3.5 w-3.5" />
+              ルール追加
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => saveRulesMutation.mutate(draftTable)}
+              disabled={saveRulesMutation.isPending || Boolean(rawJsonError)}
+            >
+              <Save className="h-3.5 w-3.5" />
+              {dirty ? '変更を保存 *' : '保存済み'}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <Tabs defaultValue="visual">
+            <TabsList>
+              <TabsTrigger value="visual">Visual Rule Builder</TabsTrigger>
+              <TabsTrigger value="json">
+                <Code2 className="h-3.5 w-3.5" />
+                Raw AST JSON
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="visual" className="space-y-3">
+              {draftTable.rules.length === 0 ? (
+                <div className="rounded-md border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                  ルールがまだありません。「ルール追加」からスマートルーティング規則を作成してください。
+                </div>
+              ) : (
+                draftTable.rules.map((rule, idx) => (
+                  <div key={rule.id} className="rounded-lg border border-border bg-background/60 p-3 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
+                        <Badge variant="info" className="font-mono">
+                          P{rule.priority}
+                        </Badge>
+                        <Input
+                          aria-label={`Rule name ${rule.id}`}
+                          className="max-w-xs h-7 text-xs font-semibold"
+                          value={rule.name}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            updateDraft((prev) => ({
+                              ...prev,
+                              rules: prev.rules.map((r, i) => (i === idx ? { ...r, name: val } : r)),
+                            }));
+                          }}
+                        />
+                        <span className="font-mono text-[11px] text-muted-foreground">{rule.id}</span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 mr-2">
+                          <span className="text-[11px] text-muted-foreground">Enabled</span>
+                          <Switch
+                            aria-label={`Toggle rule ${rule.name}`}
+                            checked={rule.enabled}
+                            onCheckedChange={(checked) => {
+                              updateDraft((prev) => ({
+                                ...prev,
+                                rules: prev.rules.map((r, i) =>
+                                  i === idx ? { ...r, enabled: checked } : r,
+                                ),
+                              }));
+                            }}
+                          />
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={idx === 0}
+                          onClick={() => moveRule(idx, -1)}
+                          aria-label="Move rule up"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={idx === draftTable.rules.length - 1}
+                          onClick={() => moveRule(idx, 1)}
+                          aria-label="Move rule down"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              rules: prev.rules.filter((_, i) => i !== idx),
+                            }))
+                          }
+                          aria-label="Delete rule"
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-destructive" />
+                        </Button>
+                      </div>
+                    </div>
+
+                    {/* AST Conditions */}
+                    <RuleNodeEditor
+                      node={rule.when}
+                      manifests={manifests}
+                      observed={observed}
+                      onChange={(nextWhen) => {
+                        updateDraft((prev) => ({
+                          ...prev,
+                          rules: prev.rules.map((r, i) => (i === idx ? { ...r, when: nextWhen } : r)),
+                        }));
+                      }}
+                    />
+
+                    {/* Action configuration */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                      <span className="font-semibold text-muted-foreground">Action:</span>
+                      <NativeSelect
+                        aria-label="Rule action type"
+                        className="w-36 h-7 text-[11px]"
+                        value={rule.action.type}
+                        onChange={(e) => {
+                          const t = e.target.value as RoutingAction['type'];
+                          let nextAction: RoutingAction;
+                          if (t === 'deliver') {
+                            const bot = availableBots[0] ?? 'inbox-router';
+                            nextAction = {
+                              type: 'deliver',
+                              targetBotId: bot,
+                              webhookRef: bot,
+                              debouncePolicy: { slidingWindowMs: 1_800_000, maxWaitMs: 5_400_000 },
+                              deliverHandled: true,
+                            };
+                          } else if (t === 'drop') {
+                            nextAction = { type: 'drop', reason: 'filtered' };
+                          } else {
+                            nextAction = { type: 'store_only', reason: 'archive_only' };
+                          }
+                          updateDraft((prev) => ({
+                            ...prev,
+                            rules: prev.rules.map((r, i) =>
+                              i === idx ? { ...r, action: nextAction } : r,
+                            ),
+                          }));
+                        }}
+                      >
+                        <option value="deliver">deliver (Webhook)</option>
+                        <option value="store_only">store_only (SQLite)</option>
+                        <option value="drop">drop (廃棄)</option>
+                      </NativeSelect>
+
+                      {rule.action.type === 'deliver' && (
+                        <>
+                          <NativeSelect
+                            aria-label="Target Bot"
+                            className="w-44 h-7 text-[11px]"
+                            value={rule.action.targetBotId}
+                            onChange={(e) => {
+                              const botId = e.target.value;
+                              updateDraft((prev) => ({
+                                ...prev,
+                                rules: prev.rules.map((r, i) =>
+                                  i === idx && r.action.type === 'deliver'
+                                    ? {
+                                        ...r,
+                                        action: {
+                                          ...r.action,
+                                          targetBotId: botId,
+                                          webhookRef: botId,
+                                        },
+                                      }
+                                    : r,
+                                ),
+                              }));
+                            }}
+                          >
+                            {!availableBots.includes(rule.action.targetBotId) && (
+                              <option value={rule.action.targetBotId}>{rule.action.targetBotId}</option>
+                            )}
+                            {availableBots.map((b) => (
+                              <option key={b} value={b}>
+                                {b}
+                              </option>
+                            ))}
+                          </NativeSelect>
+
+                          <label className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                            <span>Debounce(m):</span>
+                            <Input
+                              type="number"
+                              min={0}
+                              className="w-16 h-7 text-[11px] font-mono tabular-nums"
+                              value={Math.round(
+                                (rule.action.debouncePolicy?.slidingWindowMs ?? 1_800_000) / 60_000,
+                              )}
+                              onChange={(e) => {
+                                const mins = Math.max(0, Number(e.target.value) || 0);
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  rules: prev.rules.map((r, i) =>
+                                    i === idx && r.action.type === 'deliver'
+                                      ? {
+                                          ...r,
+                                          action: {
+                                            ...r.action,
+                                            debouncePolicy: {
+                                              slidingWindowMs: mins * 60_000,
+                                              maxWaitMs:
+                                                r.action.debouncePolicy?.maxWaitMs ?? 5_400_000,
+                                              immediate: mins === 0,
+                                            },
+                                          },
+                                        }
+                                      : r,
+                                  ),
+                                }));
+                              }}
+                            />
+                          </label>
+
+                          <label className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                            <input
+                              type="checkbox"
+                              checked={rule.action.deliverHandled !== false}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  rules: prev.rules.map((r, i) =>
+                                    i === idx && r.action.type === 'deliver'
+                                      ? {
+                                          ...r,
+                                          action: { ...r.action, deliverHandled: checked },
+                                        }
+                                      : r,
+                                  ),
+                                }));
+                              }}
+                            />
+                            <span>2-Mode (deliverHandled)</span>
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+
+              {/* Default Fallback Action */}
+              <div className="rounded-md border border-border bg-muted/30 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold">Default Fallback Action:</span>
+                  <NativeSelect
+                    aria-label="Default fallback action"
+                    className="w-40 h-7 text-[11px]"
+                    value={draftTable.defaultAction.type}
+                    onChange={(e) => {
+                      const t = e.target.value as RoutingAction['type'];
+                      if (t === 'deliver') {
+                        const bot = availableBots[0] ?? 'inbox-router';
+                        updateDraft((prev) => ({
+                          ...prev,
+                          defaultAction: {
+                            type: 'deliver',
+                            targetBotId: bot,
+                            webhookRef: bot,
+                            deliverHandled: true,
+                          },
+                        }));
+                      } else if (t === 'drop') {
+                        updateDraft((prev) => ({
+                          ...prev,
+                          defaultAction: { type: 'drop', reason: 'default_drop' },
+                        }));
+                      } else {
+                        updateDraft((prev) => ({
+                          ...prev,
+                          defaultAction: { type: 'store_only', reason: 'default' },
+                        }));
+                      }
+                    }}
+                  >
+                    <option value="store_only">store_only</option>
+                    <option value="deliver">deliver</option>
+                    <option value="drop">drop</option>
+                  </NativeSelect>
+                  {draftTable.defaultAction.type === 'deliver' && (
+                    <NativeSelect
+                      aria-label="Default fallback target bot"
+                      className="w-44 h-7 text-[11px]"
+                      value={draftTable.defaultAction.targetBotId}
+                      onChange={(e) => {
+                        const bot = e.target.value;
+                        updateDraft((prev) => ({
+                          ...prev,
+                          defaultAction:
+                            prev.defaultAction.type === 'deliver'
+                              ? { ...prev.defaultAction, targetBotId: bot, webhookRef: bot }
+                              : prev.defaultAction,
+                        }));
+                      }}
+                    >
+                      {availableBots.map((b) => (
+                        <option key={b} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </NativeSelect>
+                  )}
+                </div>
+                <span className="text-[11px] text-muted-foreground">
+                  一致するルールがない場合に適用されます
+                </span>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="json" className="space-y-2">
+              <Textarea
+                aria-label="Routing table AST JSON"
+                className="min-h-[260px] font-mono text-[11px]"
+                value={rawJsonText}
+                onChange={(e) => {
+                  const text = e.target.value;
+                  setRawJsonText(text);
+                  try {
+                    const parsed = parseRoutingTable(JSON.parse(text));
+                    setDraftTable(parsed);
+                    setRawJsonError(null);
+                    setDirty(true);
+                  } catch (err) {
+                    setRawJsonError(err instanceof Error ? err.message : 'Invalid routing table JSON');
+                  }
+                }}
+              />
+              {rawJsonError && (
+                <div className="text-xs text-red-600 dark:text-red-300">{rawJsonError}</div>
+              )}
+            </TabsContent>
+          </Tabs>
+        </CardContent>
+      </Card>
+
+      {/* Dry-Run Routing Simulator */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Dry-Run Routing Simulator & Thin Trigger Payload Preview</CardTitle>
+          <CardDescription>
+            直近の保存済みメッセージまたは任意の CanonicalEnvelope JSON を用いて、ルール評価トレースと 4,096 文字予算内の Thin Trigger YAML ダイジェストを事前確認します。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <NativeSelect
+                aria-label="Sample message picker"
+                className="flex-1 min-w-[200px]"
+                defaultValue=""
+                onChange={(e) => {
+                  const idx = Number(e.target.value);
+                  const env = recentQuery.data?.envelopes[idx];
+                  if (env) {
+                    setSampleJson(JSON.stringify(env, null, 2));
+                  }
+                }}
+              >
+                <option value="">サンプル選択 (直近 {recentQuery.data?.envelopes.length ?? 0} 件)</option>
+                {(recentQuery.data?.envelopes ?? []).map((env, i) => (
+                  <option key={`${env.source}:${env.itemKey}`} value={i}>
+                    [{env.source}] {env.sender.displayName}: {env.content.normalizedText.slice(0, 40)}
+                  </option>
+                ))}
+              </NativeSelect>
+
+              <label className="inline-flex items-center gap-1.5 text-xs">
+                <input
+                  type="checkbox"
+                  checked={useDraftRules}
+                  onChange={(e) => setUseDraftRules(e.target.checked)}
+                />
+                <span>編集中ドラフトルールで評価</span>
+              </label>
+            </div>
+
+            <Textarea
+              aria-label="Dry-run envelope JSON"
+              className="min-h-[240px] font-mono text-[11px]"
+              value={sampleJson}
+              onChange={(e) => setSampleJson(e.target.value)}
+            />
+
+            {dryRunError && (
+              <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-xs text-red-600 dark:text-red-300">
+                {dryRunError}
+              </div>
+            )}
+
+            <Button onClick={() => dryRunMutation.mutate()} disabled={dryRunMutation.isPending}>
+              <Play className="h-3.5 w-3.5" />
+              Dry-Run を実行
+            </Button>
+          </div>
+
+          <div className="space-y-3">
+            {!dryRunResult ? (
+              <div className="rounded-md border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
+                「Dry-Run を実行」を押すと、マッチ結果・Predicate AST トレース・Thin Trigger ペイロードプレビューが表示されます。
+              </div>
+            ) : (
+              <>
+                <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">Decision Result</span>
+                    <Badge
+                      variant={
+                        dryRunResult.decision.action.type === 'deliver'
+                          ? 'ok'
+                          : dryRunResult.decision.action.type === 'drop'
+                            ? 'err'
+                            : 'default'
+                      }
+                    >
+                      {dryRunResult.decision.action.type}
+                      {dryRunResult.targetBotId ? ` → ${dryRunResult.targetBotId}` : ''}
+                    </Badge>
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    Matched Rule:{' '}
+                    {dryRunResult.matchedRule
+                      ? `${dryRunResult.matchedRule.name} (${dryRunResult.matchedRule.id})`
+                      : 'Default Fallback Action'}
+                  </div>
+                </div>
+
+                {/* Step-by-step Predicate AST trace */}
+                <div className="rounded-md border border-border p-3 space-y-2 max-h-48 overflow-y-auto">
+                  <div className="text-xs font-semibold">Predicate AST Evaluation Trace</div>
+                  {dryRunResult.evaluationTrace.length === 0 ? (
+                    <div className="text-[11px] text-muted-foreground">評価対象ルールがありません。</div>
+                  ) : (
+                    dryRunResult.evaluationTrace.map((ev) => (
+                      <div key={ev.ruleId} className="space-y-1 border-b border-border/60 pb-2 last:border-b-0">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium">
+                            {ev.ruleName} <span className="font-mono text-[11px] text-muted-foreground">({ev.ruleId})</span>
+                          </span>
+                          <Badge variant={ev.matched ? 'ok' : 'default'}>
+                            {ev.enabled ? (ev.matched ? 'MATCH' : 'MISS') : 'DISABLED'}
+                          </Badge>
+                        </div>
+                        {ev.trace && <TraceTree node={ev.trace} />}
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* Thin Trigger Preview + Character Budget Meter */}
+                {dryRunResult.previewPayload && (
+                  <div className="rounded-md border border-border p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold">Thin Trigger Payload & Budget Meter</span>
+                      <span
+                        data-testid="digest-char-meter"
+                        className={cn(
+                          'font-mono text-[11px] tabular-nums font-semibold',
+                          digestChars > ORCA_WEBHOOK_PROMPT_HARD_LIMIT
+                            ? 'text-red-500'
+                            : digestChars > DEFAULT_MAX_DIGEST_CHARS
+                              ? 'text-amber-500'
+                              : 'text-emerald-600 dark:text-emerald-400',
+                        )}
+                      >
+                        {digestChars.toLocaleString()} / {DEFAULT_MAX_DIGEST_CHARS.toLocaleString()} target (hard{' '}
+                        {ORCA_WEBHOOK_PROMPT_HARD_LIMIT.toLocaleString()})
+                      </span>
+                    </div>
+                    <div className="relative h-2 w-full rounded-full bg-muted overflow-hidden">
+                      <div
+                        className={cn(
+                          'h-full transition-all',
+                          digestChars > ORCA_WEBHOOK_PROMPT_HARD_LIMIT
+                            ? 'bg-red-500'
+                            : digestChars > DEFAULT_MAX_DIGEST_CHARS
+                              ? 'bg-amber-500'
+                              : 'bg-emerald-500',
+                        )}
+                        style={{ width: `${budgetPct}%` }}
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-0.5 bg-foreground/40"
+                        style={{ left: `${safeTargetPct}%` }}
+                        title={`Safe target: ${DEFAULT_MAX_DIGEST_CHARS} chars`}
+                      />
+                    </div>
+                    <pre className="max-h-56 overflow-auto rounded bg-muted/60 p-2 text-[11px] font-mono whitespace-pre-wrap break-words">
+                      {JSON.stringify(
+                        {
+                          schemaVersion: dryRunResult.previewPayload.schemaVersion,
+                          source: dryRunResult.previewPayload.source,
+                          conversationKey: dryRunResult.previewPayload.conversationKey,
+                          targetBotId: dryRunResult.previewPayload.targetBotId,
+                          handlingStatus: dryRunResult.previewPayload.handlingStatus,
+                          requiresReplyDraft: dryRunResult.previewPayload.requiresReplyDraft,
+                          triggerCount: dryRunResult.previewPayload.triggerCount,
+                        },
+                        null,
+                        2,
+                      )}
+                      {'\n\n--- body.digest (YAML) ---\n'}
+                      {dryRunResult.previewPayload.digest}
+                    </pre>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Per-Bot Webhook Manager & Signed Test Ping */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Shield className="h-4 w-4 text-primary" />
+            Per-Bot Webhook Manager & Standard Webhooks (Write-Only Vault)
+          </CardTitle>
+          <CardDescription>
+            Webhook URL と <code className="font-mono">whsec_...</code> 署名シークレットは <code className="font-mono">0600</code> Vault に保存され、サーバからはマスク値のみ返却されます。
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
+                  <th className="px-3 py-2 font-semibold">Bot ID</th>
+                  <th className="px-3 py-2 font-semibold">Orca Drift</th>
+                  <th className="px-3 py-2 font-semibold">Webhook URL (Masked)</th>
+                  <th className="px-3 py-2 font-semibold">Signing Secret</th>
+                  <th className="px-3 py-2 font-semibold">Last Test</th>
+                  <th className="px-3 py-2 font-semibold text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mergedWebhooks.map((w) => {
+                  const driftWarnings = (topologyQuery.data?.warnings ?? []).filter(
+                    (warn) => warn.entityId === w.botId,
+                  );
+                  return (
+                    <tr key={w.botId} className="border-b border-border/70 hover:bg-muted/30">
+                      <td className="px-3 py-2 font-semibold">{w.botId}</td>
+                      <td className="px-3 py-2">
+                        {driftWarnings.length > 0 ? (
+                          <Badge variant="warn" title={driftWarnings.map((d) => d.message).join('\n')}>
+                            <AlertTriangle className="h-3 w-3" />
+                            {driftWarnings.length} drift
+                          </Badge>
+                        ) : w.urlConfigured && w.secretConfigured ? (
+                          <Badge variant="ok">Synced</Badge>
+                        ) : (
+                          <Badge variant="default">Incomplete</Badge>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px]">
+                        {w.urlConfigured ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5">{w.maskedUrl ?? 'Configured'}</span>
+                        ) : (
+                          <span className="text-muted-foreground">Not set</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px]">
+                        {w.secretConfigured ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5">
+                            {w.maskedSecret ?? 'whsec_****'}
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground">Not set</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-[11px] tabular-nums">
+                        {w.lastTestResult ? (
+                          <div className="space-y-0.5">
+                            <Badge variant={w.lastTestResult.ok ? 'ok' : 'err'}>
+                              {w.lastTestResult.ok ? 'OK' : 'FAIL'} · HTTP {w.lastTestResult.statusCode ?? '—'} (
+                              {w.lastTestResult.latencyMs ?? 0}ms)
+                            </Badge>
+                            <div className="text-[10px] text-muted-foreground">
+                              {formatDateTimeLocal(w.lastTestResult.testedAt)}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              setEditingBotId(w.botId);
+                              setWebhookUrlInput('');
+                              setWebhookSecretInput('');
+                            }}
+                          >
+                            URL / Secret 設定
+                          </Button>
+                          <Button
+                            size="sm"
+                            disabled={!w.urlConfigured || testWebhookMutation.isPending}
+                            onClick={() => testWebhookMutation.mutate(w.botId)}
+                          >
+                            <Send className="h-3 w-3" />
+                            署名付き疎通テスト
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Write-Only Webhook Secret Dialog */}
+      <Dialog open={editingBotId !== null} onOpenChange={(open) => !open && setEditingBotId(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Webhook 設定更新 (Write-Only): {editingBotId}</DialogTitle>
+            <DialogDescription>
+              入力した値のみ上書きされます（空欄のまま送信した項目は変更されません）。平文シークレットは保存後に再表示されません。
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            className="space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!editingBotId) return;
+              updateWebhookMutation.mutate({
+                botId: editingBotId,
+                ...(webhookUrlInput.trim() ? { url: webhookUrlInput.trim() } : {}),
+                ...(webhookSecretInput.trim() ? { signingSecret: webhookSecretInput.trim() } : {}),
+              });
+            }}
+          >
+            <div className="space-y-1">
+              <label htmlFor="webhook-url-input" className="text-xs font-medium">
+                Webhook URL
+              </label>
+              <Input
+                id="webhook-url-input"
+                type="url"
+                placeholder="https://127.0.0.1:.../hooks/..."
+                value={webhookUrlInput}
+                onChange={(e) => setWebhookUrlInput(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="webhook-secret-input" className="text-xs font-medium">
+                Signing Secret (<code className="font-mono">whsec_...</code>)
+              </label>
+              <Input
+                id="webhook-secret-input"
+                type="password"
+                placeholder="whsec_..."
+                value={webhookSecretInput}
+                onChange={(e) => setWebhookSecretInput(e.target.value)}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" variant="outline" onClick={() => setEditingBotId(null)}>
+                キャンセル
+              </Button>
+              <Button type="submit" disabled={updateWebhookMutation.isPending}>
+                Vault に保存
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

@@ -1,0 +1,1203 @@
+import * as React from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Background,
+  Controls,
+  Handle,
+  MarkerType,
+  Position,
+  ReactFlow,
+  type Edge,
+  type Node,
+  type NodeProps,
+} from '@xyflow/react';
+import {
+  Activity,
+  AlertTriangle,
+  Bot,
+  Cpu,
+  Database,
+  Play,
+  RefreshCw,
+  Send,
+  Server,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
+import { api } from '@/api/client';
+import type {
+  ExtensionStage,
+  McpClientTelemetryRecord,
+  OutboxBatchRecord,
+  PollerRuntimeState,
+  TopologyResponse,
+} from '@/api/types';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { useToast } from '@/components/ui/toast';
+import {
+  cn,
+  formatBytes,
+  formatDateTimeLocal,
+  formatDurationMs,
+  formatRelativeAge,
+} from '@/lib/utils';
+
+export type ConsoleTabId = 'topology' | 'routing' | 'config' | 'metrics';
+
+interface TopologyScreenProps {
+  onNavigateTab: (tab: ConsoleTabId) => void;
+}
+
+type DetailSelection =
+  | { kind: 'discord' }
+  | { kind: 'poller'; source: string }
+  | { kind: 'router' }
+  | { kind: 'daemon_mcp' }
+  | { kind: 'bot'; botId: string }
+  | { kind: 'direct_mcp'; name: string }
+  | { kind: 'skills' };
+
+interface FlowCardNodeData extends Record<string, unknown> {
+  title: string;
+  subtitle?: string;
+  badgeText: string;
+  badgeVariant: 'ok' | 'warn' | 'err' | 'info' | 'default';
+  metaLines: string[];
+  driftCount?: number;
+  iconKind: 'source' | 'router' | 'bot' | 'mcp' | 'skill' | 'db';
+  selection: DetailSelection;
+  onSelect: (sel: DetailSelection) => void;
+}
+
+function FlowCardNode({ data }: NodeProps<Node<FlowCardNodeData>>) {
+  const Icon =
+    data.iconKind === 'router'
+      ? Cpu
+      : data.iconKind === 'bot'
+        ? Bot
+        : data.iconKind === 'mcp'
+          ? Server
+          : data.iconKind === 'db'
+            ? Database
+            : data.iconKind === 'skill'
+              ? Wrench
+              : Activity;
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => data.onSelect(data.selection)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          data.onSelect(data.selection);
+        }
+      }}
+      className={cn(
+        'w-[238px] rounded-lg border bg-card p-2.5 text-left shadow-xs transition-colors hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer',
+        data.driftCount && data.driftCount > 0 ? 'border-amber-500/60' : 'border-border',
+      )}
+    >
+      <Handle type="target" position={Position.Left} className="!h-2 !w-2 !bg-border" />
+      <Handle type="source" position={Position.Right} className="!h-2 !w-2 !bg-border" />
+      <div className="flex items-start justify-between gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Icon className="h-3.5 w-3.5 text-primary shrink-0" />
+          <span className="truncate text-xs font-semibold">{data.title}</span>
+        </div>
+        <Badge variant={data.badgeVariant} className="shrink-0">
+          {data.badgeText}
+        </Badge>
+      </div>
+      {data.subtitle && (
+        <div className="mt-1 truncate text-[11px] text-muted-foreground font-mono">
+          {data.subtitle}
+        </div>
+      )}
+      <div className="mt-1.5 space-y-0.5 text-[11px] text-muted-foreground tabular-nums">
+        {data.metaLines.map((line, i) => (
+          <div key={i} className="truncate">
+            {line}
+          </div>
+        ))}
+      </div>
+      {data.driftCount !== undefined && data.driftCount > 0 && (
+        <div className="mt-1.5 flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-300">
+          <AlertTriangle className="h-3 w-3" />
+          <span>{data.driftCount} config drift warning(s)</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const NODE_TYPES = {
+  flowCard: FlowCardNode,
+};
+
+function extensionStageBadge(stage: ExtensionStage | undefined): {
+  label: string;
+  variant: 'ok' | 'warn' | 'err' | 'default';
+} {
+  switch (stage) {
+    case 'gateway_ready':
+      return { label: 'gateway_ready', variant: 'ok' };
+    case 'cdp_detached':
+      return { label: 'cdp_detached', variant: 'warn' };
+    case 'no_target_tab':
+      return { label: 'no_target_tab', variant: 'warn' };
+    case 'disconnected':
+    default:
+      return { label: 'disconnected', variant: 'err' };
+  }
+}
+
+function cleMfaBadge(poller: PollerRuntimeState | undefined): {
+  label: string;
+  variant: 'ok' | 'warn' | 'err' | 'default';
+  days: number | null;
+} {
+  const daysRaw = poller?.healthDetail?.mfaRemainingDaysEstimate;
+  const days = typeof daysRaw === 'number' && Number.isFinite(daysRaw) ? daysRaw : null;
+  if (!poller) return { label: 'unknown', variant: 'default', days: null };
+  if (poller.authStatus === 'mfa_required' || poller.authStatus === 'auth_failed') {
+    return { label: `${poller.authStatus} (0d)`, variant: 'err', days: 0 };
+  }
+  if (!poller.enabled) {
+    return { label: 'disabled', variant: 'default', days };
+  }
+  if (days === null) {
+    return { label: poller.authStatus, variant: 'ok', days: null };
+  }
+  if (days <= 0) {
+    return { label: 'MFA expired (0d)', variant: 'err', days };
+  }
+  if (days <= 7) {
+    return { label: `MFA 残 ${days} 日`, variant: 'warn', days };
+  }
+  return { label: `MFA 残 ${days} 日`, variant: 'ok', days };
+}
+
+function handlingBadgeVariant(status: string): 'ok' | 'warn' | 'info' | 'default' {
+  if (status === 'unreplied') return 'warn';
+  if (status === 'owner_replied' || status === 'owner_acknowledged') return 'ok';
+  if (status === 'peer_handled') return 'info';
+  return 'default';
+}
+
+export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
+  const { pushToast } = useToast();
+  const queryClient = useQueryClient();
+  const [selected, setSelected] = React.useState<DetailSelection | null>(null);
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+
+  React.useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 5_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const topologyQuery = useQuery({
+    queryKey: ['topology'],
+    queryFn: () => api.getTopology(false),
+    refetchInterval: 30_000,
+  });
+
+  const outboxQuery = useQuery({
+    queryKey: ['outbox'],
+    queryFn: () => api.getOutbox(undefined, 100),
+    refetchInterval: 10_000,
+  });
+
+  const metricsQuery = useQuery({
+    queryKey: ['metrics', 24],
+    queryFn: () => api.getMetrics(24),
+    refetchInterval: 30_000,
+  });
+
+  const webhooksQuery = useQuery({
+    queryKey: ['webhooks'],
+    queryFn: () => api.getWebhooks(),
+  });
+
+  const storageQuery = useQuery({
+    queryKey: ['storage-policies'],
+    queryFn: () => api.getStoragePolicies(),
+  });
+
+  const refreshMutation = useMutation({
+    mutationFn: () => api.getTopology(true),
+    onSuccess: (data) => {
+      queryClient.setQueryData(['topology'], data);
+      pushToast({ title: 'トポロジを更新しました', tone: 'success' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'トポロジ更新に失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const triggerPollerMutation = useMutation({
+    mutationFn: (source: string) => api.triggerPoller(source, true),
+    onSuccess: (_data, source) => {
+      void queryClient.invalidateQueries({ queryKey: ['topology'] });
+      void queryClient.invalidateQueries({ queryKey: ['pollers'] });
+      void queryClient.invalidateQueries({ queryKey: ['outbox'] });
+      pushToast({ title: `${source} の即時同期を実行しました`, tone: 'success' });
+    },
+    onError: (err, source) => {
+      pushToast({
+        title: `${source} 同期エラー`,
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const flushMutation = useMutation({
+    mutationFn: (batchId: string) => api.flushOutbox(batchId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['outbox'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit-events'] });
+      void queryClient.invalidateQueries({ queryKey: ['metrics'] });
+      pushToast({ title: 'Outbox バッチを即時配送しました', tone: 'success' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'Flush に失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const cancelMutation = useMutation({
+    mutationFn: (batchId: string) => api.cancelOutbox(batchId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['outbox'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit-events'] });
+      pushToast({ title: '待機バッチを破棄しました', tone: 'info' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: '破棄に失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const testWebhookMutation = useMutation({
+    mutationFn: (botId: string) => api.testWebhook(botId),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+      pushToast({
+        title: `${res.botId} 疎通テスト: ${res.ok ? '成功' : '失敗'}`,
+        description: `HTTP ${res.statusCode ?? '—'} · ${res.latencyMs ?? 0}ms`,
+        tone: res.ok ? 'success' : 'error',
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'Webhook テスト失敗',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const topology = topologyQuery.data;
+  const pollers = topology?.pollers ?? [];
+  const pollerMap = new Map(pollers.map((p) => [p.source, p]));
+  const webhooks = webhooksQuery.data?.webhooks ?? [];
+  const webhookByBot = new Map(webhooks.map((w) => [w.botId, w]));
+  const mcpByBot = new Map<string, McpClientTelemetryRecord>(
+    (topology?.mcpClients ?? []).map((c) => [c.botId, c]),
+  );
+
+  const batches = outboxQuery.data?.batches ?? [];
+  const pendingBatches = batches.filter((b) => b.status === 'pending' || b.status === 'delivering');
+  const outboxCounts = outboxQuery.data?.counts ?? {
+    pending: 0,
+    delivering: 0,
+    delivered: 0,
+    dead_letter: 0,
+    canceled: 0,
+  };
+
+  // Compute 24h KPI summaries from metrics
+  const metrics = metricsQuery.data?.metrics ?? [];
+  let ingestedTotal = 0;
+  const ingestedBySource: Record<string, number> = {};
+  let deliveredTotal = 0;
+  let deliveredLatencySum = 0;
+  let failedTotal = 0;
+  let mcpCallsTotal = 0;
+  let mcpLatencySum = 0;
+
+  for (const m of metrics) {
+    if (m.pipeline !== 'mcp') {
+      if (m.metric === 'ingested') {
+        ingestedTotal += m.count;
+        ingestedBySource[m.pipeline] = (ingestedBySource[m.pipeline] ?? 0) + m.count;
+      } else if (m.metric === 'delivered') {
+        deliveredTotal += m.count;
+        deliveredLatencySum += m.sumLatencyMs;
+      } else if (m.metric === 'dead_lettered' || m.metric === 'delivery_failed') {
+        failedTotal += m.count;
+      }
+    } else if (m.metric === 'tool_calls') {
+      mcpCallsTotal += m.count;
+      mcpLatencySum += m.sumLatencyMs;
+    }
+  }
+
+  const avgDeliveryMs = deliveredTotal > 0 ? Math.round(deliveredLatencySum / deliveredTotal) : null;
+  const avgMcpMs = mcpCallsTotal > 0 ? Math.round(mcpLatencySum / mcpCallsTotal) : null;
+
+  const shortestDueMs = React.useMemo(() => {
+    if (pendingBatches.length === 0) return null;
+    let min = Infinity;
+    for (const b of pendingBatches) {
+      const due = Date.parse(b.dueAt);
+      if (Number.isFinite(due)) {
+        min = Math.min(min, Math.max(0, due - nowMs));
+      }
+    }
+    return Number.isFinite(min) ? min : null;
+  }, [pendingBatches, nowMs]);
+
+  const clePoller = pollerMap.get('cle');
+  const gmailCleTriggerCount =
+    typeof clePoller?.healthDetail?.syncRequestedCount === 'number'
+      ? clePoller.healthDetail.syncRequestedCount
+      : 0;
+
+  // Collect all bots from topology nodes + webhooks
+  const botIds = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const n of topology?.nodes ?? []) {
+      if (n.kind === 'bot') set.add(n.label);
+    }
+    for (const b of topology?.orca.bots ?? []) {
+      set.add(b.name);
+    }
+    for (const w of webhooks) {
+      set.add(w.botId);
+    }
+    for (const c of topology?.mcpClients ?? []) {
+      if (c.botId !== 'unknown') set.add(c.botId);
+    }
+    return [...set].sort();
+  }, [topology, webhooks]);
+
+  const { flowNodes, flowEdges } = React.useMemo(() => {
+    const nodes: Node<FlowCardNodeData>[] = [];
+    const edges: Edge[] = [];
+
+    const ext = topology?.extension;
+    const extBadge = extensionStageBadge(ext?.stage);
+    nodes.push({
+      id: 'source:discord',
+      type: 'flowCard',
+      position: { x: 20, y: 20 },
+      data: {
+        title: 'Discord → Chrome Extension',
+        subtitle: ext?.extensionVersion ? `v${ext.extensionVersion}` : 'CDP Push',
+        badgeText: extBadge.label,
+        badgeVariant: extBadge.variant,
+        metaLines: [
+          `HB: ${formatRelativeAge(ext?.lastHeartbeatAt, nowMs)}`,
+          `Tabs: ${ext?.tabsCount ?? 0} · CDP: ${ext?.cdpAttachedCount ?? 0} · GW: ${ext?.gatewayReadyCount ?? 0}`,
+        ],
+        iconKind: 'source',
+        selection: { kind: 'discord' },
+        onSelect: setSelected,
+      },
+    });
+    edges.push({
+      id: 'e-discord-router',
+      source: 'source:discord',
+      target: 'router:smart',
+      label: 'push',
+      markerEnd: { type: MarkerType.ArrowClosed },
+      animated: ext?.stage === 'gateway_ready',
+    });
+
+    const gchat = pollerMap.get('google_chat');
+    nodes.push({
+      id: 'source:google_chat',
+      type: 'flowCard',
+      position: { x: 20, y: 150 },
+      data: {
+        title: 'Google Chat Poller',
+        subtitle: gchat ? `${Math.round(gchat.intervalMs / 1000)}s interval` : 'poll',
+        badgeText: gchat?.running ? 'polling' : gchat?.enabled ? gchat.authStatus : 'disabled',
+        badgeVariant:
+          gchat?.authStatus === 'auth_required' || gchat?.authStatus === 'auth_failed'
+            ? 'err'
+            : gchat?.enabled
+              ? 'ok'
+              : 'default',
+        metaLines: [
+          `Last: ${formatRelativeAge(gchat?.lastPolledAt, nowMs)} (${formatDurationMs(gchat?.lastLatencyMs)})`,
+          `Errors: ${gchat?.consecutiveFailures ?? 0}`,
+        ],
+        iconKind: 'source',
+        selection: { kind: 'poller', source: 'google_chat' },
+        onSelect: setSelected,
+      },
+    });
+    edges.push({
+      id: 'e-gchat-router',
+      source: 'source:google_chat',
+      target: 'router:smart',
+      label: 'poll',
+      markerEnd: { type: MarkerType.ArrowClosed },
+    });
+
+    const gmail = pollerMap.get('gmail');
+    nodes.push({
+      id: 'source:gmail',
+      type: 'flowCard',
+      position: { x: 20, y: 280 },
+      data: {
+        title: 'Gmail Poller',
+        subtitle: gmail ? `${Math.round(gmail.intervalMs / 1000)}s interval` : 'poll',
+        badgeText: gmail?.running ? 'polling' : gmail?.enabled ? gmail.authStatus : 'disabled',
+        badgeVariant:
+          gmail?.authStatus === 'auth_required' || gmail?.authStatus === 'auth_failed'
+            ? 'err'
+            : gmail?.enabled
+              ? 'ok'
+              : 'default',
+        metaLines: [
+          `Last: ${formatRelativeAge(gmail?.lastPolledAt, nowMs)} (${formatDurationMs(gmail?.lastLatencyMs)})`,
+          `CLE triggers: ${gmailCleTriggerCount}`,
+        ],
+        iconKind: 'source',
+        selection: { kind: 'poller', source: 'gmail' },
+        onSelect: setSelected,
+      },
+    });
+    edges.push({
+      id: 'e-gmail-router',
+      source: 'source:gmail',
+      target: 'router:smart',
+      label: 'poll',
+      markerEnd: { type: MarkerType.ArrowClosed },
+    });
+    edges.push({
+      id: 'e-gmail-cle',
+      source: 'source:gmail',
+      target: 'source:cle',
+      label: `source.sync_requested (${gmailCleTriggerCount})`,
+      style: { strokeDasharray: '4 3' },
+      markerEnd: { type: MarkerType.ArrowClosed },
+    });
+
+    const mfaBadge = cleMfaBadge(clePoller);
+    nodes.push({
+      id: 'source:cle',
+      type: 'flowCard',
+      position: { x: 20, y: 420 },
+      data: {
+        title: 'CLE (LMS)',
+        subtitle: `Daily ${String(clePoller?.healthDetail?.dailySyncTimeJst ?? '03:45')} JST`,
+        badgeText: mfaBadge.label,
+        badgeVariant: mfaBadge.variant,
+        metaLines: [
+          `Last sync: ${formatRelativeAge(clePoller?.lastPolledAt, nowMs)}`,
+          `Courses: ${String(clePoller?.healthDetail?.coursesCount ?? 0)}`,
+        ],
+        iconKind: 'source',
+        selection: { kind: 'poller', source: 'cle' },
+        onSelect: setSelected,
+      },
+    });
+    edges.push({
+      id: 'e-cle-router',
+      source: 'source:cle',
+      target: 'router:smart',
+      label: 'hybrid',
+      markerEnd: { type: MarkerType.ArrowClosed },
+    });
+
+    // Column 2: Daemon Core & Smart Router + Daemon /mcp
+    const routerNode = topology?.nodes.find((n) => n.id === 'router:smart');
+    const rulesCount = typeof routerNode?.meta?.rulesCount === 'number' ? routerNode.meta.rulesCount : 0;
+    nodes.push({
+      id: 'router:smart',
+      type: 'flowCard',
+      position: { x: 330, y: 130 },
+      data: {
+        title: 'Smart Router & Outbox',
+        subtitle: `bridge-daemon · ${rulesCount} rules`,
+        badgeText: storageQuery.data?.stats.ftsEnabled ? 'FTS5 Active' : 'Active',
+        badgeVariant: 'ok',
+        metaLines: [
+          `Pending windows: ${outboxCounts.pending} · DLQ: ${outboxCounts.dead_letter}`,
+          `24h: ${ingestedTotal} in / ${deliveredTotal} sent`,
+        ],
+        iconKind: 'router',
+        selection: { kind: 'router' },
+        onSelect: setSelected,
+      },
+    });
+
+    nodes.push({
+      id: 'daemon:mcp',
+      type: 'flowCard',
+      position: { x: 330, y: 310 },
+      data: {
+        title: 'Daemon /mcp & SQLite',
+        subtitle: 'Orca-managed MCP Host',
+        badgeText: `${topology?.mcpClients.length ?? 0} clients`,
+        badgeVariant: 'info',
+        metaLines: [
+          `24h calls: ${mcpCallsTotal} (avg ${avgMcpMs ?? '—'}ms)`,
+          `DB: ${formatBytes(storageQuery.data?.stats.dbSizeBytes ?? 0)}`,
+        ],
+        iconKind: 'db',
+        selection: { kind: 'daemon_mcp' },
+        onSelect: setSelected,
+      },
+    });
+
+    // Column 3: Webhooks & Orca Bots
+    const botList = botIds.length > 0 ? botIds : ['inbox-router'];
+    botList.forEach((botId, idx) => {
+      const wh = webhookByBot.get(botId);
+      const client = mcpByBot.get(botId);
+      const botWarnings = (topology?.warnings ?? []).filter((w) => w.entityId === botId);
+      const configured = Boolean(wh?.urlConfigured && wh?.secretConfigured);
+      const orcaBot = topology?.orca.bots.find((b) => b.name === botId);
+      const y = 30 + idx * 140;
+
+      nodes.push({
+        id: `bot:${botId}`,
+        type: 'flowCard',
+        position: { x: 640, y },
+        data: {
+          title: botId,
+          subtitle: orcaBot ? `Orca Bot (${orcaBot.status ?? 'active'})` : 'Webhook Target',
+          badgeText: configured ? 'Signed WH' : wh?.urlConfigured ? 'No whsec_' : 'Unconfigured',
+          badgeVariant: configured ? 'ok' : wh?.urlConfigured ? 'warn' : 'default',
+          metaLines: [
+            wh?.lastTestResult
+              ? `Test: ${wh.lastTestResult.ok ? 'OK' : 'ERR'} (${wh.lastTestResult.latencyMs ?? 0}ms)`
+              : 'Test: not run',
+            client
+              ? `MCP: ${client.totalCalls} calls (${client.avgLatencyMs}ms)`
+              : 'MCP: 0 calls',
+          ],
+          driftCount: botWarnings.length,
+          iconKind: 'bot',
+          selection: { kind: 'bot', botId },
+          onSelect: setSelected,
+        },
+      });
+
+      edges.push({
+        id: `e-router-bot-${botId}`,
+        source: 'router:smart',
+        target: `bot:${botId}`,
+        label: configured ? 'webhook' : 'route',
+        markerEnd: { type: MarkerType.ArrowClosed },
+      });
+
+      if (client || orcaBot) {
+        edges.push({
+          id: `e-bot-mcp-${botId}`,
+          source: `bot:${botId}`,
+          target: 'daemon:mcp',
+          label: client ? `Orca MCP (${client.totalCalls})` : 'Orca MCP',
+          style: { stroke: '#2563eb' },
+          markerEnd: { type: MarkerType.ArrowClosed },
+        });
+      }
+    });
+
+    // Column 4: Direct MCP servers & Built-in CLI/Skills
+    const directServers = topology?.agent.mcpServers ?? [];
+    directServers.forEach((srv, idx) => {
+      const y = 30 + idx * 120;
+      nodes.push({
+        id: `direct-mcp:${srv.name}`,
+        type: 'flowCard',
+        position: { x: 940, y },
+        data: {
+          title: `Direct MCP: ${srv.name}`,
+          subtitle: srv.urlDisplay ?? srv.command ?? srv.transport,
+          badgeText: srv.disabled ? 'disabled' : srv.transport,
+          badgeVariant: srv.disabled ? 'default' : 'warn',
+          metaLines: [
+            'Agent direct (bypass Daemon /mcp)',
+            `Disabled tools: ${srv.disabledTools.length}`,
+          ],
+          iconKind: 'mcp',
+          selection: { kind: 'direct_mcp', name: srv.name },
+          onSelect: setSelected,
+        },
+      });
+      if (botList[0]) {
+        edges.push({
+          id: `e-agent-direct-${srv.name}`,
+          source: `bot:${botList[0]}`,
+          target: `direct-mcp:${srv.name}`,
+          label: 'direct MCP',
+          style: { strokeDasharray: '5 4' },
+          markerEnd: { type: MarkerType.ArrowClosed },
+        });
+      }
+    });
+
+    const skillsCount = topology?.agent.skills.length ?? 0;
+    nodes.push({
+      id: 'agent:skills',
+      type: 'flowCard',
+      position: { x: 940, y: 30 + directServers.length * 120 + 20 },
+      data: {
+        title: 'Built-in CLI & Skills',
+        subtitle: 'AI Agent Plugins',
+        badgeText: `${skillsCount} skills`,
+        badgeVariant: 'info',
+        metaLines: [
+          skillsCount > 0
+            ? topology!.agent.skills
+                .slice(0, 2)
+                .map((s) => s.name)
+                .join(', ')
+            : 'No plugin skills detected',
+        ],
+        iconKind: 'skill',
+        selection: { kind: 'skills' },
+        onSelect: setSelected,
+      },
+    });
+
+    return { flowNodes: nodes, flowEdges: edges };
+  }, [
+    topology,
+    pollerMap,
+    nowMs,
+    gmailCleTriggerCount,
+    clePoller,
+    storageQuery.data,
+    outboxCounts.pending,
+    outboxCounts.dead_letter,
+    ingestedTotal,
+    deliveredTotal,
+    mcpCallsTotal,
+    avgMcpMs,
+    botIds,
+    webhookByBot,
+    mcpByBot,
+  ]);
+
+  const renderDetailSheetContent = (sel: DetailSelection, topo: TopologyResponse | undefined) => {
+    if (sel.kind === 'discord') {
+      const ext = topo?.extension;
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Heartbeat Stage</span>
+            <Badge variant={extensionStageBadge(ext?.stage).variant}>{ext?.stage ?? 'disconnected'}</Badge>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Last Heartbeat</span>
+            <span className="font-mono tabular-nums">{formatRelativeAge(ext?.lastHeartbeatAt, nowMs)}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Auto-Attach / Decode Errors / Queue</span>
+            <span className="font-mono tabular-nums">
+              {String(ext?.autoAttachEnabled ?? false)} / {ext?.decodeErrors ?? 0} / {ext?.queueDepth ?? 0}
+            </span>
+          </div>
+          <div className="space-y-1.5 pt-2 border-t border-border">
+            <div className="font-semibold">Attached Tabs ({ext?.tabs.length ?? 0})</div>
+            {(ext?.tabs.length ?? 0) === 0 ? (
+              <p className="text-muted-foreground">Discord タブは検出されていません。</p>
+            ) : (
+              ext?.tabs.map((tab) => (
+                <div key={tab.tabId} className="rounded border border-border p-2 space-y-1">
+                  <div className="flex justify-between font-mono">
+                    <span>Tab #{tab.tabId}</span>
+                    <span>{tab.gatewayReady ? 'Gateway READY' : tab.cdpAttached ? 'CDP Attached' : 'Idle'}</span>
+                  </div>
+                  {tab.url && <div className="truncate text-[11px] text-muted-foreground">{tab.url}</div>}
+                </div>
+              ))
+            )}
+          </div>
+          <div className="pt-2 flex gap-2">
+            <Button size="sm" variant="outline" onClick={() => onNavigateTab('config')}>
+              設定・保持ポリシーへ
+            </Button>
+          </div>
+        </div>
+      );
+    }
+
+    if (sel.kind === 'poller') {
+      const poller = pollerMap.get(sel.source);
+      const isCle = sel.source === 'cle';
+      const mfa = isCle ? cleMfaBadge(poller) : null;
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Auth / Health</span>
+            <Badge variant={isCle && mfa ? mfa.variant : poller?.enabled ? 'ok' : 'default'}>
+              {isCle && mfa ? mfa.label : poller?.authStatus ?? 'unknown'}
+            </Badge>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Polling Interval</span>
+            <span className="font-mono tabular-nums">{formatDurationMs(poller?.intervalMs)}</span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Last Poll / Latency</span>
+            <span className="font-mono tabular-nums">
+              {formatRelativeAge(poller?.lastPolledAt, nowMs)} ({formatDurationMs(poller?.lastLatencyMs)})
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Consecutive Failures</span>
+            <span className="font-mono tabular-nums">{poller?.consecutiveFailures ?? 0}</span>
+          </div>
+          {poller?.lastError && (
+            <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-red-600 dark:text-red-300">
+              {poller.lastError}
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2 pt-2 border-t border-border">
+            <Button
+              size="sm"
+              onClick={() => triggerPollerMutation.mutate(sel.source)}
+              disabled={triggerPollerMutation.isPending}
+            >
+              <Play className="h-3 w-3" />
+              {isCle ? 'Sync Now' : 'Poll Now'}
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => onNavigateTab('config')}>
+              認証・ポーリング設定へ
+            </Button>
+          </div>
+        </div>
+      );
+    }
+
+    if (sel.kind === 'bot') {
+      const wh = webhookByBot.get(sel.botId);
+      const client = mcpByBot.get(sel.botId);
+      const botWarnings = (topo?.warnings ?? []).filter((w) => w.entityId === sel.botId);
+      const toolsInfo = topo?.orca.toolsByBot[sel.botId];
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Webhook Vault</span>
+            <Badge variant={wh?.urlConfigured && wh?.secretConfigured ? 'ok' : 'warn'}>
+              {wh?.urlConfigured ? (wh.secretConfigured ? 'Configured + Signed' : 'Missing whsec_') : 'Not Configured'}
+            </Badge>
+          </div>
+          {wh?.maskedUrl && (
+            <div className="font-mono text-[11px] bg-muted rounded px-2 py-1">{wh.maskedUrl}</div>
+          )}
+          {botWarnings.length > 0 && (
+            <div className="space-y-1">
+              <div className="font-semibold text-amber-600 dark:text-amber-300">Drift Warnings</div>
+              {botWarnings.map((w, i) => (
+                <div key={i} className="rounded border border-amber-500/40 bg-amber-500/10 p-2">
+                  {w.message}
+                </div>
+              ))}
+            </div>
+          )}
+          {client && (
+            <div className="space-y-1.5 pt-2 border-t border-border">
+              <div className="font-semibold">
+                Daemon /mcp Telemetry ({client.totalCalls} calls · avg {client.avgLatencyMs}ms)
+              </div>
+              {Object.entries(client.tools).map(([toolName, stat]) => (
+                <div key={toolName} className="flex justify-between font-mono text-[11px] bg-muted/60 rounded px-2 py-1">
+                  <span>{toolName}</span>
+                  <span className="tabular-nums">
+                    {stat.calls} calls / {stat.errors} err
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {toolsInfo && (
+            <div className="space-y-1 pt-2 border-t border-border">
+              <div className="font-semibold">Orca Bot Tools</div>
+              <div className="text-muted-foreground">
+                Own: {toolsInfo.own.join(', ') || '—'} · Inherited: {toolsInfo.inherited.join(', ') || '—'}
+              </div>
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2 pt-2">
+            {wh?.urlConfigured && (
+              <Button
+                size="sm"
+                onClick={() => testWebhookMutation.mutate(sel.botId)}
+                disabled={testWebhookMutation.isPending}
+              >
+                <Send className="h-3 w-3" />
+                Test Webhook
+              </Button>
+            )}
+            <Button size="sm" variant="outline" onClick={() => onNavigateTab('routing')}>
+              ルーティング・Webhook設定へ
+            </Button>
+          </div>
+        </div>
+      );
+    }
+
+    if (sel.kind === 'daemon_mcp') {
+      const clients = topo?.mcpClients ?? [];
+      return (
+        <div className="space-y-3 text-xs">
+          <div className="flex justify-between">
+            <span className="text-muted-foreground">Active MCP Clients</span>
+            <span className="font-mono tabular-nums">{clients.length}</span>
+          </div>
+          {clients.map((c) => (
+            <div key={c.botId} className="rounded border border-border p-2 space-y-1">
+              <div className="flex justify-between font-semibold">
+                <span>{c.botId}</span>
+                <span className="font-mono tabular-nums">
+                  {c.totalCalls} calls · {c.avgLatencyMs}ms
+                </span>
+              </div>
+              <div className="text-[11px] text-muted-foreground font-mono">Last: {c.lastMethod}</div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    if (sel.kind === 'direct_mcp') {
+      const srv = topo?.agent.mcpServers.find((s) => s.name === sel.name);
+      return (
+        <div className="space-y-2 text-xs">
+          <div className="flex justify-between">
+            <span className="text-muted-foreground">Transport</span>
+            <Badge>{srv?.transport ?? 'unknown'}</Badge>
+          </div>
+          <div className="font-mono text-[11px] bg-muted rounded px-2 py-1 break-all">
+            {srv?.urlDisplay ?? srv?.command ?? '—'}
+          </div>
+          <p className="text-muted-foreground">
+            Agent が Daemon /mcp を経由せず直接接続する MCP サーバー設定です（秘密情報はマスクされています）。
+          </p>
+        </div>
+      );
+    }
+
+    if (sel.kind === 'skills') {
+      const skills = topo?.agent.skills ?? [];
+      return (
+        <div className="space-y-2 text-xs">
+          {skills.length === 0 ? (
+            <p className="text-muted-foreground">検出されたプラグインスキルはありません。</p>
+          ) : (
+            skills.map((s) => (
+              <div key={`${s.plugin}:${s.name}`} className="rounded border border-border p-2">
+                <div className="font-semibold">
+                  {s.name} <span className="font-mono text-[11px] text-muted-foreground">({s.plugin})</span>
+                </div>
+                {s.description && <div className="text-[11px] text-muted-foreground mt-0.5">{s.description}</div>}
+              </div>
+            ))
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="space-y-3 text-xs">
+        <div className="flex justify-between">
+          <span className="text-muted-foreground">Pending / Delivering</span>
+          <span className="font-mono tabular-nums">
+            {outboxCounts.pending} / {outboxCounts.delivering}
+          </span>
+        </div>
+        <div className="flex justify-between">
+          <span className="text-muted-foreground">Dead Letter (DLQ)</span>
+          <span className="font-mono tabular-nums">{outboxCounts.dead_letter}</span>
+        </div>
+        <div className="flex gap-2 pt-2">
+          <Button size="sm" onClick={() => onNavigateTab('routing')}>
+            スマートルーティング編集へ
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => onNavigateTab('metrics')}>
+            監査ログ / DLQ へ
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* KPI Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <Card>
+          <CardHeader className="pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">24h 受信イベント総数</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold tabular-nums font-mono">{ingestedTotal.toLocaleString()}</div>
+            <div className="mt-1 text-[11px] text-muted-foreground truncate tabular-nums">
+              {Object.entries(ingestedBySource)
+                .map(([k, v]) => `${k}: ${v}`)
+                .join(' · ') || 'No ingested events yet'}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">24h Webhook 配送</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold tabular-nums font-mono">
+              {deliveredTotal} <span className="text-sm font-normal text-muted-foreground">/ {deliveredTotal + failedTotal}</span>
+            </div>
+            <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
+              平均レイテンシ: {avgDeliveryMs !== null ? `${avgDeliveryMs}ms` : '—'} · 失敗 {failedTotal}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">デバウンス待機 (Outbox)</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold tabular-nums font-mono">{outboxCounts.pending} 件</div>
+            <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
+              最短発火: {shortestDueMs !== null ? formatDurationMs(shortestDueMs) : '—'} · DLQ {outboxCounts.dead_letter} 件
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-1">
+            <CardTitle className="text-xs font-medium text-muted-foreground">24h Daemon /mcp</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold tabular-nums font-mono">{mcpCallsTotal} calls</div>
+            <div className="mt-1 text-[11px] text-muted-foreground tabular-nums">
+              平均 {avgMcpMs !== null ? `${avgMcpMs}ms` : '—'} · SQLite {formatBytes(storageQuery.data?.stats.dbSizeBytes ?? 0)}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Drift Warnings Banner */}
+      {(topology?.warnings.length ?? 0) > 0 && (
+        <Card className="border-amber-500/40 bg-amber-500/5">
+          <CardContent className="py-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+              <span className="font-semibold">Configuration / Drift Diagnostics:</span>
+              {topology!.warnings.slice(0, 3).map((w, idx) => (
+                <Badge key={idx} variant={w.severity === 'error' ? 'err' : w.severity === 'warning' ? 'warn' : 'info'}>
+                  {w.message}
+                </Badge>
+              ))}
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => refreshMutation.mutate()}
+              disabled={refreshMutation.isPending}
+            >
+              <RefreshCw className={cn('h-3 w-3', refreshMutation.isPending && 'animate-spin')} />
+              再診断
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Interactive End-to-End Topology Graph */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
+          <div>
+            <CardTitle>End-to-End Topology Map (Sources → Smart Router → Orca Bots → MCP)</CardTitle>
+            <p className="text-xs text-muted-foreground mt-1">
+              ノードをクリックすると右側の詳細ドロワーに診断・即時アクションを表示します。
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => refreshMutation.mutate()}
+              disabled={refreshMutation.isPending}
+            >
+              <RefreshCw className={cn('h-3 w-3', refreshMutation.isPending && 'animate-spin')} />
+              Inspector 更新
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="h-[540px] w-full rounded-md border border-border bg-muted/20 overflow-hidden">
+            <ReactFlow
+              nodes={flowNodes}
+              edges={flowEdges}
+              nodeTypes={NODE_TYPES}
+              fitView
+              nodesDraggable={false}
+              nodesConnectable={false}
+              elementsSelectable={true}
+            >
+              <Background gap={18} size={1} />
+              <Controls showInteractive={false} />
+            </ReactFlow>
+          </div>
+
+          {/* Quick-access poller action strip */}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold text-muted-foreground">Quick Pollers:</span>
+            {pollers.map((p) => (
+              <Button
+                key={p.source}
+                size="sm"
+                variant="outline"
+                onClick={() => triggerPollerMutation.mutate(p.source)}
+                disabled={triggerPollerMutation.isPending}
+              >
+                <Play className="h-3 w-3" />
+                {p.source === 'cle' ? 'Sync CLE Now' : `Poll ${p.displayName}`}
+              </Button>
+            ))}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Pending Outbox / Debounce Queue */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-2">
+          <div>
+            <CardTitle>Pending Outbox / Debounce Windows ({pendingBatches.length})</CardTitle>
+            <p className="text-xs text-muted-foreground mt-1">
+              デバウンス待機中の会話をリアルタイム表示します。1クリックで即時配送（Flush）または破棄（Cancel）できます。
+            </p>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {pendingBatches.length === 0 ? (
+            <div className="rounded-md border border-dashed border-border py-6 text-center text-xs text-muted-foreground">
+              現在デバウンス待機中の Outbox バッチはありません。
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
+                    <th className="px-3 py-2 font-semibold">Source</th>
+                    <th className="px-3 py-2 font-semibold">Conversation Key</th>
+                    <th className="px-3 py-2 font-semibold">Target Bot</th>
+                    <th className="px-3 py-2 font-semibold">Handling</th>
+                    <th className="px-3 py-2 font-semibold text-right">Msgs</th>
+                    <th className="px-3 py-2 font-semibold">Due / Max Wait</th>
+                    <th className="px-3 py-2 font-semibold text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pendingBatches.map((batch: OutboxBatchRecord) => {
+                    const dueMs = Math.max(0, Date.parse(batch.dueAt) - nowMs);
+                    const maxMs = batch.maxWaitAt
+                      ? Math.max(0, Date.parse(batch.maxWaitAt) - nowMs)
+                      : null;
+                    return (
+                      <tr key={batch.batchId} className="border-b border-border/70 hover:bg-muted/30">
+                        <td className="px-3 py-2 font-mono">{batch.source}</td>
+                        <td className="px-3 py-2 font-mono max-w-[260px] truncate" title={batch.conversationKey}>
+                          {batch.conversationKey}
+                        </td>
+                        <td className="px-3 py-2 font-semibold">{batch.targetBotId}</td>
+                        <td className="px-3 py-2">
+                          <Badge variant={handlingBadgeVariant(batch.handlingStatus)}>
+                            {batch.handlingStatus}
+                          </Badge>
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums">
+                          {batch.windowState.envelopes.length}
+                        </td>
+                        <td className="px-3 py-2 font-mono tabular-nums text-[11px]">
+                          {formatDurationMs(dueMs)}
+                          {maxMs !== null && (
+                            <span className="text-muted-foreground"> / max {formatDurationMs(maxMs)}</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              onClick={() => flushMutation.mutate(batch.batchId)}
+                              disabled={flushMutation.isPending}
+                            >
+                              <Send className="h-3 w-3" />
+                              即時配送
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => cancelMutation.mutate(batch.batchId)}
+                              disabled={cancelMutation.isPending}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              破棄
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Interactive Node Detail Sheet */}
+      <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
+        <SheetContent>
+          <SheetHeader>
+            <SheetTitle>
+              {selected?.kind === 'discord' && 'Discord → Chrome Extension (CDP)'}
+              {selected?.kind === 'poller' && `Poller: ${selected.source}`}
+              {selected?.kind === 'router' && 'Smart Router & Debounce Outbox'}
+              {selected?.kind === 'daemon_mcp' && 'Daemon /mcp & SQLite Control Plane'}
+              {selected?.kind === 'bot' && `Orca Bot: ${selected.botId}`}
+              {selected?.kind === 'direct_mcp' && `Direct MCP: ${selected.name}`}
+              {selected?.kind === 'skills' && 'AI Agent Built-in CLI / Skills'}
+            </SheetTitle>
+            <SheetDescription>
+              Inspected at {formatDateTimeLocal(topology?.inspectedAt)}
+            </SheetDescription>
+          </SheetHeader>
+          {selected && renderDetailSheetContent(selected, topology)}
+        </SheetContent>
+      </Sheet>
+    </div>
+  );
+}

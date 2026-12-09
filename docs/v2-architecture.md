@@ -1,7 +1,7 @@
 # `orca-social-bridge` v2 Architecture Specification
 
-> **Status**: Phase 2 Adapters, Control-Plane HTTP/SSE APIs, Daemon `/mcp`, & Security Middleware  
-> **Scope**: Domain core, Application ports/use-cases, SQLite control-plane schema, physical `0600` secret vault, declarative smart-routing AST, Thin Trigger YAML digest formatting, 4 unified SourceAdapters, Domain Event Bus & PollingScheduler, `/v2/*` HTTP + SSE control plane, Daemon `/mcp` endpoint, `OrcaTopologyInspector`, and Local Web Security Middleware.
+> **Status**: Phase 3 Web Management Console (`apps/web-console`) & Unified Daemon Hosting  
+> **Scope**: Domain core, Application ports/use-cases, SQLite control-plane schema, physical `0600` secret vault, declarative smart-routing AST, Thin Trigger YAML digest formatting, 4 unified SourceAdapters, Domain Event Bus & PollingScheduler, `/v2/*` HTTP + SSE control plane, Daemon `/mcp` endpoint, `OrcaTopologyInspector`, Local Web Security Middleware, and the React/Vite Web Management Console hosted directly by `bridge-daemon`.
 
 ---
 
@@ -187,9 +187,14 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
 ### 7.1 Auth & Extension Heartbeat
 | Endpoint | Method | Request / Query | Response |
 | --- | --- | --- | --- |
-| `/v2/auth/status` | `GET` | Host-checked | `{ ok: true, authenticated: boolean, method: 'bearer' \| 'session' \| 'none', expiresAt? }` |
-| `/v2/auth/session` | `POST` | `{ token }` or `{ ticket }` | Sets `osb_session` cookie; returns `{ ok: true, authenticated: true, method, expiresAt }` |
+| `/v2/auth/status`, `/v2/auth/session` | `GET` | Host-checked | `{ ok: true, authenticated: boolean, method: 'bearer' \| 'session' \| 'none', expiresAt? }` |
+| `/v2/auth/session`, `/v2/auth/login`, `/v2/auth/ticket-exchange` | `POST` | `{ token }` or `{ ticket }` | Sets `osb_session` cookie; returns `{ ok: true, authenticated: true, method, expiresAt }` |
+| `/v2/auth/ticket` | `POST` | Bearer / Session | Mints a short-lived single-use ticket `{ ok: true, ticket, expiresAt }` for `pnpm ui` |
 | `/v2/auth/logout` | `POST` | Cookie / Origin | Clears `osb_session` cookie; `{ ok: true, authenticated: false }` |
+| `/v2/auth/providers` | `GET` | — | Masked/safe auth provider summary (`bridgeToken`, `google_chat`, `gmail`, `cle` 30-day MFA countdown) |
+| `/v2/auth/cle/launch`, `/v2/pollers/cle/reauth` | `POST` | — | Concurrency-locked (`409` if running) headed CLE MFA browser launcher (`202` + SSE progress) |
+| `/v2/auth/google/:service/reauth` | `POST` | — | Concurrency-locked local PKCE OAuth flow returning `authUrl` (`google_chat` \| `gmail`) |
+| `/v2/auth/google/:service/credentials` | `PUT` | Client JSON | Stores OAuth Client ID/Secret into `0600` `FileSecretVault` (Write-Only) |
 | `/v1/extension/heartbeat`, `/v2/extension/heartbeat` | `POST` | `{ extensionVersion, autoAttachEnabled, tabs: [{ tabId, url, cdpAttached, gatewayReady, guildCount }], decodeErrors, queueDepth }` | `{ ok: true, status }` (computes 4-stage status: `disconnected` \| `no_target_tab` \| `cdp_detached` \| `gateway_ready`, default 45s staleness) |
 | `/v2/extension/status` | `GET` | — | `{ ok: true, status }` |
 
@@ -207,6 +212,8 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
 | `/v2/outbox/:batchId/flush` | `POST` | — | Immediate flush of a `pending` batch (`{ ok: true, result }`) |
 | `/v2/outbox/:batchId/cancel` | `POST` | — | Cancels a `pending` batch (`{ ok: true, batch }`) |
 | `/v2/outbox/:batchId/replay` | `POST` | `{ flushImmediately?: boolean }` (default `true`) | 1-click DLQ/canceled replay (`{ ok: true, batchId, status, flushOutcome? }`) |
+| `/v2/outbox/replay-batch` | `POST` | `{ batchIds: string[], flushImmediately?: boolean }` | Batch replay for multiple DLQ/canceled items |
+| `/v2/messages/recent` | `GET` | `?source=...&limit=25` | Recent `CanonicalEnvelope` samples for Dry-Run Simulator picker |
 
 ### 7.3 Revisioned Config, Secrets, Pollers, Telemetry, Topology & SSE
 | Endpoint | Method | Request / Query | Response |
@@ -218,6 +225,9 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
 | `/v2/config/import` | `POST` | Safe JSON payload | `{ ok: true, revision }` (`400` if any secret-like key/value is present) |
 | `/v2/secrets` | `GET` | — | `{ ok: true, secrets: SecretMetadata[] }` (masked only) |
 | `/v2/secrets/:key` | `PUT` | `{ value }` | `{ ok: true, secret: SecretMetadata }` (masked) |
+| `/v2/storage/policies` | `GET` | — | Effective per-source `StorageRetentionPolicy` list + SQLite DB/WAL/FTS5 stats |
+| `/v2/storage/policies/:source` | `PUT` | `StorageRetentionPolicy` | Updates retention policy (`full` \| `windowed` \| `metadata_only`) |
+| `/v2/storage/maintenance` | `POST` | `{ optimizeFts?, walCheckpoint? }` | Runs `runStorageMaintenance` (retention purge, FTS5 optimize, WAL checkpoint) |
 | `/v2/pollers` | `GET` | — | `{ ok: true, pollers: PollerRuntimeState[] }` |
 | `/v2/pollers/:source/trigger` | `POST` | `{ force?: boolean }` | `{ ok: true, result, poller }` |
 | `/v2/metrics` | `GET` | `?hours=24&pipeline=...&metric=...` | `{ ok: true, hours, fromBucketHour, toBucketHour, metrics }` |
@@ -229,3 +239,34 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
 ### 7.4 Daemon-Hosted `/mcp` Endpoint & Thin CLI Proxy
 - **`POST /mcp`** (with `?bot=<botId>` or `X-Orca-Bot: <botId>`): Handles MCP JSON-RPC 2.0 (`initialize`, `notifications/initialized` -> `202`, `ping`, `tools/list`, `tools/call`) directly over HTTP, recording per-bot/per-tool calls, errors, latency (`sum_latency_ms`), and `lastCalledAt` in `v2_metrics_hourly` (`pipeline: 'mcp'`) and `GET /v2/mcp/clients`.
 - **Thin CLI Proxy (`packages/orca-sink/src/mcp-cli.ts`)**: Accepts `--bot <botId>` (or `ORCA_BOT_NAME` env) and forwards stdio JSON-RPC to `POST http://127.0.0.1:48731/mcp?bot=<botId>` when `BRIDGE_TOKEN` is resolved, falling back cleanly to local read-only SQLite when the Daemon is unreachable.
+
+---
+
+## 8. Phase 3 Web Management Console (`apps/web-console`) & Unified Daemon Hosting
+
+### 8.1 Unified Static Hosting & One-Time Ticket Flow (`pnpm ui`)
+- `apps/web-console` builds a React 19 + Vite + Tailwind CSS + shadcn/ui-architecture SPA into `apps/web-console/dist`.
+- `bridge-daemon` (`StaticSpaHandler` in `packages/bridge-daemon/src/v2/static-spa-handler.ts`) serves `/`, `/assets/*`, `/favicon.svg`, and HTML5 client routes (`/routing`, `/config`, `/metrics`) directly on the same `127.0.0.1:<port>` listener, enforcing:
+  - Loopback-only `Host` header allowlist (`403 forbidden_host` on DNS rebinding attempts).
+  - Strict `Content-Security-Policy` (`default-src 'self'; frame-ancestors 'none'`), `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff`.
+  - Unauthenticated access to the static SPA shell so the Login Gate renders cleanly, while keeping all `/v2/*` control endpoints and `/v2/stream` protected by `osb_session` (`HttpOnly; SameSite=Strict`) or `Authorization: Bearer <BRIDGE_TOKEN>`.
+- **`pnpm ui` (`packages/bridge-daemon/src/ui-cli.ts`)**: Resolves the local `BRIDGE_TOKEN` (`.env`, `data/secrets.json`, or `data/bridge-token.local`), mints a single-use ticket via `POST /v2/auth/ticket`, prints `http://127.0.0.1:<port>/?ticket=<ticket>`, and opens the browser (unless `--no-open` / `--print-only` is passed).
+- On startup, the SPA exchanges `?ticket=...` via `POST /v2/auth/session` (setting the `HttpOnly; SameSite=Strict` cookie) and immediately strips `?ticket=...` from the browser URL via `window.history.replaceState`.
+
+### 8.2 Live SSE Sync & 4 Console Views
+Once authenticated, `apps/web-console` opens `EventSource('/v2/stream', { withCredentials: true })` and automatically invalidates `@tanstack/react-query` caches on `topology`, `outbox`, `poller`, `extension`, `metrics`, and `config` events:
+
+1. **Topology & Live Connection Status (`トポロジ & 接続状況`)**:
+   - Interactive `@xyflow/react` graph covering Sources (Discord Extension 4-stage heartbeat, Google Chat poller, Gmail poller with `source.sync_requested` trigger edge to CLE, CLE 30-day MFA countdown), Daemon Core (`Smart Router & Outbox`, `Daemon /mcp & SQLite`), Orca Bots (with configuration drift indicators), and AI Agent MCP paths (distinguishing Orca-managed `/mcp` telemetry vs Direct MCP vs Built-in CLI/Skills).
+   - Right-side `Sheet` inspector drawer + Pending Outbox / Debounce queue table with 1-click **Flush Now** and **Cancel**.
+2. **Smart Routing & Webhook Management (`スマートルーティング & Webhook 管理`)**:
+   - Recursive `RuleSpecification` AST builder dynamically generated from `GET /v2/manifests` (`SourceManifest` fields, `traitDefinitions`, and `observedEntities`) with priority reordering and raw AST JSON tab.
+   - Dry-Run Routing Simulator (`POST /v2/routing/dry-run`) with sample envelope picker (`GET /v2/messages/recent`), step-by-step `RuleTraceNode` evaluation tree, Thin Trigger YAML preview, and character budget meter (`3,600` safe target vs `4,096` hard limit).
+   - Per-Bot Write-Only Webhook Vault editor & 1-click signed ping (`POST /v2/webhooks/:botId/test`).
+3. **Unified Settings & Auth Lifecycle (`設定・認証一元管理`)**:
+   - `react-hook-form` + `zod` forms for source polling intervals, debounce timings, and filter settings (`PUT /v2/config`), per-source SQLite FTS5 retention policies (`full` / `windowed` / `metadata_only`) with manual FTS5 optimize & WAL checkpoint (`POST /v2/storage/maintenance`).
+   - Write-Only Secret Vault rotation (`PUT /v2/secrets/:key`), Google Chat / Gmail OAuth re-authorization (`POST /v2/auth/google/:service/reauth`), concurrency-locked headed CLE MFA browser launcher (`POST /v2/auth/cle/launch`), Safe JSON Export/Import, and 1-click Revision Rollback.
+4. **Metrics, Audit Log & DLQ (`統計・監査ログ`)**:
+   - `Recharts` 24h / 7d hourly pipeline traffic & Daemon `/mcp` per-bot latency charts (`GET /v2/metrics`).
+   - Dead-Letter Queue (`dead_letter` batches) with single and batch 1-click Replay (`POST /v2/outbox/:id/replay`, `POST /v2/outbox/replay-batch`).
+   - Searchable, sortable `@tanstack/react-table` Audit Log (`GET /v2/audit-events`) with event detail drawer.

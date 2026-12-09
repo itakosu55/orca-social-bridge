@@ -80,6 +80,7 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
   private lastPollAt: string | null = null;
   private lastError: string | null = null;
   private consecutiveFailures = 0;
+  private syncRequestedCount = 0;
 
   constructor(private readonly options: CleV2AdapterOptions = {}) {
     this.nowMsFn = options.nowMs ?? (() => Date.now());
@@ -91,6 +92,7 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
       if (event.type !== 'source.sync_requested' || event.targetSource !== 'cle') {
         return;
       }
+      this.syncRequestedCount += 1;
       const courseCodesRaw = event.payload?.courseCodes;
       const courseCodes = Array.isArray(courseCodesRaw)
         ? courseCodesRaw.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
@@ -332,6 +334,7 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
         dailySyncTimeJst: syncStatus?.dailySyncTimeJst ?? '03:45',
         coursesCount: syncStatus?.coursesCount ?? 0,
         activeCoursesCount: syncStatus?.activeCoursesCount ?? 0,
+        syncRequestedCount: this.syncRequestedCount,
       },
     };
   }

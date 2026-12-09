@@ -1,0 +1,674 @@
+// @vitest-environment jsdom
+import '@testing-library/jest-dom/vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from './App';
+
+class MockResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  readyState = 1;
+  private listeners = new Map<string, Set<EventListener>>();
+
+  constructor(public url: string, public init?: EventSourceInit) {
+    MockEventSource.instances.push(this);
+    queueMicrotask(() => {
+      this.dispatch('open', new Event('open'));
+    });
+  }
+
+  addEventListener(type: string, cb: EventListener) {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(cb);
+  }
+
+  removeEventListener(type: string, cb: EventListener) {
+    this.listeners.get(type)?.delete(cb);
+  }
+
+  dispatch(type: string, event: Event) {
+    for (const cb of this.listeners.get(type) ?? []) {
+      cb(event);
+    }
+  }
+
+  close() {
+    this.readyState = 2;
+  }
+}
+
+interface MockControlPlaneState {
+  authenticated: boolean;
+  calls: Array<{ method: string; path: string; body?: unknown }>;
+}
+
+function createFetchMock(state: MockControlPlaneState) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input.toString();
+    const u = new URL(urlStr, 'http://127.0.0.1:48799');
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const body =
+      typeof init?.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+    state.calls.push({ method, path: u.pathname, body });
+
+    const json = (data: unknown, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    if (u.pathname === '/v2/auth/status' && method === 'GET') {
+      return json({
+        ok: true,
+        authenticated: state.authenticated,
+        method: state.authenticated ? 'session' : 'none',
+      });
+    }
+
+    if (u.pathname === '/v2/auth/session' && method === 'POST') {
+      if (body?.ticket === 'osbt_valid_ticket' || body?.token === 'valid-bridge-token') {
+        state.authenticated = true;
+        return json({ ok: true, authenticated: true, method: body.ticket ? 'ticket' : 'token' });
+      }
+      return json({ ok: false, error: 'unauthorized' }, 401);
+    }
+
+    if (u.pathname === '/v2/auth/logout' && method === 'POST') {
+      state.authenticated = false;
+      return json({ ok: true, authenticated: false });
+    }
+
+    if (!state.authenticated) {
+      return json({ ok: false, error: 'unauthorized' }, 401);
+    }
+
+    if (u.pathname === '/v2/topology') {
+      return json({
+        ok: true,
+        inspectedAt: '2026-12-09T09:00:00.000Z',
+        cached: false,
+        nodes: [
+          { id: 'router:smart', kind: 'router', label: 'Smart Router', status: 'active', meta: { rulesCount: 1 } },
+          { id: 'bot:inbox-router', kind: 'bot', label: 'inbox-router', status: 'active', meta: {} },
+        ],
+        edges: [],
+        warnings: [],
+        extension: {
+          stage: 'gateway_ready',
+          stale: false,
+          lastHeartbeatAt: '2026-12-09T08:59:55.000Z',
+          lastHeartbeatAgeMs: 5000,
+          extensionVersion: '0.3.0',
+          autoAttachEnabled: true,
+          tabsCount: 1,
+          cdpAttachedCount: 1,
+          gatewayReadyCount: 1,
+          decodeErrors: 0,
+          queueDepth: 0,
+          tabs: [{ tabId: 101, url: 'https://discord.com/channels/@me', cdpAttached: true, gatewayReady: true }],
+        },
+        pollers: [
+          {
+            source: 'google_chat',
+            displayName: 'Google Chat',
+            enabled: true,
+            running: false,
+            intervalMs: 180000,
+            cooldownMs: 5000,
+            lastPolledAt: '2026-12-09T08:58:00.000Z',
+            nextPollAt: '2026-12-09T09:01:00.000Z',
+            lastLatencyMs: 120,
+            consecutiveFailures: 0,
+            lastError: null,
+            authStatus: 'ok',
+          },
+          {
+            source: 'gmail',
+            displayName: 'Gmail',
+            enabled: true,
+            running: false,
+            intervalMs: 180000,
+            cooldownMs: 5000,
+            lastPolledAt: '2026-12-09T08:58:30.000Z',
+            nextPollAt: '2026-12-09T09:01:30.000Z',
+            lastLatencyMs: 140,
+            consecutiveFailures: 0,
+            lastError: null,
+            authStatus: 'ok',
+          },
+          {
+            source: 'cle',
+            displayName: 'LMS / CLE',
+            enabled: true,
+            running: false,
+            intervalMs: 86400000,
+            cooldownMs: 300000,
+            lastPolledAt: '2026-12-09T03:45:00.000Z',
+            nextPollAt: '2026-12-10T03:45:00.000Z',
+            lastLatencyMs: 8500,
+            consecutiveFailures: 0,
+            lastError: null,
+            authStatus: 'ok',
+            healthDetail: { mfaRemainingDaysEstimate: 18, coursesCount: 4, syncRequestedCount: 2 },
+          },
+        ],
+        mcpClients: [
+          {
+            botId: 'inbox-router',
+            totalCalls: 42,
+            totalErrors: 0,
+            totalLatencyMs: 84,
+            avgLatencyMs: 2,
+            lastCalledAt: '2026-12-09T08:59:00.000Z',
+            lastMethod: 'tools/call:search_messages',
+            tools: {
+              search_messages: { calls: 42, errors: 0, sumLatencyMs: 84, lastCalledAt: '2026-12-09T08:59:00.000Z' },
+            },
+          },
+        ],
+        orca: {
+          available: true,
+          bots: [{ name: 'inbox-router', status: 'running' }, { name: 'community-bot', status: 'running' }],
+          automations: [],
+          webhooksByBot: {},
+          toolsByBot: {},
+        },
+        agent: {
+          mcpServers: [{ name: 'remote-docs', transport: 'http', urlDisplay: 'https://mcp.example.org/sse', command: null, disabledTools: [], disabled: false }],
+          skills: [{ plugin: 'core', name: 'example-skill', description: 'Generic plugin skill' }],
+        },
+      });
+    }
+
+    if (u.pathname === '/v2/outbox' && method === 'GET') {
+      const statusParam = u.searchParams.get('status');
+      const all = [
+        {
+          batchId: 'batch-pending-1',
+          source: 'discord',
+          conversationKey: 'discord:channel:ch-alpha',
+          targetBotId: 'inbox-router',
+          webhookRef: 'inbox-router',
+          status: 'pending',
+          handlingStatus: 'unreplied',
+          windowState: {
+            batchId: 'batch-pending-1',
+            source: 'discord',
+            conversationKey: 'discord:channel:ch-alpha',
+            targetBotId: 'inbox-router',
+            webhookRef: 'inbox-router',
+            status: 'open',
+            handlingStatus: 'unreplied',
+            requiresReplyDraft: true,
+            timing: { slidingWindowMs: 1800000, maxWaitMs: 5400000, startupGraceMs: 60000, deliverHandled: true },
+            firstSeenAtMs: Date.now() - 120000,
+            lastSeenAtMs: Date.now() - 60000,
+            dueAtMs: Date.now() + 600000,
+            maxWaitAtMs: Date.now() + 4800000,
+            immediateBypass: false,
+            flushedByMaxWait: false,
+            restoredAfterRestart: false,
+            handledAtMs: null,
+            handlingSignals: [],
+            cancelReason: null,
+            envelopes: [
+              {
+                source: 'discord',
+                itemKey: 'msg-1',
+                conversationKey: 'discord:channel:ch-alpha',
+                scope: 'room',
+                containers: [],
+                sender: { id: 'u1', displayName: 'Alice', kind: 'human' },
+                tags: [],
+                signals: ['direct_mention'],
+                content: { rawText: 'Ping', normalizedText: 'Ping', attachments: [] },
+                traits: {},
+                timestamps: { occurredAt: '2026-12-09T08:59:00.000Z', capturedAt: '2026-12-09T08:59:01.000Z' },
+              },
+            ],
+          },
+          firstSeenAt: '2026-12-09T08:58:00.000Z',
+          dueAt: new Date(Date.now() + 600000).toISOString(),
+          maxWaitAt: new Date(Date.now() + 4800000).toISOString(),
+          attempts: 0,
+          lastError: null,
+          updatedAt: '2026-12-09T08:59:00.000Z',
+        },
+        {
+          batchId: 'batch-dlq-1',
+          source: 'gmail',
+          conversationKey: 'gmail:thread:t-dlq-1',
+          targetBotId: 'community-bot',
+          webhookRef: 'community-bot',
+          status: 'dead_letter',
+          handlingStatus: 'unreplied',
+          windowState: {
+            batchId: 'batch-dlq-1',
+            source: 'gmail',
+            conversationKey: 'gmail:thread:t-dlq-1',
+            targetBotId: 'community-bot',
+            webhookRef: 'community-bot',
+            status: 'open',
+            handlingStatus: 'unreplied',
+            requiresReplyDraft: true,
+            timing: { slidingWindowMs: 0, maxWaitMs: 0, startupGraceMs: 0, deliverHandled: true },
+            firstSeenAtMs: Date.now() - 3600000,
+            lastSeenAtMs: Date.now() - 3600000,
+            dueAtMs: Date.now() - 3600000,
+            maxWaitAtMs: null,
+            immediateBypass: true,
+            flushedByMaxWait: false,
+            restoredAfterRestart: false,
+            handledAtMs: null,
+            handlingSignals: [],
+            cancelReason: null,
+            envelopes: [],
+          },
+          firstSeenAt: '2026-12-09T08:00:00.000Z',
+          dueAt: '2026-12-09T08:00:00.000Z',
+          maxWaitAt: null,
+          attempts: 3,
+          lastError: 'HTTP 503 Service Unavailable',
+          updatedAt: '2026-12-09T08:05:00.000Z',
+        },
+      ];
+      return json({
+        ok: true,
+        batches: statusParam ? all.filter((b) => b.status === statusParam) : all,
+        counts: { pending: 1, delivering: 0, delivered: 5, dead_letter: 1, canceled: 0 },
+      });
+    }
+
+    if (u.pathname === '/v2/outbox/batch-pending-1/flush' && method === 'POST') {
+      return json({ ok: true, result: { delivered: 1 } });
+    }
+    if (u.pathname === '/v2/outbox/batch-dlq-1/replay' && method === 'POST') {
+      return json({ ok: true, batchId: 'batch-dlq-1', status: 'delivered' });
+    }
+
+    if (u.pathname === '/v2/manifests') {
+      return json({
+        ok: true,
+        manifests: [
+          {
+            source: 'custom_plugin',
+            displayName: 'Custom Plugin Source',
+            mode: 'poll',
+            authKind: 'api_key',
+            containerKinds: ['org', 'topic'],
+            traitDefinitions: [
+              { key: 'customPriority', label: 'Custom Priority', valueType: 'number' },
+            ],
+            defaultRetentionPolicy: { mode: 'full' },
+          },
+        ],
+        observedEntities: {
+          spaces: [{ source: 'custom_plugin', id: 'org-1', name: 'Workspace Alpha' }],
+          channels: [{ source: 'custom_plugin', spaceId: 'org-1', id: 'topic-1', name: 'announcements' }],
+          roles: [],
+          cleCourses: [],
+          tags: ['urgent-tag'],
+        },
+      });
+    }
+
+    if (u.pathname === '/v2/routing/rules' && method === 'GET') {
+      return json({
+        ok: true,
+        revisionId: 3,
+        routingTable: {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'default' },
+          rules: [
+            {
+              id: 'rule-1',
+              name: 'Route custom plugin',
+              priority: 100,
+              enabled: true,
+              when: { op: 'all', rules: [{ op: 'eq', field: 'source', value: 'custom_plugin' }] },
+              action: {
+                type: 'deliver',
+                targetBotId: 'inbox-router',
+                webhookRef: 'inbox-router',
+                debouncePolicy: { slidingWindowMs: 1800000, maxWaitMs: 5400000 },
+                deliverHandled: true,
+              },
+            },
+          ],
+        },
+      });
+    }
+
+    if (u.pathname === '/v2/routing/dry-run' && method === 'POST') {
+      const digest = 'source: "gmail"\nconversation: "gmail:thread:sample-thread-001"\nhandling: "unreplied"\nrequires_reply_draft: true';
+      return json({
+        ok: true,
+        envelope: body.envelope,
+        decision: {
+          action: { type: 'deliver', targetBotId: 'inbox-router', webhookRef: 'inbox-router' },
+          matchedRuleId: 'rule-1',
+          matchedRuleName: 'Route custom plugin',
+          usedDefaultAction: false,
+          evaluations: [
+            {
+              ruleId: 'rule-1',
+              ruleName: 'Route custom plugin',
+              priority: 100,
+              enabled: true,
+              matched: true,
+              trace: { op: 'all', matched: true, reason: 'all matched', children: [] },
+            },
+          ],
+        },
+        matchedRule: { id: 'rule-1', name: 'Route custom plugin' },
+        targetBotId: 'inbox-router',
+        debouncePolicy: null,
+        evaluationTrace: [
+          {
+            ruleId: 'rule-1',
+            ruleName: 'Route custom plugin',
+            priority: 100,
+            enabled: true,
+            matched: true,
+            trace: { op: 'all', matched: true, reason: 'all matched', children: [] },
+          },
+        ],
+        previewPayload: {
+          schemaVersion: 2,
+          source: 'gmail',
+          conversationKey: 'gmail:thread:sample-thread-001',
+          targetBotId: 'inbox-router',
+          handlingStatus: 'unreplied',
+          requiresReplyDraft: true,
+          triggerCount: 1,
+          digest,
+        },
+      });
+    }
+
+    if (u.pathname === '/v2/messages/recent') {
+      return json({ ok: true, count: 0, envelopes: [] });
+    }
+
+    if (u.pathname === '/v2/webhooks' && method === 'GET') {
+      return json({
+        ok: true,
+        webhooks: [
+          {
+            botId: 'inbox-router',
+            webhookRef: 'inbox-router',
+            urlConfigured: true,
+            maskedUrl: 'ht****1234',
+            secretConfigured: true,
+            maskedSecret: 'whsec_****9a2f',
+            updatedAt: '2026-12-09T08:00:00.000Z',
+            lastTestResult: null,
+          },
+        ],
+      });
+    }
+
+    if (u.pathname === '/v2/webhooks/inbox-router/test' && method === 'POST') {
+      return json({ botId: 'inbox-router', ok: true, statusCode: 200, latencyMs: 18, testedAt: '2026-12-09T09:00:00.000Z' });
+    }
+
+    if (u.pathname === '/v2/config' && method === 'GET') {
+      return json({ ok: true, revisionId: 3, entries: {} });
+    }
+    if (u.pathname === '/v2/config/revisions') {
+      return json({
+        ok: true,
+        revisions: [
+          { revisionId: 3, changedAt: '2026-12-09T08:50:00.000Z', summary: 'Updated rules', snapshot: {} },
+          { revisionId: 2, changedAt: '2026-12-09T08:10:00.000Z', summary: 'Initial setup', snapshot: {} },
+        ],
+      });
+    }
+    if (u.pathname === '/v2/storage/policies') {
+      return json({
+        ok: true,
+        policies: [
+          { source: 'discord', displayName: 'Discord (CDP)', policy: { mode: 'full' }, isDefault: true, updatedAt: null },
+        ],
+        stats: {
+          dbSizeBytes: 102400,
+          walSizeBytes: 4096,
+          envelopeCount: 12,
+          messageCount: 120,
+          ftsEnabled: true,
+          deliveryEventCount: 25,
+        },
+      });
+    }
+    if (u.pathname === '/v2/secrets') {
+      return json({
+        ok: true,
+        secrets: [
+          { key: 'bridge.token', configured: true, maskedValue: 'br****7d11', updatedAt: '2026-12-09T08:00:00.000Z' },
+        ],
+      });
+    }
+    if (u.pathname === '/v2/auth/providers') {
+      return json({
+        ok: true,
+        providers: {
+          bridgeToken: { configured: true, source: 'vault' },
+          google_chat: {
+            enabled: true,
+            tokenConfigured: true,
+            clientCredentialsConfigured: true,
+            ownerEmail: 'user@example.org',
+            expiresAt: null,
+            updatedAt: null,
+            reauth: { status: 'idle', startedAt: null, finishedAt: null, authUrl: null, error: null },
+          },
+          gmail: {
+            enabled: true,
+            tokenConfigured: true,
+            clientCredentialsConfigured: true,
+            ownerEmail: 'user@example.org',
+            expiresAt: null,
+            updatedAt: null,
+            reauth: { status: 'idle', startedAt: null, finishedAt: null, authUrl: null, error: null },
+          },
+          cle: {
+            enabled: true,
+            authState: 'ok',
+            mfaRemainingDaysEstimate: 18,
+            lastReauthAt: '2026-11-27T00:00:00.000Z',
+            authStateUpdatedAt: '2026-11-27T00:00:00.000Z',
+            browserAvailable: true,
+            displayAvailable: true,
+            reauth: { status: 'idle', startedAt: null, finishedAt: null, authUrl: null, error: null },
+          },
+        },
+      });
+    }
+    if (u.pathname === '/v2/auth/cle/launch' && method === 'POST') {
+      return json({
+        ok: true,
+        started: true,
+        state: { status: 'running', startedAt: '2026-12-09T09:00:00.000Z', finishedAt: null, authUrl: null, error: null },
+      }, 202);
+    }
+    if (u.pathname === '/v2/metrics') {
+      return json({
+        ok: true,
+        hours: 24,
+        fromBucketHour: '2026-12-08T09:00',
+        toBucketHour: null,
+        metrics: [
+          { bucketHour: '2026-12-09T08:00', pipeline: 'discord', metric: 'ingested', targetBotId: '', count: 14, sumLatencyMs: 0 },
+          { bucketHour: '2026-12-09T08:00', pipeline: 'discord', metric: 'delivered', targetBotId: 'inbox-router', count: 3, sumLatencyMs: 240 },
+          { bucketHour: '2026-12-09T08:00', pipeline: 'mcp', metric: 'tool_calls', targetBotId: 'inbox-router', count: 42, sumLatencyMs: 84 },
+        ],
+      });
+    }
+    if (u.pathname === '/v2/mcp/clients') {
+      return json({
+        ok: true,
+        clients: [
+          {
+            botId: 'inbox-router',
+            totalCalls: 42,
+            totalErrors: 0,
+            totalLatencyMs: 84,
+            avgLatencyMs: 2,
+            lastCalledAt: '2026-12-09T08:59:00.000Z',
+            lastMethod: 'tools/call:search_messages',
+            tools: {},
+          },
+        ],
+      });
+    }
+    if (u.pathname === '/v2/audit-events') {
+      return json({
+        ok: true,
+        count: 1,
+        events: [
+          {
+            eventId: 'evt-1',
+            batchId: 'batch-1',
+            source: 'gmail',
+            conversationKey: 'gmail:thread:t-1',
+            targetBotId: 'inbox-router',
+            eventType: 'delivered',
+            status: 'ok',
+            latencyMs: 95,
+            detail: { statusCode: 200 },
+            createdAt: '2026-12-09T08:55:00.000Z',
+          },
+        ],
+      });
+    }
+
+    return json({ ok: true });
+  });
+}
+
+function switchRadixTab(name: RegExp) {
+  const tab = screen.getByRole('tab', { name });
+  fireEvent.mouseDown(tab, { button: 0, ctrlKey: false });
+  fireEvent.click(tab);
+}
+
+describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () => {
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
+    vi.stubGlobal('EventSource', MockEventSource);
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    window.history.replaceState({}, '', '/');
+  });
+
+  it('exchanges ?ticket=... on startup, strips it via replaceState, connects SSE, and navigates all 4 screens cleanly', async () => {
+    const state: MockControlPlaneState = { authenticated: false, calls: [] };
+    vi.stubGlobal('fetch', createFetchMock(state));
+    const replaceSpy = vi.spyOn(window.history, 'replaceState');
+
+    window.history.replaceState({}, '', '/?ticket=osbt_valid_ticket');
+    render(<App />);
+
+    // Ticket exchanged and stripped from URL
+    await waitFor(() => {
+      expect(screen.getByTestId('sse-status-badge')).toHaveTextContent('SSE: Live');
+    });
+    expect(window.location.search).toBe('');
+    expect(replaceSpy).toHaveBeenCalled();
+    expect(
+      state.calls.some(
+        (c) =>
+          c.path === '/v2/auth/session' &&
+          (c.body as { ticket?: string } | undefined)?.ticket === 'osbt_valid_ticket',
+      ),
+    ).toBe(true);
+
+    // Screen 1: Topology + Outbox flush
+    await waitFor(() => {
+      expect(screen.getByText('discord:channel:ch-alpha')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/CLE MFA: 残 18 日/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '即時配送' }));
+    await waitFor(() => {
+      expect(state.calls.some((c) => c.path === '/v2/outbox/batch-pending-1/flush')).toBe(true);
+    });
+
+    // Screen 2: Dynamic SourceManifest rule builder, Dry-Run YAML & char budget meter, Write-Only Webhooks
+    switchRadixTab(/2\. スマートルーティング/);
+    await waitFor(() => {
+      expect(screen.getByText(/Custom Plugin Source: Custom Priority \(traits\.customPriority\)/)).toBeInTheDocument();
+    });
+    expect(screen.getByText('whsec_****9a2f')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dry-Run を実行' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('digest-char-meter')).toHaveTextContent('/ 3,600 target (hard 4,096)');
+    });
+
+    // Screen 3: Unified Settings, Masked Secrets & CLE MFA Browser Launch
+    switchRadixTab(/3\. 設定・認証一元管理/);
+    await waitFor(() => {
+      expect(screen.getByTestId('secret-mask-bridge.token')).toHaveTextContent('br****7d11');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '有頭ブラウザで MFA 再認証を起動' }));
+    await waitFor(() => {
+      expect(state.calls.some((c) => c.path === '/v2/auth/cle/launch')).toBe(true);
+    });
+
+    // Screen 4: Metrics, Audit Log & 1-click DLQ Replay
+    switchRadixTab(/4\. 統計・監査ログ/);
+    await waitFor(() => {
+      expect(screen.getByText('batch-dlq-1')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '1クリック再送' }));
+    await waitFor(() => {
+      expect(state.calls.some((c) => c.path === '/v2/outbox/batch-dlq-1/replay')).toBe(true);
+    });
+  });
+
+  it('renders Login Gate when unauthenticated and signs in with BRIDGE_TOKEN', async () => {
+    const state: MockControlPlaneState = { authenticated: false, calls: [] };
+    vi.stubGlobal('fetch', createFetchMock(state));
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('BRIDGE_TOKEN')).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText('BRIDGE_TOKEN'), {
+      target: { value: 'valid-bridge-token' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'セッションを開始する' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('sse-status-badge')).toHaveTextContent('SSE: Live');
+    });
+  });
+});

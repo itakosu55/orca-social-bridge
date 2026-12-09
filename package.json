@@ -8,10 +8,11 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "build": "pnpm run build:packages && pnpm run build:extension",
+    "typecheck": "tsc -p tsconfig.json --noEmit && pnpm --filter @orca-social-bridge/web-console run typecheck",
+    "build": "pnpm run build:packages && pnpm run build:extension && pnpm run build:web-console",
     "build:packages": "tsc -b packages/core packages/orca-sink packages/bridge-daemon packages/extension-core packages/adapters/discord-cdp packages/domain packages/application packages/infra-sqlite",
     "build:extension": "pnpm --filter @orca-social-bridge/browser-extension run build",
+    "build:web-console": "pnpm --filter @orca-social-bridge/web-console run build",
     "check:extension": "node --check apps/browser-extension/dist/service-worker.js && node --check apps/browser-extension/dist/sidepanel/sidepanel.js && node --check apps/browser-extension/dist/options/options.js && node --check apps/browser-extension/dist/coverage/coverage.js && node apps/browser-extension/scripts/check.mjs",
     "test": "vitest run",
     "test:e2e": "node test/e2e/extension-bridge.e2e.mjs",
@@ -22,7 +23,8 @@
     "gmail-oauth": "node packages/bridge-daemon/dist/gmail-auth-cli.js",
     "cle:auth": "node packages/bridge-daemon/dist/cle-auth-cli.js",
     "cle:probe": "tsx scripts/cle-probe.ts",
-    "mcp": "node packages/orca-sink/dist/mcp-cli.js"
+    "mcp": "node packages/orca-sink/dist/mcp-cli.js",
+    "ui": "node packages/bridge-daemon/dist/ui-cli.js"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

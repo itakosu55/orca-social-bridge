@@ -1,0 +1,327 @@
+import type {
+  CanonicalEnvelope,
+  DebounceWindowState,
+  HandlingStatus,
+  RoutingDecision,
+  RoutingTable,
+  SourceManifest,
+  StorageRetentionPolicy,
+  ThinTriggerPayload,
+} from '@orca-social-bridge/domain';
+
+export interface AuthStatusResponse {
+  ok: boolean;
+  authenticated: boolean;
+  method: 'bearer' | 'session' | 'ticket' | 'token' | 'none';
+  expiresAt?: string;
+}
+
+export type ExtensionStage = 'disconnected' | 'no_target_tab' | 'cdp_detached' | 'gateway_ready';
+
+export interface ExtensionLiveStatus {
+  stage: ExtensionStage;
+  stale: boolean;
+  lastHeartbeatAt: string | null;
+  lastHeartbeatAgeMs: number | null;
+  extensionVersion: string | null;
+  autoAttachEnabled: boolean;
+  tabsCount: number;
+  cdpAttachedCount: number;
+  gatewayReadyCount: number;
+  decodeErrors: number;
+  queueDepth: number;
+  tabs: Array<{
+    tabId: number;
+    url?: string;
+    cdpAttached: boolean;
+    gatewayReady: boolean;
+    guildCount?: number;
+  }>;
+}
+
+export interface PollerRuntimeState {
+  source: string;
+  displayName: string;
+  enabled: boolean;
+  running: boolean;
+  intervalMs: number;
+  cooldownMs: number;
+  lastPolledAt: string | null;
+  nextPollAt: string | null;
+  lastLatencyMs: number | null;
+  consecutiveFailures: number;
+  lastError: string | null;
+  authStatus: 'ok' | 'mfa_required' | 'auth_failed' | 'auth_required' | 'disabled' | 'unknown';
+  healthDetail?: Record<string, unknown>;
+}
+
+export interface McpClientTelemetryRecord {
+  botId: string;
+  totalCalls: number;
+  totalErrors: number;
+  totalLatencyMs: number;
+  avgLatencyMs: number;
+  lastCalledAt: string;
+  lastMethod: string;
+  tools: Record<
+    string,
+    {
+      calls: number;
+      errors: number;
+      sumLatencyMs: number;
+      lastCalledAt: string;
+    }
+  >;
+}
+
+export interface TopologyResponse {
+  ok: boolean;
+  inspectedAt: string;
+  cached: boolean;
+  nodes: Array<{
+    id: string;
+    kind: 'source' | 'router' | 'bot' | 'mcp_server' | 'skill' | 'daemon';
+    label: string;
+    status: string;
+    meta: Record<string, unknown>;
+  }>;
+  edges: Array<{
+    from: string;
+    to: string;
+    kind: 'ingests' | 'routes_to' | 'delivers_webhook' | 'queries_mcp' | 'uses_skill';
+    label?: string;
+  }>;
+  warnings: Array<{
+    code: string;
+    severity: 'info' | 'warning' | 'error';
+    message: string;
+    entityId?: string;
+  }>;
+  extension: ExtensionLiveStatus | null;
+  pollers: PollerRuntimeState[];
+  mcpClients: McpClientTelemetryRecord[];
+  orca: {
+    available: boolean;
+    bots: Array<{ name: string; status?: string }>;
+    automations: Array<{ id: string; name?: string; bot?: string; enabled: boolean; triggerType?: string }>;
+    webhooksByBot: Record<string, Array<{ id?: string; bot: string; name?: string; enabled?: boolean; target?: string }>>;
+    toolsByBot: Record<string, { bot: string; own: string[]; inherited: string[]; problems: string[] }>;
+  };
+  agent: {
+    mcpServers: Array<{
+      name: string;
+      transport: 'stdio' | 'http' | 'sse' | 'unknown';
+      urlDisplay: string | null;
+      command: string | null;
+      disabledTools: string[];
+      disabled: boolean;
+    }>;
+    skills: Array<{
+      plugin: string;
+      name: string;
+      description: string;
+    }>;
+  };
+}
+
+export type OutboxBatchStatus = 'pending' | 'delivering' | 'delivered' | 'dead_letter' | 'canceled';
+
+export interface OutboxBatchRecord {
+  batchId: string;
+  source: string;
+  conversationKey: string;
+  targetBotId: string;
+  webhookRef: string;
+  status: OutboxBatchStatus;
+  handlingStatus: HandlingStatus;
+  windowState: DebounceWindowState;
+  firstSeenAt: string;
+  dueAt: string;
+  maxWaitAt: string | null;
+  attempts: number;
+  lastError: string | null;
+  updatedAt: string;
+}
+
+export interface OutboxListResponse {
+  ok: boolean;
+  batches: OutboxBatchRecord[];
+  counts: Record<OutboxBatchStatus, number>;
+}
+
+export interface ObservedEntitiesPayload {
+  spaces: Array<{ source: string; id: string; name: string | null }>;
+  channels: Array<{ source: string; spaceId: string | null; id: string; name: string | null }>;
+  roles: Array<{ source: string; guildId: string; id: string; name: string }>;
+  cleCourses: Array<{
+    courseId: string;
+    courseCode: string | null;
+    title: string;
+    termId: string | null;
+    termName: string | null;
+  }>;
+  tags: string[];
+}
+
+export interface ManifestsResponse {
+  ok: boolean;
+  manifests: SourceManifest[];
+  observedEntities: ObservedEntitiesPayload;
+}
+
+export interface RoutingRulesResponse {
+  ok: boolean;
+  revisionId: number;
+  routingTable: RoutingTable;
+}
+
+export interface DryRunResponse {
+  ok: boolean;
+  envelope: CanonicalEnvelope;
+  decision: RoutingDecision;
+  matchedRule: { id: string; name: string } | null;
+  targetBotId: string | null;
+  debouncePolicy: {
+    slidingWindowMs: number;
+    maxWaitMs: number;
+    immediate?: boolean;
+    startupGraceMs?: number;
+  } | null;
+  evaluationTrace: RoutingDecision['evaluations'];
+  previewPayload: ThinTriggerPayload | null;
+}
+
+export interface WebhookTestRecord {
+  ok: boolean;
+  statusCode?: number;
+  latencyMs?: number;
+  error?: string;
+  testedAt: string;
+}
+
+export interface MaskedWebhookItem {
+  botId: string;
+  webhookRef: string;
+  urlConfigured: boolean;
+  maskedUrl: string | null;
+  secretConfigured: boolean;
+  maskedSecret: string | null;
+  updatedAt: string | null;
+  lastTestResult: WebhookTestRecord | null;
+}
+
+export interface ConfigSnapshotResponse {
+  ok: boolean;
+  revisionId: number;
+  entries: Record<string, unknown>;
+}
+
+export interface ConfigRevision {
+  revisionId: number;
+  changedAt: string;
+  summary: string;
+  snapshot: Record<string, unknown>;
+}
+
+export interface SecretMetadata {
+  key: string;
+  configured: boolean;
+  maskedValue: string | null;
+  updatedAt: string | null;
+}
+
+export interface StoragePolicyItem {
+  source: string;
+  displayName: string;
+  policy: StorageRetentionPolicy;
+  isDefault: boolean;
+  updatedAt: string | null;
+}
+
+export interface StorageStats {
+  dbSizeBytes: number;
+  walSizeBytes: number;
+  envelopeCount: number;
+  messageCount: number;
+  ftsEnabled: boolean;
+  deliveryEventCount: number;
+}
+
+export interface AuthProvidersResponse {
+  ok: boolean;
+  uptimeSec?: number;
+  providers: {
+    bridgeToken: {
+      configured: boolean;
+      source: 'vault' | 'env' | 'ephemeral';
+    };
+    google_chat: {
+      enabled: boolean;
+      tokenConfigured: boolean;
+      clientCredentialsConfigured: boolean;
+      ownerEmail: string | null;
+      expiresAt: string | null;
+      updatedAt: string | null;
+      reauth: {
+        status: 'idle' | 'running' | 'awaiting_callback' | 'succeeded' | 'failed';
+        startedAt: string | null;
+        finishedAt: string | null;
+        authUrl: string | null;
+        error: string | null;
+      };
+    };
+    gmail: {
+      enabled: boolean;
+      tokenConfigured: boolean;
+      clientCredentialsConfigured: boolean;
+      ownerEmail: string | null;
+      expiresAt: string | null;
+      updatedAt: string | null;
+      reauth: {
+        status: 'idle' | 'running' | 'awaiting_callback' | 'succeeded' | 'failed';
+        startedAt: string | null;
+        finishedAt: string | null;
+        authUrl: string | null;
+        error: string | null;
+      };
+    };
+    cle: {
+      enabled: boolean;
+      authState: 'ok' | 'mfa_required' | 'auth_failed';
+      mfaRemainingDaysEstimate: number | null;
+      lastReauthAt: string | null;
+      authStateUpdatedAt: string | null;
+      browserAvailable: boolean;
+      displayAvailable: boolean;
+      reauth: {
+        status: 'idle' | 'running' | 'awaiting_callback' | 'succeeded' | 'failed';
+        startedAt: string | null;
+        finishedAt: string | null;
+        authUrl: string | null;
+        error: string | null;
+      };
+    };
+  };
+}
+
+export interface MetricsHourlyRecord {
+  bucketHour: string;
+  pipeline: string;
+  metric: string;
+  targetBotId: string;
+  count: number;
+  sumLatencyMs: number;
+}
+
+export interface DeliveryEventRecord {
+  eventId: string;
+  batchId: string | null;
+  source: string;
+  conversationKey: string | null;
+  targetBotId: string | null;
+  eventType: string;
+  status: 'ok' | 'skipped' | 'error';
+  latencyMs: number | null;
+  detail: Record<string, unknown>;
+  createdAt: string;
+}

@@ -1,7 +1,10 @@
+import { existsSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   DebounceWindow,
   parseRoutingTable,
+  StorageRetentionPolicySchema,
   type RoutingTable,
   type ThinTriggerPayload,
 } from '@orca-social-bridge/domain';
@@ -20,8 +23,11 @@ import {
 } from '@orca-social-bridge/application';
 import {
   maskSecretValue,
+  runStorageMaintenance,
   SqliteOutboxRepository,
+  SqliteStoragePolicyRepository,
   SqliteTelemetryRepository,
+  UnifiedSqliteCommunicationRepository,
   webhookSigningSecretKey,
   webhookUrlSecretKey,
   type FileSecretVault,
@@ -29,6 +35,7 @@ import {
 import { decodeWebhookSecret, McpHistoryServer } from '@orca-social-bridge/orca-sink';
 import type { ExtensionHeartbeatTracker } from '../adapters/extension-heartbeat.js';
 import type { SourceManifestRegistry } from '../adapters/manifest-registry.js';
+import type { AuthLifecycleManager } from './auth-lifecycle.js';
 import type { McpClientRegistry } from './mcp-registry.js';
 import { MultiBotOrcaWebhookSink } from './multi-bot-webhook-sink.js';
 import type { OrcaTopologyInspector } from './orca-topology-inspector.js';
@@ -60,6 +67,12 @@ export interface V2HttpContext {
   dryRunUseCase: EvaluateRoutingDryRunUseCase;
   flushOutboxUseCase: FlushDueOutboxUseCase;
   replayOutboxUseCase: ReplayOutboxBatchUseCase;
+  db?: DatabaseSync;
+  dbFile?: string | null;
+  commRepo?: UnifiedSqliteCommunicationRepository;
+  storagePolicyRepo?: SqliteStoragePolicyRepository;
+  authLifecycle?: AuthLifecycleManager;
+  getUptimeSec?: () => number;
   testWebhookSink?: MultiBotOrcaWebhookSink;
   v2WebhookFetch?: typeof fetch;
   nowMs?: () => number;
@@ -150,7 +163,7 @@ export class V2HttpRouter {
     }
 
     // 2. Public v2 auth endpoints (Host check already verified by caller; CSRF checked here)
-    if (path === '/v2/auth/status' && method === 'GET') {
+    if ((path === '/v2/auth/status' || path === '/v2/auth/session') && method === 'GET') {
       const auth = this.ctx.security.authenticateRequest(req);
       sendJson(res, 200, {
         ok: true,
@@ -161,7 +174,12 @@ export class V2HttpRouter {
       return true;
     }
 
-    if (path === '/v2/auth/session' && method === 'POST') {
+    if (
+      (path === '/v2/auth/session' ||
+        path === '/v2/auth/login' ||
+        path === '/v2/auth/ticket-exchange') &&
+      method === 'POST'
+    ) {
       const auth = this.ctx.security.authenticateRequest(req);
       const csrf = this.ctx.security.validateCsrf(req, auth, { allowAnonymousSameOrigin: true });
       if (!csrf.ok) {
@@ -269,6 +287,91 @@ export class V2HttpRouter {
     // SSE Stream
     if (path === '/v2/stream' && method === 'GET') {
       this.ctx.sseHub.attachClient(req, res);
+      return true;
+    }
+
+    // Mint one-time auth ticket (for CLI `pnpm ui`)
+    if (path === '/v2/auth/ticket' && method === 'POST') {
+      const bodyRes = await readJsonBody(req, true);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      const ttlRaw =
+        bodyRes.value && typeof bodyRes.value === 'object' && !Array.isArray(bodyRes.value)
+          ? (bodyRes.value as { ttlMs?: unknown }).ttlMs
+          : undefined;
+      const ttlMs = typeof ttlRaw === 'number' && Number.isFinite(ttlRaw) ? ttlRaw : undefined;
+      const issued = this.ctx.security.issueOneTimeTicket(ttlMs);
+      sendJson(res, 200, { ok: true, ...issued });
+      return true;
+    }
+
+    // Auth provider statuses & interactive re-auth triggers
+    if (path === '/v2/auth/providers' && method === 'GET') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        providers: this.ctx.authLifecycle.getProvidersSnapshot(),
+        ...(this.ctx.getUptimeSec ? { uptimeSec: this.ctx.getUptimeSec() } : {}),
+      });
+      return true;
+    }
+
+    if ((path === '/v2/auth/cle/launch' || path === '/v2/pollers/cle/reauth') && method === 'POST') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const resLaunch = await this.ctx.authLifecycle.launchCleReauth();
+      if (!resLaunch.ok) {
+        sendJson(res, resLaunch.status, { ok: false, error: resLaunch.error, state: resLaunch.state });
+        return true;
+      }
+      sendJson(res, 202, { ok: true, started: true, state: resLaunch.state });
+      return true;
+    }
+
+    const googleReauthMatch = /^\/v2\/auth\/google\/(google_chat|gmail)\/reauth$/.exec(path);
+    if (googleReauthMatch && method === 'POST') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const service = googleReauthMatch[1] as 'google_chat' | 'gmail';
+      const flowRes = await this.ctx.authLifecycle.startGoogleOAuthReauth(service);
+      if (!flowRes.ok) {
+        sendJson(res, flowRes.status, { ok: false, error: flowRes.error, state: flowRes.state });
+        return true;
+      }
+      sendJson(res, 202, { ok: true, service, state: flowRes.state });
+      return true;
+    }
+
+    const googleCredsMatch = /^\/v2\/auth\/google\/(google_chat|gmail)\/credentials$/.exec(path);
+    if (googleCredsMatch && method === 'PUT') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      const service = googleCredsMatch[1] as 'google_chat' | 'gmail';
+      try {
+        const saved = this.ctx.authLifecycle.saveGoogleOAuthClientCredentials(service, bodyRes.value);
+        sendJson(res, 200, { ...saved, service });
+      } catch (err) {
+        sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'invalid_oauth_client_credentials',
+        });
+      }
       return true;
     }
 
@@ -535,6 +638,39 @@ export class V2HttpRouter {
         batches: allBatches.slice(0, limit),
         counts,
       });
+      return true;
+    }
+
+    if (path === '/v2/outbox/replay-batch' && method === 'POST') {
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      if (!bodyRes.value || typeof bodyRes.value !== 'object' || Array.isArray(bodyRes.value)) {
+        sendJson(res, 400, { ok: false, error: 'expected_object_body' });
+        return true;
+      }
+      const obj = bodyRes.value as Record<string, unknown>;
+      const batchIds = Array.isArray(obj.batchIds)
+        ? obj.batchIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        : [];
+      const flushImmediately = obj.flushImmediately !== false;
+      const results: Array<{ batchId: string; ok: boolean; status?: string; error?: string }> = [];
+      for (const batchId of batchIds) {
+        try {
+          const r = await this.ctx.replayOutboxUseCase.execute({ batchId, flushImmediately });
+          results.push({ batchId, ok: true, status: r.status });
+        } catch (err) {
+          results.push({
+            batchId,
+            ok: false,
+            error: err instanceof Error ? err.message : 'replay_failed',
+          });
+        }
+      }
+      this.ctx.sseHub.broadcast('outbox', { action: 'replay_batch', count: results.length });
+      sendJson(res, 200, { ok: true, results });
       return true;
     }
 
@@ -854,6 +990,77 @@ export class V2HttpRouter {
       return true;
     }
 
+    // Recent CanonicalEnvelopes for Dry-Run sample picker
+    if (path === '/v2/messages/recent' && method === 'GET') {
+      const source = url.searchParams.get('source')?.trim() || undefined;
+      const conversationKey = url.searchParams.get('conversationKey')?.trim() || undefined;
+      const limitRaw = Number(url.searchParams.get('limit') ?? '25');
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, Math.floor(limitRaw)) : 25;
+      const envelopes = this.ctx.commRepo
+        ? this.ctx.commRepo.listEnvelopes({ source, conversationKey, limit })
+        : [];
+      sendJson(res, 200, { ok: true, count: envelopes.length, envelopes });
+      return true;
+    }
+
+    // Storage retention policies & SQLite maintenance
+    if (path === '/v2/storage/policies' && method === 'GET') {
+      const policies = this.buildEffectiveStoragePolicies();
+      const stats = this.collectStorageStats();
+      sendJson(res, 200, { ok: true, policies, stats });
+      return true;
+    }
+
+    const storagePolicyMatch = /^\/v2\/storage\/policies\/([^/]+)$/.exec(path);
+    if (storagePolicyMatch && method === 'PUT') {
+      if (!this.ctx.storagePolicyRepo) {
+        sendJson(res, 503, { ok: false, error: 'storage_policy_repo_unavailable' });
+        return true;
+      }
+      const source = decodeURIComponent(storagePolicyMatch[1]!);
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      try {
+        const parsed = StorageRetentionPolicySchema.parse(bodyRes.value);
+        const saved = this.ctx.storagePolicyRepo.upsertPolicy(source, parsed, this.nowMsFn());
+        this.ctx.sseHub.broadcast('config', { kind: 'storage_policy_updated', source, policy: saved.policy });
+        sendJson(res, 200, { ok: true, policy: saved });
+      } catch (err) {
+        sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : 'invalid_storage_policy',
+        });
+      }
+      return true;
+    }
+
+    if (path === '/v2/storage/maintenance' && method === 'POST') {
+      if (!this.ctx.db) {
+        sendJson(res, 503, { ok: false, error: 'database_unavailable' });
+        return true;
+      }
+      const bodyRes = await readJsonBody(req, true);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      const obj =
+        bodyRes.value && typeof bodyRes.value === 'object' && !Array.isArray(bodyRes.value)
+          ? (bodyRes.value as Record<string, unknown>)
+          : {};
+      const result = runStorageMaintenance(this.ctx.db, {
+        nowMs: this.nowMsFn(),
+        optimizeFts: typeof obj.optimizeFts === 'boolean' ? obj.optimizeFts : true,
+        walCheckpoint: typeof obj.walCheckpoint === 'boolean' ? obj.walCheckpoint : true,
+      });
+      const stats = this.collectStorageStats();
+      sendJson(res, 200, { ok: true, result, stats });
+      return true;
+    }
+
     // Orca Topology Inspector
     if (path === '/v2/topology' && method === 'GET') {
       const refreshRaw = url.searchParams.get('refresh');
@@ -1054,5 +1261,96 @@ export class V2HttpRouter {
       ok: false,
       error: err instanceof Error ? err.message : 'invalid_config',
     });
+  }
+
+  private buildEffectiveStoragePolicies(): Array<{
+    source: string;
+    displayName: string;
+    policy: import('@orca-social-bridge/domain').StorageRetentionPolicy;
+    isDefault: boolean;
+    updatedAt: string | null;
+  }> {
+    const storedMap = new Map(
+      (this.ctx.storagePolicyRepo?.listPolicies() ?? []).map((p) => [p.source, p]),
+    );
+    const manifests = this.ctx.manifestRegistry.listManifests();
+    const out = manifests.map((m) => {
+      const stored = storedMap.get(m.source);
+      storedMap.delete(m.source);
+      return {
+        source: m.source,
+        displayName: m.displayName,
+        policy: stored ? stored.policy : m.defaultRetentionPolicy,
+        isDefault: !stored,
+        updatedAt: stored?.updatedAt ?? null,
+      };
+    });
+    for (const [source, stored] of storedMap.entries()) {
+      out.push({
+        source,
+        displayName: source,
+        policy: stored.policy,
+        isDefault: false,
+        updatedAt: stored.updatedAt,
+      });
+    }
+    return out;
+  }
+
+  private collectStorageStats(): {
+    dbSizeBytes: number;
+    walSizeBytes: number;
+    envelopeCount: number;
+    messageCount: number;
+    ftsEnabled: boolean;
+    deliveryEventCount: number;
+  } {
+    let dbSizeBytes = 0;
+    let walSizeBytes = 0;
+    const dbFile = this.ctx.dbFile;
+    if (dbFile && dbFile !== ':memory:') {
+      try {
+        if (existsSync(dbFile)) dbSizeBytes = statSync(dbFile).size;
+      } catch {
+        // ignore
+      }
+      try {
+        if (existsSync(`${dbFile}-wal`)) walSizeBytes = statSync(`${dbFile}-wal`).size;
+      } catch {
+        // ignore
+      }
+    }
+    const db = this.ctx.db;
+    if (!db) {
+      return {
+        dbSizeBytes,
+        walSizeBytes,
+        envelopeCount: 0,
+        messageCount: 0,
+        ftsEnabled: false,
+        deliveryEventCount: 0,
+      };
+    }
+    const safeCount = (sql: string): number => {
+      try {
+        const row = db.prepare(sql).get() as { cnt?: number } | undefined;
+        return Number(row?.cnt ?? 0);
+      } catch {
+        return 0;
+      }
+    };
+    const ftsExists = Boolean(
+      db
+        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'")
+        .get(),
+    );
+    return {
+      dbSizeBytes,
+      walSizeBytes,
+      envelopeCount: safeCount('SELECT COUNT(*) AS cnt FROM v2_envelopes'),
+      messageCount: safeCount('SELECT COUNT(*) AS cnt FROM messages'),
+      ftsEnabled: ftsExists,
+      deliveryEventCount: safeCount('SELECT COUNT(*) AS cnt FROM v2_delivery_events'),
+    };
   }
 }

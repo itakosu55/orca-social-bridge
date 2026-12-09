@@ -9,6 +9,7 @@ import { createBridgeServer } from './server.js';
 
 export * from './config.js';
 export * from './server.js';
+export * from './ui-cli.js';
 export * from './cli-spaces.js';
 export * from './attachment-manager.js';
 export * from './google-chat-mention-fetcher.js';
@@ -32,11 +33,13 @@ export * from './adapters/google-chat-adapter.js';
 export * from './adapters/gmail-adapter.js';
 export * from './adapters/cle-adapter.js';
 export * from './adapters/manifest-registry.js';
+export * from './v2/auth-lifecycle.js';
 export * from './v2/multi-bot-webhook-sink.js';
 export * from './v2/security-middleware.js';
 export * from './v2/orca-topology-inspector.js';
 export * from './v2/mcp-registry.js';
 export * from './v2/sse-hub.js';
+export * from './v2/static-spa-handler.js';
 export * from './v2/v2-http-router.js';
 
 async function main(): Promise<void> {

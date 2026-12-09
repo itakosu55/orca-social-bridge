@@ -114,6 +114,11 @@ import { GmailV2Adapter } from './adapters/gmail-adapter.js';
 import { GoogleChatV2Adapter } from './adapters/google-chat-adapter.js';
 import { SourceManifestRegistry } from './adapters/manifest-registry.js';
 import { McpClientRegistry } from './v2/mcp-registry.js';
+import {
+  AuthLifecycleManager,
+  type CleReauthLauncher,
+  type GoogleOAuthReauthLauncher,
+} from './v2/auth-lifecycle.js';
 import { MultiBotOrcaWebhookSink } from './v2/multi-bot-webhook-sink.js';
 import {
   OrcaTopologyInspector,
@@ -121,6 +126,7 @@ import {
 } from './v2/orca-topology-inspector.js';
 import { LocalWebSecurityMiddleware } from './v2/security-middleware.js';
 import { SseBroadcastHub } from './v2/sse-hub.js';
+import { StaticSpaHandler } from './v2/static-spa-handler.js';
 import { V2HttpRouter } from './v2/v2-http-router.js';
 import { AttachmentManager } from './attachment-manager.js';
 import type { CleSessionProvider } from './cle-browser.js';
@@ -274,6 +280,9 @@ export interface BridgeServerDeps {
   cleV2Adapter?: PollableSourceAdapterPort;
   outboxFlushIntervalMs?: number;
   sseHeartbeatIntervalMs?: number;
+  webConsoleDistDir?: string;
+  launchCleReauth?: CleReauthLauncher;
+  launchGoogleOAuthReauth?: GoogleOAuthReauthLauncher;
 }
 
 export interface IngestSummary {
@@ -879,6 +888,21 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     ...deps.topologyInspectorOptions,
   });
 
+  const v2AuthLifecycle = new AuthLifecycleManager({
+    config,
+    secretVault: v2SecretVault,
+    sseHub: v2SseHub,
+    cleSync,
+    logger,
+    nowMs: v2NowMs,
+    launchCleReauth: deps.launchCleReauth,
+    launchGoogleOAuthReauth: deps.launchGoogleOAuthReauth,
+  });
+
+  const v2StaticSpaHandler = new StaticSpaHandler({
+    distDir: deps.webConsoleDistDir,
+  });
+
   const v2Router = new V2HttpRouter({
     security: v2Security,
     eventBus: v2EventBus,
@@ -896,6 +920,12 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     dryRunUseCase: v2DryRunUseCase,
     flushOutboxUseCase: v2FlushOutboxUseCase,
     replayOutboxUseCase: v2ReplayOutboxUseCase,
+    db: v2Db,
+    dbFile: config.dbFile,
+    commRepo: v2CommRepo,
+    storagePolicyRepo: v2StoragePolicyRepo,
+    authLifecycle: v2AuthLifecycle,
+    getUptimeSec: () => Math.floor((Date.now() - startedAtMs) / 1000),
     v2WebhookFetch: deps.v2WebhookFetch,
     nowMs: v2NowMs,
   });
@@ -2189,6 +2219,11 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
 
         const v2Handled = await v2Router.handleRequest(req, res, url);
         if (v2Handled) {
+          return;
+        }
+
+        const spaHandled = v2StaticSpaHandler.handleRequest(req, res, url);
+        if (spaHandled) {
           return;
         }
 
