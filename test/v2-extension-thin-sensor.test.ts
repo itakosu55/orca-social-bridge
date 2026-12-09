@@ -314,6 +314,56 @@ describe('Phase 4 Extension Thin Sensor: 4-Stage Heartbeat Derivation & 15s Sche
     scheduler.stop();
   });
 
+  it('invokes setIntervalFn/clearIntervalFn without binding `this` to the scheduler (ServiceWorkerGlobalScope Illegal invocation guard)', async () => {
+    const strictSetInterval = function (
+      this: unknown,
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+    ) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
+      return globalThis.setInterval(fn, ms);
+    } as typeof setInterval;
+
+    const strictClearInterval = function (this: unknown, id: ReturnType<typeof setInterval>) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
+      globalThis.clearInterval(id);
+    } as typeof clearInterval;
+
+    const scheduler = new SensorHeartbeatScheduler({
+      intervalMs: 15_000,
+      setIntervalFn: strictSetInterval,
+      clearIntervalFn: strictClearInterval,
+      isEnabledAndConfigured: () => false,
+      buildHeartbeat: async (reason) =>
+        deriveSensorHeartbeatPayload({
+          extensionVersion: '0.1.0',
+          session: createInitialSnapshot(),
+          tabs: [],
+          autoAttachSettings: createDefaultAutoAttachSettings(),
+          autoAttachSuppressed: false,
+          sentEventsCount: 0,
+          queueDepth: 0,
+          lastCdpFrameAt: null,
+          lastError: null,
+          reason,
+        }),
+      sendHeartbeat: async () => ({
+        ok: false,
+        kind: 'missing_token',
+        error: 'missing',
+      }),
+    });
+
+    scheduler.start();
+    scheduler.stop();
+    await scheduler.ensureStarted();
+    scheduler.stop();
+  });
+
   it('registers MV3 chrome.alarms idempotently without resetting active alarms and coalesces maybeTriggerIfDue', async () => {
     // 1. ensureHeartbeatAlarm avoids resetting an existing valid alarm on SW wake/onAlarm
     const createCalls: Array<{ name: string; alarmInfo: { delayInMinutes?: number; periodInMinutes?: number } }> = [];

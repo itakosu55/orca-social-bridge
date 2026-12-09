@@ -318,8 +318,12 @@ export class SensorHeartbeatScheduler {
     this.intervalMs = Math.max(1_000, deps.intervalMs ?? HEARTBEAT_INTERVAL_MS);
     this.nowIso = deps.nowIso ?? (() => new Date().toISOString());
     this.nowMsFn = deps.nowMs ?? (() => Date.now());
-    this.setIntervalFn = deps.setIntervalFn ?? setInterval;
-    this.clearIntervalFn = deps.clearIntervalFn ?? clearInterval;
+    this.setIntervalFn =
+      deps.setIntervalFn ??
+      (((fn: () => void, ms?: number) => globalThis.setInterval(fn, ms)) as typeof setInterval);
+    this.clearIntervalFn =
+      deps.clearIntervalFn ??
+      (((id?: ReturnType<typeof setInterval>) => globalThis.clearInterval(id)) as typeof clearInterval);
   }
 
   getView(): SensorHeartbeatView {
@@ -360,7 +364,8 @@ export class SensorHeartbeatScheduler {
 
   start(): void {
     if (!this.timer) {
-      this.timer = this.setIntervalFn(() => {
+      const scheduleInterval = this.setIntervalFn;
+      this.timer = scheduleInterval(() => {
         void this.triggerNow('periodic_15s');
       }, this.intervalMs);
     }
@@ -369,7 +374,8 @@ export class SensorHeartbeatScheduler {
 
   async ensureStarted(): Promise<void> {
     if (!this.timer) {
-      this.timer = this.setIntervalFn(() => {
+      const scheduleInterval = this.setIntervalFn;
+      this.timer = scheduleInterval(() => {
         void this.triggerNow('periodic_15s');
       }, this.intervalMs);
     }
@@ -378,7 +384,8 @@ export class SensorHeartbeatScheduler {
 
   stop(): void {
     if (this.timer) {
-      this.clearIntervalFn(this.timer);
+      const cancelInterval = this.clearIntervalFn;
+      cancelInterval(this.timer);
       this.timer = null;
     }
     this.lastAlarmCheckMs = null;
