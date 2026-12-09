@@ -162,28 +162,32 @@ export class RunScheduledPollUseCase {
           updatedAt: finishIso,
         });
 
-        await this.deps.telemetryRepo.recordEvent({
-          eventId: this.deps.idGenerator.nextId(),
-          batchId: null,
-          source,
-          conversationKey: null,
-          targetBotId: null,
-          eventType: 'poll_error',
-          status: 'error',
-          latencyMs,
-          detail: {
-            error: safeError,
-            consecutiveFailures,
-          },
-          createdAt: finishIso,
-        });
-        await this.deps.telemetryRepo.incrementMetric({
-          bucketHour,
-          pipeline: source,
-          metric: 'poll_error',
-          countDelta: 1,
-          sumLatencyMsDelta: latencyMs,
-        });
+        try {
+          await this.deps.telemetryRepo.recordEvent({
+            eventId: this.deps.idGenerator.nextId(),
+            batchId: null,
+            source,
+            conversationKey: null,
+            targetBotId: null,
+            eventType: 'poll_error',
+            status: 'error',
+            latencyMs,
+            detail: {
+              error: safeError,
+              consecutiveFailures,
+            },
+            createdAt: finishIso,
+          });
+          await this.deps.telemetryRepo.incrementMetric({
+            bucketHour,
+            pipeline: source,
+            metric: 'poll_error',
+            countDelta: 1,
+            sumLatencyMsDelta: latencyMs,
+          });
+        } catch {
+          // Do not mask the primary poll error or skip poll.failed event if telemetry fails.
+        }
 
         await this.eventBus.publish({
           type: 'poll.failed',

@@ -73,3 +73,19 @@ export class CounterIdGenerator implements IdGeneratorPort {
     return `${this.prefix}_${this.seq}`;
   }
 }
+
+/**
+ * Generates globally unique IDs backed by crypto.randomUUID().
+ * Safe across process restarts without persistent counter state.
+ */
+export class UuidIdGenerator implements IdGeneratorPort {
+  constructor(private readonly prefix = 'id') {}
+
+  nextId(): string {
+    const uuid =
+      typeof globalThis.crypto?.randomUUID === 'function'
+        ? globalThis.crypto.randomUUID()
+        : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    return `${this.prefix}_${uuid}`;
+  }
+}

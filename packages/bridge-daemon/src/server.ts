@@ -86,7 +86,6 @@ import {
   type WebhookDeliverer,
 } from '@orca-social-bridge/orca-sink';
 import {
-  CounterIdGenerator,
   EvaluateRoutingDryRunUseCase,
   FlushDueOutboxUseCase,
   InMemoryDomainEventBus,
@@ -95,6 +94,7 @@ import {
   PollingScheduler,
   ReplayOutboxBatchUseCase,
   RunScheduledPollUseCase,
+  UuidIdGenerator,
   type PollableSourceAdapterPort,
   type WebhookSinkPort,
 } from '@orca-social-bridge/application';
@@ -705,7 +705,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       logger.warn(`v2 DomainEvent handler error (${ev.type})`, err);
     },
   });
-  const v2IdGen = new CounterIdGenerator('v2');
+  const v2IdGen = new UuidIdGenerator('v2');
   const v2StoragePolicyRepo = new SqliteStoragePolicyRepository(v2Db);
   const v2OutboxRepo = new SqliteOutboxRepository(v2Db);
   const v2ConfigRepo = new SqliteConfigRepository(v2Db);
@@ -2175,15 +2175,15 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       if (v2Envelopes.length > 0) {
         const ingestPromise = (async () => {
           for (const env of v2Envelopes) {
-            await v2IngestUseCase.execute(env);
+            try {
+              await v2IngestUseCase.execute(env);
+            } catch (err) {
+              logger.warn('v2 Discord envelope ingest failed', err);
+            }
           }
-        })()
-          .catch((err) => {
-            logger.warn('v2 Discord envelope ingest failed', err);
-          })
-          .finally(() => {
-            pendingV2Ingests.delete(ingestPromise);
-          });
+        })().finally(() => {
+          pendingV2Ingests.delete(ingestPromise);
+        });
         pendingV2Ingests.add(ingestPromise);
       }
     }

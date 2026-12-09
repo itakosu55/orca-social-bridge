@@ -469,7 +469,8 @@ export class SqliteTelemetryRepository implements TelemetryRepositoryPort {
         `INSERT INTO v2_delivery_events (
           event_id, batch_id, source, conversation_key, target_bot_id,
           event_type, status, latency_ms, detail_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(event_id) DO NOTHING`,
       )
       .run(
         event.eventId,

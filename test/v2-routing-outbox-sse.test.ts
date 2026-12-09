@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import type { CanonicalEnvelope } from '@orca-social-bridge/domain';
+import type { PollableSourceAdapterPort } from '@orca-social-bridge/application';
 import { verifyStandardWebhookSignature } from '@orca-social-bridge/orca-sink';
 import { createBridgeServer, loadBridgeConfig, type BridgeDaemonConfig, type BridgeServerHandle } from '@orca-social-bridge/bridge-daemon';
 
@@ -425,5 +427,277 @@ describe('Smart Router, Multi-Bot Webhook Sink, Outbox DLQ Replay & SSE /v2/stre
     expect(delivered.platform).toBe('discord');
     expect(delivered.conversationKey).toBe('discord:channel:dm-999');
     expect(delivered.digest).toContain('Single v2 Thin Trigger check');
+  });
+
+  it('persists across daemon restarts without v2_delivery_events.event_id or batch_id collisions across Google Chat, Discord, Gmail, and CLE', async () => {
+    const dir = makeTempDir();
+    const signingSecret = 'whsec_bXVsdGlib3R0ZXN0c2VjcmV0MTIzNDU2Nzg=';
+    const deliveredBatches: Array<{ batchId: string; idempotencyKey: string | string[] | undefined; digest: string }> = [];
+
+    const receiver = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { batchId?: string; digest?: string };
+        deliveredBatches.push({
+          batchId: body.batchId ?? '',
+          idempotencyKey: req.headers['x-idempotency-key'],
+          digest: body.digest ?? '',
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+    const port = (receiver.address() as { port: number }).port;
+    extraServers.push({ close: () => new Promise<void>((r) => receiver.close(() => r())) });
+
+    let gchatRound = 1;
+    const makeFakePoller = (source: 'google_chat' | 'gmail' | 'cle'): PollableSourceAdapterPort => ({
+      manifest: {
+        source,
+        displayName: source,
+        mode: 'poll',
+        authKind: 'oauth2',
+        containerKinds: ['space'],
+        traitDefinitions: [],
+        defaultRetentionPolicy: { mode: 'full' },
+      },
+      getHealth: () => ({
+        source,
+        status: 'healthy',
+        lastEventAt: null,
+        lastPollAt: null,
+        lastError: null,
+        consecutiveFailures: 0,
+      }),
+      poll: async (cursor): Promise<{ envelopes: CanonicalEnvelope[]; nextCursor: Record<string, unknown> }> => {
+        if (source === 'google_chat') {
+          // Simulate re-returning already-seen message plus a new one on round 2
+          const envelopes: CanonicalEnvelope[] = [
+            {
+              source: 'google_chat',
+              itemKey: 'spaces/sp1/messages/gc-1',
+              conversationKey: 'gchat:space:sp1:thread:th1',
+              scope: 'direct',
+              containers: [{ kind: 'space', id: 'sp1', name: 'DM' }],
+              sender: { id: 'users/u1', displayName: 'Alice', kind: 'human' },
+              tags: ['direct_message'],
+              signals: ['direct_message'],
+              content: { rawText: 'GChat round 1', normalizedText: 'GChat round 1', attachments: [] },
+              traits: { spaceType: 'DIRECT_MESSAGE' },
+              timestamps: { occurredAt: '2026-12-09T10:00:00.000Z', capturedAt: '2026-12-09T10:00:01.000Z' },
+            },
+          ];
+          if (gchatRound >= 2) {
+            envelopes.push({
+              source: 'google_chat',
+              itemKey: 'spaces/sp1/messages/gc-2',
+              conversationKey: 'gchat:space:sp1:thread:th2',
+              scope: 'direct',
+              containers: [{ kind: 'space', id: 'sp1', name: 'DM' }],
+              sender: { id: 'users/u1', displayName: 'Alice', kind: 'human' },
+              tags: ['direct_message'],
+              signals: ['direct_message'],
+              content: { rawText: 'GChat round 2', normalizedText: 'GChat round 2', attachments: [] },
+              traits: { spaceType: 'DIRECT_MESSAGE' },
+              timestamps: { occurredAt: '2026-12-09T10:05:00.000Z', capturedAt: '2026-12-09T10:05:01.000Z' },
+            });
+          }
+          return { envelopes, nextCursor: { round: gchatRound, prev: cursor.round ?? 0 } };
+        }
+        return {
+          envelopes: [
+            {
+              source,
+              itemKey: `${source}-item-${gchatRound}`,
+              conversationKey: `${source}:conv:1`,
+              scope: 'room',
+              containers: [{ kind: 'channel', id: 'c1', name: 'General' }],
+              sender: { id: 'sender-1', displayName: 'System', kind: 'human' },
+              tags: [],
+              signals: ['activity_only'],
+              content: { rawText: `${source} msg ${gchatRound}`, normalizedText: `${source} msg ${gchatRound}`, attachments: [] },
+              traits: {},
+              timestamps: { occurredAt: `2026-12-09T10:0${gchatRound}:00.000Z`, capturedAt: `2026-12-09T10:0${gchatRound}:01.000Z` },
+            },
+          ],
+          nextCursor: { round: gchatRound },
+        };
+      },
+    });
+
+    const bootConfig = (): BridgeDaemonConfig =>
+      loadBridgeConfig(
+        {
+          PORT: '0',
+          BRIDGE_TOKEN: 'restart-test-token-123',
+          DRY_RUN: 'false',
+          DB_FILE: join(dir, 'bridge.sqlite'),
+          SECRETS_FILE: join(dir, 'secrets.json'),
+          UNREPLIED_DELAY_MS: '0',
+          UNREPLIED_MAX_WAIT_MS: '0',
+          STARTUP_GRACE_MS: '0',
+        },
+        { envFile: '__nonexistent__.env', cwd: dir },
+      );
+
+    // --- Boot 1 ---
+    const handle1 = createBridgeServer({
+      config: bootConfig(),
+      outboxFlushIntervalMs: 60_000,
+      googleChatV2Adapter: makeFakePoller('google_chat'),
+      gmailV2Adapter: makeFakePoller('gmail'),
+      cleV2Adapter: makeFakePoller('cle'),
+    });
+    const { url: url1 } = await handle1.start();
+    const authHeaders = {
+      'content-type': 'application/json',
+      authorization: 'Bearer restart-test-token-123',
+    };
+
+    await fetch(`${url1}/v2/webhooks/router-bot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ url: `http://127.0.0.1:${port}/hook`, signingSecret }),
+    });
+    await fetch(`${url1}/v2/routing/rules`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        routingTable: {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'unmatched' },
+          rules: [
+            {
+              id: 'deliver-dm',
+              name: 'Deliver DM',
+              priority: 100,
+              enabled: true,
+              when: { op: 'in', field: 'signals', value: ['direct_message', 'direct_mention'] },
+              action: {
+                type: 'deliver',
+                targetBotId: 'router-bot',
+                webhookRef: 'router-bot',
+                debouncePolicy: { slidingWindowMs: 0, maxWaitMs: 0, immediate: true },
+              },
+            },
+          ],
+        },
+      }),
+    });
+
+    expect((await handle1.v2.pollingScheduler.triggerPollNow('google_chat', { force: true })).status).toBe('succeeded');
+    expect((await handle1.v2.pollingScheduler.triggerPollNow('gmail', { force: true })).status).toBe('succeeded');
+    expect((await handle1.v2.pollingScheduler.triggerPollNow('cle', { force: true })).status).toBe('succeeded');
+    await handle1.v2.ingestUseCase.execute({
+      source: 'discord',
+      itemKey: 'dc-msg-1',
+      conversationKey: 'discord:channel:ch-1',
+      scope: 'room',
+      containers: [{ kind: 'channel', id: 'ch-1' }],
+      sender: { id: 'u1', displayName: 'Alice', kind: 'human' },
+      tags: [],
+      signals: ['direct_mention'],
+      content: { rawText: 'Discord boot 1', normalizedText: 'Discord boot 1', attachments: [] },
+      traits: {},
+      timestamps: { occurredAt: '2026-12-09T10:00:00.000Z', capturedAt: '2026-12-09T10:00:01.000Z' },
+    });
+    expect((await handle1.v2.flushOutboxUseCase.execute()).deliveredCount).toBe(2);
+
+    // Seed a simulated pre-fix failed cursor (consecutiveFailures=130, UNIQUE constraint error) before restart
+    handle1.v2.cursorRepo.saveCursor({
+      source: 'google_chat',
+      cursor: { round: 1 },
+      lastPolledAt: '2026-12-09T10:01:00.000Z',
+      lastSuccessAt: '2026-12-09T10:00:00.000Z',
+      lastError: 'UNIQUE constraint failed: v2_delivery_events.event_id',
+      consecutiveFailures: 130,
+      updatedAt: '2026-12-09T10:01:00.000Z',
+    });
+    const boot1Batches = handle1.v2.outboxRepo.listBatchesByStatus('delivered').map((b) => b.batchId);
+    await handle1.stop();
+
+    // --- Boot 2 (same persistent SQLite file, fresh in-memory ID generator) ---
+    gchatRound = 2;
+    const handle2 = createBridgeServer({
+      config: bootConfig(),
+      outboxFlushIntervalMs: 60_000,
+      googleChatV2Adapter: makeFakePoller('google_chat'),
+      gmailV2Adapter: makeFakePoller('gmail'),
+      cleV2Adapter: makeFakePoller('cle'),
+    });
+    handles.push(handle2);
+    const { url: url2 } = await handle2.start();
+
+    const gcPoll2 = await handle2.v2.pollingScheduler.triggerPollNow('google_chat', { force: true });
+    expect(gcPoll2).toMatchObject({
+      status: 'succeeded',
+      source: 'google_chat',
+      fetchedCount: 2,
+      ingestedCount: 1,
+      duplicateCount: 1,
+    });
+    expect(handle2.v2.cursorRepo.getCursor('google_chat')?.consecutiveFailures).toBe(0);
+    expect(handle2.v2.cursorRepo.getCursor('google_chat')?.lastError).toBeNull();
+
+    expect((await handle2.v2.pollingScheduler.triggerPollNow('gmail', { force: true })).status).toBe('succeeded');
+    expect((await handle2.v2.pollingScheduler.triggerPollNow('cle', { force: true })).status).toBe('succeeded');
+
+    const dc2 = await handle2.v2.ingestUseCase.execute({
+      source: 'discord',
+      itemKey: 'dc-msg-2',
+      conversationKey: 'discord:channel:ch-2',
+      scope: 'room',
+      containers: [{ kind: 'channel', id: 'ch-2' }],
+      sender: { id: 'u2', displayName: 'Bob', kind: 'human' },
+      tags: [],
+      signals: ['direct_mention'],
+      content: { rawText: 'Discord boot 2', normalizedText: 'Discord boot 2', attachments: [] },
+      traits: {},
+      timestamps: { occurredAt: '2026-12-09T10:05:00.000Z', capturedAt: '2026-12-09T10:05:01.000Z' },
+    });
+    expect(dc2.status).toBe('enqueued');
+
+    // Also test repeated cancel -> replay -> cancel on the same batch within same timestamp
+    const dcCancel = await handle2.v2.ingestUseCase.execute({
+      source: 'discord',
+      itemKey: 'dc-msg-cancel',
+      conversationKey: 'discord:channel:ch-cancel',
+      scope: 'room',
+      containers: [{ kind: 'channel', id: 'ch-cancel' }],
+      sender: { id: 'u3', displayName: 'Cara', kind: 'human' },
+      tags: [],
+      signals: ['direct_mention'],
+      content: { rawText: 'Cancel twice', normalizedText: 'Cancel twice', attachments: [] },
+      traits: {},
+      timestamps: { occurredAt: '2026-12-09T10:06:00.000Z', capturedAt: '2026-12-09T10:06:01.000Z' },
+    });
+    if (dcCancel.status !== 'enqueued') throw new Error('expected enqueued');
+    expect((await fetch(`${url2}/v2/outbox/${dcCancel.batchId}/cancel`, { method: 'POST', headers: authHeaders })).status).toBe(200);
+    expect(
+      (
+        await fetch(`${url2}/v2/outbox/${dcCancel.batchId}/replay`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ flushImmediately: false }),
+        })
+      ).status,
+    ).toBe(200);
+    expect((await fetch(`${url2}/v2/outbox/${dcCancel.batchId}/cancel`, { method: 'POST', headers: authHeaders })).status).toBe(200);
+
+    // Flush Boot 2 due batches: GChat round 2 (no duplicate for round 1!) + Discord boot 2
+    const flush2 = await handle2.v2.flushOutboxUseCase.execute();
+    expect(flush2.deliveredCount).toBe(2);
+
+    const allDeliveredBatchIds = handle2.v2.outboxRepo.listBatchesByStatus('delivered').map((b) => b.batchId);
+    for (const prevId of boot1Batches) {
+      expect(allDeliveredBatchIds).toContain(prevId);
+    }
+    expect(allDeliveredBatchIds).toHaveLength(4);
+    expect(deliveredBatches).toHaveLength(4);
+    expect(new Set(deliveredBatches.map((b) => b.idempotencyKey)).size).toBe(4);
+    expect(deliveredBatches.filter((b) => b.digest.includes('GChat round 1'))).toHaveLength(1);
+    expect(deliveredBatches.filter((b) => b.digest.includes('GChat round 2'))).toHaveLength(1);
   });
 });

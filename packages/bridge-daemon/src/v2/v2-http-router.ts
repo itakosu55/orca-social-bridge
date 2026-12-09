@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
@@ -907,7 +908,7 @@ export class V2HttpRouter {
         };
         this.ctx.outboxRepo.saveBatch(updated);
         this.ctx.telemetryRepo.recordEvent({
-          eventId: `evt_cancel_${batchId}_${nowMs}`,
+          eventId: `evt_cancel_${batchId}_${nowMs}_${randomUUID()}`,
           batchId,
           source: batch.source,
           conversationKey: batch.conversationKey,

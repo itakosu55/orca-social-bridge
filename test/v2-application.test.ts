@@ -10,6 +10,7 @@ import {
   ReplayOutboxBatchUseCase,
   RunScheduledPollUseCase,
   SecretLeakageError,
+  UuidIdGenerator,
   type ClockPort,
   type ConfigRepositoryPort,
   type ConfigRevision,
@@ -577,5 +578,90 @@ describe('packages/application: ManageConfigUseCase & RunScheduledPollUseCase', 
       expect(failed.error).not.toContain('secret_token_12345');
       expect(failed.error).toContain('[REDACTED]');
     }
+  });
+
+  it('generates non-colliding IDs across UuidIdGenerator instances and recovers cleanly if poll_error telemetry throws', async () => {
+    const genA = new UuidIdGenerator('v2');
+    const genB = new UuidIdGenerator('v2');
+    const ids = new Set([genA.nextId(), genA.nextId(), genB.nextId(), genB.nextId()]);
+    expect(ids.size).toBe(4);
+    for (const id of ids) {
+      expect(id.startsWith('v2_')).toBe(true);
+    }
+
+    const clock = new MutableClock(Date.parse('2026-12-09T06:00:00.000Z'));
+    const cursors = new Map<string, PollerCursorRecord>();
+    const cursorRepo: PollerCursorRepositoryPort = {
+      getCursor: (s) => cursors.get(s) ?? null,
+      saveCursor: (r) => {
+        cursors.set(r.source, r);
+      },
+    };
+    const commRepo = new MemoryCommunicationRepo();
+    const outboxRepo = new MemoryOutboxRepo();
+    const configRepo = new MemoryConfigRepo();
+    const failingTelemetry: TelemetryRepositoryPort = {
+      recordEvent: () => {
+        throw new Error('simulated telemetry write failure');
+      },
+      incrementMetric: () => {},
+      listEvents: () => [],
+      queryMetrics: () => [],
+    };
+    const eventBus = new InMemoryDomainEventBus();
+    const failedEvents: string[] = [];
+    eventBus.subscribeType('poll.failed', (ev) => {
+      failedEvents.push(`${ev.source}:${ev.consecutiveFailures}`);
+    });
+
+    const ingestUseCase = new IngestEnvelopeUseCase({
+      communicationRepo: commRepo,
+      outboxRepo,
+      configRepo,
+      telemetryRepo: failingTelemetry,
+      idGenerator: genA,
+      clock,
+    });
+    const poller = new RunScheduledPollUseCase({
+      cursorRepo,
+      ingestUseCase,
+      telemetryRepo: failingTelemetry,
+      idGenerator: genA,
+      clock,
+      eventBus,
+    });
+
+    const failingAdapter: PollableSourceAdapterPort = {
+      manifest: {
+        source: 'google_chat',
+        displayName: 'Google Chat',
+        mode: 'poll',
+        authKind: 'oauth2',
+        containerKinds: ['space'],
+        traitDefinitions: [],
+        defaultRetentionPolicy: { mode: 'full' },
+      },
+      getHealth: () => ({
+        source: 'google_chat',
+        status: 'degraded',
+        lastEventAt: null,
+        lastPollAt: null,
+        lastError: null,
+        consecutiveFailures: 0,
+      }),
+      poll: async () => {
+        throw new Error('upstream timeout');
+      },
+    };
+
+    const result = await poller.execute(failingAdapter, { force: true });
+    expect(result).toEqual({
+      status: 'failed',
+      source: 'google_chat',
+      error: 'upstream timeout',
+      consecutiveFailures: 1,
+    });
+    expect(failedEvents).toEqual(['google_chat:1']);
+    expect(cursors.get('google_chat')?.consecutiveFailures).toBe(1);
   });
 });

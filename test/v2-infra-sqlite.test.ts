@@ -402,4 +402,46 @@ describe('packages/infra-sqlite: Schema coexistence, metrics, maintenance, and F
 
     db.close();
   });
+
+  it('treats duplicate v2_delivery_events.event_id inserts idempotently without losing the original row', () => {
+    const db = new DatabaseSync(':memory:');
+    migrateV2ControlPlaneSchema(db);
+    const telemetry = new SqliteTelemetryRepository(db);
+
+    telemetry.recordEvent({
+      eventId: 'evt_dup_1',
+      batchId: null,
+      source: 'google_chat',
+      conversationKey: 'gchat:space:s1',
+      targetBotId: null,
+      eventType: 'poll_success',
+      status: 'ok',
+      latencyMs: 15,
+      detail: { marker: 'first' },
+      createdAt: '2026-12-09T10:00:00.000Z',
+    });
+
+    // Re-recording the exact same eventId must not throw UNIQUE constraint failed
+    expect(() =>
+      telemetry.recordEvent({
+        eventId: 'evt_dup_1',
+        batchId: null,
+        source: 'google_chat',
+        conversationKey: 'gchat:space:s1',
+        targetBotId: null,
+        eventType: 'poll_error',
+        status: 'error',
+        latencyMs: 99,
+        detail: { marker: 'second' },
+        createdAt: '2026-12-09T10:05:00.000Z',
+      }),
+    ).not.toThrow();
+
+    const events = telemetry.listEvents({ source: 'google_chat' });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.eventType).toBe('poll_success');
+    expect(events[0]?.detail).toEqual({ marker: 'first' });
+
+    db.close();
+  });
 });
