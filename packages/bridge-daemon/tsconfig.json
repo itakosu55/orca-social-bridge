@@ -6,7 +6,10 @@
   },
   "references": [
     { "path": "../core" },
-    { "path": "../orca-sink" }
+    { "path": "../orca-sink" },
+    { "path": "../domain" },
+    { "path": "../application" },
+    { "path": "../infra-sqlite" }
   ],
   "include": ["src/**/*.ts"]
 }

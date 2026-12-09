@@ -1380,6 +1380,20 @@ export class SqliteHistoryStore {
     return this.openIfAvailable();
   }
 
+  /**
+   * 同一 SQLite ファイル上で v2 制御プレーンテーブルを共存させるための DatabaseSync アクセサ。
+   */
+  getDatabase(): DatabaseSync {
+    if (this.readOnly) {
+      const db = this.getReadableDb();
+      if (!db) {
+        throw new Error('SQLite データベースが初期化されていません');
+      }
+      return db;
+    }
+    return this.requireWritableDb();
+  }
+
   getMeta(key: string): string | null {
     const db = this.getReadableDb();
     if (!db) return null;

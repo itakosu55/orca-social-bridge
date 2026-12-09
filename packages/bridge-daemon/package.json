@@ -12,7 +12,10 @@
     }
   },
   "dependencies": {
+    "@orca-social-bridge/application": "workspace:*",
     "@orca-social-bridge/core": "workspace:*",
+    "@orca-social-bridge/domain": "workspace:*",
+    "@orca-social-bridge/infra-sqlite": "workspace:*",
     "@orca-social-bridge/orca-sink": "workspace:*"
   }
 }

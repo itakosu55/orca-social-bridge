@@ -1,7 +1,7 @@
 # `orca-social-bridge` v2 Architecture Specification
 
-> **Status**: Phase 1 Core Foundation  
-> **Scope**: Domain core, Application ports/use-cases, SQLite control-plane schema, physical `0600` secret vault, declarative smart-routing AST, and Thin Trigger YAML digest formatting.
+> **Status**: Phase 2 Adapters, Control-Plane HTTP/SSE APIs, Daemon `/mcp`, & Security Middleware  
+> **Scope**: Domain core, Application ports/use-cases, SQLite control-plane schema, physical `0600` secret vault, declarative smart-routing AST, Thin Trigger YAML digest formatting, 4 unified SourceAdapters, Domain Event Bus & PollingScheduler, `/v2/*` HTTP + SSE control plane, Daemon `/mcp` endpoint, `OrcaTopologyInspector`, and Local Web Security Middleware.
 
 ---
 
@@ -174,3 +174,58 @@ All v2 tables (`v2_migrations`, `v2_envelopes`, `v2_config_entries`, `v2_config_
 - **Outbox & DLQ**: `v2_outbox_batches` tracks lifecycle (`pending` -> `delivering` -> `delivered` | `dead_letter` | `canceled`) with atomic `claimBatchForDelivery`, exponential backoff retries, and 1-click DLQ replay (`ReplayOutboxBatchUseCase`).
 - **Audit & Rollups**: `v2_delivery_events` keeps a 30-day audit trail; `v2_metrics_hourly` aggregates counts and latency sums atomically via `ON CONFLICT DO UPDATE`.
 - **Maintenance**: `runStorageMaintenance` enforces per-source `v2_storage_policies` (`full` / `windowed` / `metadata_only`), purges expired `v2_delivery_events`, runs `FTS5 optimize` on `messages_fts` when present, and checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`).
+
+---
+
+## 7. Phase 2 Control-Plane HTTP/SSE APIs & `/mcp` Contract (for Phase 3 Console)
+
+All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local Web Security Middleware**:
+- **`Host` Header Allowlist**: Only `127.0.0.1:<port>`, `localhost:<port>`, and `[::1]:<port>` are accepted; all other hosts return `403 { ok: false, error: "forbidden_host" }` to block DNS rebinding.
+- **Authentication**: Requests accept either `Authorization: Bearer <BRIDGE_TOKEN>` or an `HttpOnly; SameSite=Strict; Path=/` session cookie (`osb_session`) issued by `POST /v2/auth/session`.
+- **CSRF Protection**: Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) reject `Sec-Fetch-Site: cross-site` with `403`. Cookie-authenticated mutations must provide a matching local `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or configured `chrome-extension://<id>`). Wildcard CORS is never sent.
+
+### 7.1 Auth & Extension Heartbeat
+| Endpoint | Method | Request / Query | Response |
+| --- | --- | --- | --- |
+| `/v2/auth/status` | `GET` | Host-checked | `{ ok: true, authenticated: boolean, method: 'bearer' \| 'session' \| 'none', expiresAt? }` |
+| `/v2/auth/session` | `POST` | `{ token }` or `{ ticket }` | Sets `osb_session` cookie; returns `{ ok: true, authenticated: true, method, expiresAt }` |
+| `/v2/auth/logout` | `POST` | Cookie / Origin | Clears `osb_session` cookie; `{ ok: true, authenticated: false }` |
+| `/v1/extension/heartbeat`, `/v2/extension/heartbeat` | `POST` | `{ extensionVersion, autoAttachEnabled, tabs: [{ tabId, url, cdpAttached, gatewayReady, guildCount }], decodeErrors, queueDepth }` | `{ ok: true, status }` (computes 4-stage status: `disconnected` \| `no_target_tab` \| `cdp_detached` \| `gateway_ready`, default 45s staleness) |
+| `/v2/extension/status` | `GET` | — | `{ ok: true, status }` |
+
+### 7.2 Manifests, Smart Routing, Webhooks & Outbox
+| Endpoint | Method | Request / Query | Response |
+| --- | --- | --- | --- |
+| `/v2/manifests` | `GET` | — | `{ ok: true, manifests: SourceManifest[], observedEntities: { spaces, channels, roles, cleCourses, tags } }` |
+| `/v2/routing/rules` | `GET` | — | `{ ok: true, revisionId, routingTable }` |
+| `/v2/routing/rules` | `PUT` | `{ routingTable, expectedRevision?, summary? }` | `{ ok: true, revisionId, routingTable }` (`409` on revision conflict) |
+| `/v2/routing/dry-run` | `POST` | `{ envelope? \| (source, itemKey), routingTable?, recentContextLimit?, maxDigestChars? }` | `{ ok: true, envelope, decision, matchedRule, targetBotId, debouncePolicy, evaluationTrace, previewPayload }` |
+| `/v2/webhooks` | `GET` | — | `{ ok: true, webhooks: [{ botId, webhookRef, urlConfigured, maskedUrl, secretConfigured, maskedSecret, updatedAt, lastTestResult }] }` |
+| `/v2/webhooks/:botId` | `PUT` | `{ url?, signingSecret? }` | Updates `FileSecretVault` (`0600`), returns masked metadata only |
+| `/v2/webhooks/:botId/test` | `POST` | — | Sends signed Standard Webhooks test ping; returns `{ botId, ok, statusCode, latencyMs, testedAt, error? }` |
+| `/v2/outbox` | `GET` | `?status=...&limit=100` | `{ ok: true, batches, counts: { pending, delivering, delivered, dead_letter, canceled } }` |
+| `/v2/outbox/:batchId/flush` | `POST` | — | Immediate flush of a `pending` batch (`{ ok: true, result }`) |
+| `/v2/outbox/:batchId/cancel` | `POST` | — | Cancels a `pending` batch (`{ ok: true, batch }`) |
+| `/v2/outbox/:batchId/replay` | `POST` | `{ flushImmediately?: boolean }` (default `true`) | 1-click DLQ/canceled replay (`{ ok: true, batchId, status, flushOutcome? }`) |
+
+### 7.3 Revisioned Config, Secrets, Pollers, Telemetry, Topology & SSE
+| Endpoint | Method | Request / Query | Response |
+| --- | --- | --- | --- |
+| `/v2/config` | `GET` / `PUT` | `{ expectedRevision?, patch?, replaceEntries?, removeKeys?, summary? }` | `{ ok: true, revisionId, entries }` / `{ ok: true, revision }` |
+| `/v2/config/revisions` | `GET` | `?limit=50` | `{ ok: true, revisions }` |
+| `/v2/config/rollback` | `POST` | `{ targetRevisionId, expectedRevision?, summary? }` | `{ ok: true, revision }` |
+| `/v2/config/export` | `GET` | — | Secret-free Safe JSON export payload |
+| `/v2/config/import` | `POST` | Safe JSON payload | `{ ok: true, revision }` (`400` if any secret-like key/value is present) |
+| `/v2/secrets` | `GET` | — | `{ ok: true, secrets: SecretMetadata[] }` (masked only) |
+| `/v2/secrets/:key` | `PUT` | `{ value }` | `{ ok: true, secret: SecretMetadata }` (masked) |
+| `/v2/pollers` | `GET` | — | `{ ok: true, pollers: PollerRuntimeState[] }` |
+| `/v2/pollers/:source/trigger` | `POST` | `{ force?: boolean }` | `{ ok: true, result, poller }` |
+| `/v2/metrics` | `GET` | `?hours=24&pipeline=...&metric=...` | `{ ok: true, hours, fromBucketHour, toBucketHour, metrics }` |
+| `/v2/audit-events` | `GET` | `?source=...&targetBotId=...&eventType=...&limit=100` | `{ ok: true, count, events }` |
+| `/v2/mcp/clients` | `GET` | — | `{ ok: true, clients: McpClientTelemetryRecord[] }` |
+| `/v2/topology` | `GET` | `?refresh=1` | `{ ok: true, inspectedAt, cached, nodes, edges, warnings, extension, pollers, mcpClients, orca, agent }` |
+| `/v2/stream` | `GET` | SSE (`text/event-stream`) | Typed SSE events: `topology`, `outbox`, `poller`, `extension`, `metrics`, `config` + `: heartbeat` |
+
+### 7.4 Daemon-Hosted `/mcp` Endpoint & Thin CLI Proxy
+- **`POST /mcp`** (with `?bot=<botId>` or `X-Orca-Bot: <botId>`): Handles MCP JSON-RPC 2.0 (`initialize`, `notifications/initialized` -> `202`, `ping`, `tools/list`, `tools/call`) directly over HTTP, recording per-bot/per-tool calls, errors, latency (`sum_latency_ms`), and `lastCalledAt` in `v2_metrics_hourly` (`pipeline: 'mcp'`) and `GET /v2/mcp/clients`.
+- **Thin CLI Proxy (`packages/orca-sink/src/mcp-cli.ts`)**: Accepts `--bot <botId>` (or `ORCA_BOT_NAME` env) and forwards stdio JSON-RPC to `POST http://127.0.0.1:48731/mcp?bot=<botId>` when `BRIDGE_TOKEN` is resolved, falling back cleanly to local read-only SQLite when the Daemon is unreachable.

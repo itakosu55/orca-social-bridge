@@ -508,6 +508,7 @@ export class SqliteTelemetryRepository implements TelemetryRepositoryPort {
   listEvents(
     options: {
       source?: SourceType;
+      targetBotId?: string;
       eventType?: DeliveryEventType;
       limit?: number;
     } = {},
@@ -517,6 +518,10 @@ export class SqliteTelemetryRepository implements TelemetryRepositoryPort {
     if (options.source) {
       conditions.push('source = ?');
       params.push(options.source);
+    }
+    if (options.targetBotId) {
+      conditions.push('target_bot_id = ?');
+      params.push(options.targetBotId);
     }
     if (options.eventType) {
       conditions.push('event_type = ?');

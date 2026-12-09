@@ -1633,11 +1633,114 @@ export class McpHistoryServer {
   }
 }
 
+export interface McpJsonRpcHandler {
+  handleMessage(raw: unknown): Promise<JsonRpcResponse | null>;
+}
+
+export interface McpDaemonProxyOptions {
+  daemonUrl: string;
+  token: string;
+  botId?: string;
+  fallbackServer?: McpJsonRpcHandler;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/**
+ * Thin JSON-RPC proxy forwarding MCP stdio requests to the local Daemon's `POST /mcp?bot=<botId>`
+ * endpoint so all Bot MCP calls are centrally metered, falling back to local read-only SQLite
+ * only when the Daemon is unreachable.
+ */
+export class McpDaemonProxyHandler implements McpJsonRpcHandler {
+  private readonly baseUrl: string;
+  private readonly token: string;
+  private readonly botId: string;
+  private readonly fallbackServer?: McpJsonRpcHandler;
+  private readonly fetchFn: typeof fetch;
+  private readonly timeoutMs: number;
+
+  constructor(options: McpDaemonProxyOptions) {
+    if (!isLoopbackUrl(options.daemonUrl)) {
+      throw new Error('MCP daemon proxy URL must be loopback (127.0.0.1 / localhost)');
+    }
+    this.baseUrl = options.daemonUrl.replace(/\/+$/, '');
+    this.token = options.token.trim();
+    this.botId = options.botId?.trim() || 'unknown';
+    this.fallbackServer = options.fallbackServer;
+    this.fetchFn = options.fetch ?? fetch;
+    this.timeoutMs = Math.max(500, options.timeoutMs ?? 15_000);
+  }
+
+  async handleMessage(raw: unknown): Promise<JsonRpcResponse | null> {
+    if (!this.token) {
+      if (this.fallbackServer) {
+        return this.fallbackServer.handleMessage(raw);
+      }
+      return {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'BRIDGE_TOKEN is missing and no local fallback is configured' },
+      };
+    }
+
+    const endpoint = `${this.baseUrl}/mcp?bot=${encodeURIComponent(this.botId)}`;
+    try {
+      const res = await this.fetchFn(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${this.token}`,
+          'x-orca-bot': this.botId,
+        },
+        body: JSON.stringify(raw),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+
+      if (res.status === 202 || res.status === 204) {
+        return null;
+      }
+
+      if (res.ok) {
+        const text = await res.text();
+        if (!text.trim()) return null;
+        return JSON.parse(text) as JsonRpcResponse;
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        return {
+          jsonrpc: '2.0',
+          id: raw && typeof raw === 'object' && 'id' in raw ? ((raw as { id?: string | number | null }).id ?? null) : null,
+          error: { code: -32001, message: `Daemon /mcp authentication failed (HTTP ${res.status})` },
+        };
+      }
+
+      if ((res.status === 404 || res.status >= 500) && this.fallbackServer) {
+        return this.fallbackServer.handleMessage(raw);
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id: raw && typeof raw === 'object' && 'id' in raw ? ((raw as { id?: string | number | null }).id ?? null) : null,
+        error: { code: -32603, message: `Daemon /mcp returned HTTP ${res.status}` },
+      };
+    } catch {
+      if (this.fallbackServer) {
+        return this.fallbackServer.handleMessage(raw);
+      }
+      return {
+        jsonrpc: '2.0',
+        id: raw && typeof raw === 'object' && 'id' in raw ? ((raw as { id?: string | number | null }).id ?? null) : null,
+        error: { code: -32603, message: 'Daemon /mcp unreachable and no fallback available' },
+      };
+    }
+  }
+}
+
 /**
  * 改行区切り JSON-RPC 2.0（MCP stdio トランスポート）でサーバーを起動する。
  */
 export function startStdioMcpServer(
-  server: McpHistoryServer,
+  server: McpJsonRpcHandler,
   input: NodeJS.ReadableStream = process.stdin,
   output: NodeJS.WritableStream = process.stdout,
 ): { close: () => void } {

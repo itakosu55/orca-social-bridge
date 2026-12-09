@@ -1,0 +1,698 @@
+import { execFile } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join } from 'node:path';
+import type { PollerRuntimeState, SecretMetadata } from '@orca-social-bridge/application';
+import type { RoutingTable } from '@orca-social-bridge/domain';
+import type { ExtensionLiveStatus } from '../adapters/extension-heartbeat.js';
+import type { McpClientTelemetryRecord } from './mcp-registry.js';
+
+export type ExecFileRunner = (
+  file: string,
+  args: readonly string[],
+  options: { timeoutMs: number },
+) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+
+function defaultExecFileRunner(
+  file: string,
+  args: readonly string[],
+  options: { timeoutMs: number },
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolve) => {
+    execFile(
+      file,
+      [...args],
+      { timeout: options.timeoutMs, maxBuffer: 2 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const code = typeof (err as { code?: unknown }).code === 'number'
+            ? ((err as { code: number }).code)
+            : 1;
+          resolve({
+            stdout: typeof stdout === 'string' ? stdout : '',
+            stderr: typeof stderr === 'string' ? stderr : err.message,
+            exitCode: code,
+          });
+          return;
+        }
+        resolve({
+          stdout: typeof stdout === 'string' ? stdout : '',
+          stderr: typeof stderr === 'string' ? stderr : '',
+          exitCode: 0,
+        });
+      },
+    );
+  });
+}
+
+export interface OrcaBotInfo {
+  name: string;
+  status?: string;
+}
+
+export interface OrcaAutomationInfo {
+  id: string;
+  name?: string;
+  bot?: string;
+  enabled: boolean;
+  triggerType?: string;
+}
+
+export interface OrcaWebhookInfo {
+  id?: string;
+  bot: string;
+  name?: string;
+  enabled?: boolean;
+  target?: string;
+}
+
+export interface OrcaBotToolsInfo {
+  bot: string;
+  own: string[];
+  inherited: string[];
+  problems: string[];
+}
+
+export interface AgentMcpServerSummary {
+  name: string;
+  transport: 'stdio' | 'http' | 'sse' | 'unknown';
+  urlDisplay: string | null;
+  command: string | null;
+  disabledTools: string[];
+  disabled: boolean;
+}
+
+export interface AgentSkillSummary {
+  plugin: string;
+  name: string;
+  description: string;
+}
+
+export interface TopologyWarning {
+  code: string;
+  severity: 'info' | 'warning' | 'error';
+  message: string;
+  entityId?: string;
+}
+
+export interface TopologyNode {
+  id: string;
+  kind: 'source' | 'router' | 'bot' | 'mcp_server' | 'skill' | 'daemon';
+  label: string;
+  status: string;
+  meta: Record<string, unknown>;
+}
+
+export interface TopologyEdge {
+  from: string;
+  to: string;
+  kind: 'ingests' | 'routes_to' | 'delivers_webhook' | 'queries_mcp' | 'uses_skill';
+  label?: string;
+}
+
+export interface OrcaTopologySnapshot {
+  inspectedAt: string;
+  cached: boolean;
+  nodes: TopologyNode[];
+  edges: TopologyEdge[];
+  warnings: TopologyWarning[];
+  extension: ExtensionLiveStatus | null;
+  pollers: PollerRuntimeState[];
+  mcpClients: McpClientTelemetryRecord[];
+  orca: {
+    available: boolean;
+    bots: OrcaBotInfo[];
+    automations: OrcaAutomationInfo[];
+    webhooksByBot: Record<string, OrcaWebhookInfo[]>;
+    toolsByBot: Record<string, OrcaBotToolsInfo>;
+  };
+  agent: {
+    mcpServers: AgentMcpServerSummary[];
+    skills: AgentSkillSummary[];
+  };
+}
+
+export interface OrcaTopologyInspectorOptions {
+  execRunner?: ExecFileRunner;
+  orcaBinary?: string;
+  cliTimeoutMs?: number;
+  cacheTtlMs?: number;
+  agentMcpConfigPath?: string;
+  agentPluginsDir?: string;
+  nowMs?: () => number;
+  getExtensionStatus?: () => ExtensionLiveStatus;
+  getPollersStatus?: () => Promise<PollerRuntimeState[]> | PollerRuntimeState[];
+  getRoutingTable?: () => Promise<RoutingTable> | RoutingTable;
+  getVaultSecretsMetadata?: () => Promise<SecretMetadata[]> | SecretMetadata[];
+  getMcpClients?: () => McpClientTelemetryRecord[];
+}
+
+function tryParseJson(raw: string): unknown | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeServerUrlDisplay(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return null;
+  try {
+    const u = new URL(rawUrl.trim());
+    // Strip query string, fragment, and embedded credentials
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function parseSkillFrontmatter(content: string, fallbackName: string): { name: string; description: string } {
+  const normalized = content.replace(/\r\n/g, '\n');
+  if (!normalized.startsWith('---\n')) {
+    return { name: fallbackName, description: '' };
+  }
+  const endIdx = normalized.indexOf('\n---', 4);
+  if (endIdx < 0) {
+    return { name: fallbackName, description: '' };
+  }
+  const block = normalized.slice(4, endIdx);
+  let name = fallbackName;
+  let description = '';
+
+  for (const line of block.split('\n')) {
+    const match = /^([a-zA-Z0-9_-]+)\s*:\s*(.+)$/.exec(line.trim());
+    if (!match) continue;
+    const key = match[1]!.toLowerCase();
+    let val = match[2]!.trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (key === 'name' && val) name = val;
+    if (key === 'description' && val) description = val;
+  }
+
+  return { name, description };
+}
+
+function parseOrcaBots(stdout: string): OrcaBotInfo[] {
+  const parsed = tryParseJson(stdout);
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { bots?: unknown }).bots)
+      ? (parsed as { bots: unknown[] }).bots
+      : null;
+
+  if (rawList) {
+    const out: OrcaBotInfo[] = [];
+    for (const item of rawList) {
+      if (typeof item === 'string' && item.trim()) {
+        out.push({ name: item.trim() });
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        const name = typeof obj.name === 'string' ? obj.name : typeof obj.id === 'string' ? obj.id : '';
+        if (name.trim()) {
+          out.push({
+            name: name.trim(),
+            ...(typeof obj.status === 'string' ? { status: obj.status } : {}),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  // Fallback plain-text table / line list parsing
+  const out: OrcaBotInfo[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('NAME') || line.startsWith('---')) continue;
+    const token = line.split(/\s+/)[0];
+    if (token && /^[a-zA-Z0-9._-]+$/.test(token)) {
+      out.push({ name: token });
+    }
+  }
+  return out;
+}
+
+function parseOrcaAutomations(stdout: string): OrcaAutomationInfo[] {
+  const parsed = tryParseJson(stdout);
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { automations?: unknown }).automations)
+      ? (parsed as { automations: unknown[] }).automations
+      : [];
+
+  const out: OrcaAutomationInfo[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id : typeof obj.name === 'string' ? obj.name : '';
+    if (!id) continue;
+    const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : obj.status !== 'disabled';
+    out.push({
+      id,
+      ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
+      ...(typeof obj.bot === 'string' ? { bot: obj.bot } : typeof obj.botId === 'string' ? { bot: obj.botId } : {}),
+      enabled,
+      ...(typeof obj.trigger === 'string' ? { triggerType: obj.trigger } : typeof obj.triggerType === 'string' ? { triggerType: obj.triggerType } : {}),
+    });
+  }
+  return out;
+}
+
+function parseOrcaWebhooks(bot: string, stdout: string): OrcaWebhookInfo[] {
+  const parsed = tryParseJson(stdout);
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { webhooks?: unknown }).webhooks)
+      ? (parsed as { webhooks: unknown[] }).webhooks
+      : [];
+
+  const out: OrcaWebhookInfo[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    out.push({
+      bot,
+      ...(typeof obj.id === 'string' ? { id: obj.id } : {}),
+      ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
+      ...(typeof obj.enabled === 'boolean' ? { enabled: obj.enabled } : {}),
+      ...(typeof obj.url === 'string' ? { target: sanitizeServerUrlDisplay(obj.url) ?? 'configured' } : {}),
+    });
+  }
+  return out;
+}
+
+function parseOrcaBotTools(bot: string, stdout: string): OrcaBotToolsInfo {
+  const parsed = tryParseJson(stdout);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { bot, own: [], inherited: [], problems: [] };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const normalizeList = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          return String(rec.name ?? rec.id ?? rec.message ?? '');
+        }
+        return '';
+      })
+      .filter((s) => s.length > 0);
+  };
+
+  return {
+    bot,
+    own: normalizeList(obj.own),
+    inherited: normalizeList(obj.inherited),
+    problems: normalizeList(obj.problems),
+  };
+}
+
+/**
+ * Inspects Orca CLI (bots, automations, webhooks, tools), local AI agent MCP config & plugin skills
+ * with strict secret redaction, and combines them with live daemon telemetry into a unified topology graph.
+ */
+export class OrcaTopologyInspector {
+  private readonly execRunner: ExecFileRunner;
+  private readonly orcaBinary: string;
+  private readonly cliTimeoutMs: number;
+  private readonly cacheTtlMs: number;
+  private readonly agentMcpConfigPath: string;
+  private readonly agentPluginsDir: string;
+  private readonly nowMsFn: () => number;
+
+  private cachedAtMs: number | null = null;
+  private cachedSnapshot: OrcaTopologySnapshot | null = null;
+
+  constructor(private readonly options: OrcaTopologyInspectorOptions = {}) {
+    this.execRunner = options.execRunner ?? defaultExecFileRunner;
+    this.orcaBinary = options.orcaBinary ?? 'orca';
+    this.cliTimeoutMs = Math.max(500, options.cliTimeoutMs ?? 5_000);
+    this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 60_000);
+    const home = homedir();
+    this.agentMcpConfigPath = options.agentMcpConfigPath ?? join(home, '.gemini', 'config', 'mcp_config.json');
+    this.agentPluginsDir = options.agentPluginsDir ?? join(home, '.gemini', 'config', 'plugins');
+    this.nowMsFn = options.nowMs ?? (() => Date.now());
+  }
+
+  invalidateCache(): void {
+    this.cachedAtMs = null;
+    this.cachedSnapshot = null;
+  }
+
+  async inspect(options: { refresh?: boolean } = {}): Promise<OrcaTopologySnapshot> {
+    const nowMs = this.nowMsFn();
+    if (
+      !options.refresh &&
+      this.cachedSnapshot &&
+      this.cachedAtMs !== null &&
+      nowMs - this.cachedAtMs < this.cacheTtlMs
+    ) {
+      return {
+        ...structuredClone(this.cachedSnapshot),
+        cached: true,
+      };
+    }
+
+    const warnings: TopologyWarning[] = [];
+
+    const extension = this.options.getExtensionStatus?.() ?? null;
+    const pollers = (await this.options.getPollersStatus?.()) ?? [];
+    const routingTable = (await this.options.getRoutingTable?.()) ?? {
+      version: 1,
+      defaultAction: { type: 'store_only' as const },
+      rules: [],
+    };
+    const secretMeta = (await this.options.getVaultSecretsMetadata?.()) ?? [];
+    const mcpClients = this.options.getMcpClients?.() ?? [];
+
+    const orca = await this.inspectOrcaCli(warnings);
+    const agent = this.inspectAgentLocalReadOnly();
+
+    // Collect configured Vault webhooks (`webhook.<botId>.url`)
+    const vaultWebhookBots = new Set<string>();
+    for (const meta of secretMeta) {
+      const m = /^webhook\.([^.]+)\.url$/.exec(meta.key);
+      if (m && meta.configured) {
+        vaultWebhookBots.add(m[1]!);
+      }
+    }
+
+    // Collect target bots from Smart Router rules
+    const ruleTargetBots = new Set<string>();
+    for (const rule of routingTable.rules) {
+      if (rule.enabled && rule.action.type === 'deliver') {
+        ruleTargetBots.add(rule.action.targetBotId);
+      }
+    }
+    if (routingTable.defaultAction.type === 'deliver') {
+      ruleTargetBots.add(routingTable.defaultAction.targetBotId);
+    }
+
+    // Drift detection
+    for (const botId of vaultWebhookBots) {
+      const botAutomations = orca.automations.filter((a) => a.bot === botId);
+      if (orca.available && botAutomations.length > 0 && botAutomations.every((a) => !a.enabled)) {
+        warnings.push({
+          code: 'webhook_target_automation_disabled',
+          severity: 'warning',
+          message: `Daemon has a webhook configured for bot "${botId}", but its Orca automation(s) are disabled.`,
+          entityId: botId,
+        });
+      }
+    }
+
+    for (const botId of ruleTargetBots) {
+      if (!vaultWebhookBots.has(botId)) {
+        warnings.push({
+          code: 'rule_target_missing_vault_webhook',
+          severity: 'warning',
+          message: `Routing rule targets bot "${botId}", but no webhook URL is configured in Vault.`,
+          entityId: botId,
+        });
+      }
+    }
+
+    for (const bot of orca.bots) {
+      const orcaHooks = orca.webhooksByBot[bot.name] ?? [];
+      if (!vaultWebhookBots.has(bot.name) && orcaHooks.length === 0) {
+        warnings.push({
+          code: 'bot_missing_webhook',
+          severity: 'info',
+          message: `Orca bot "${bot.name}" has no webhook configured in Daemon Vault or Orca.`,
+          entityId: bot.name,
+        });
+      }
+      const toolsInfo = orca.toolsByBot[bot.name];
+      if (toolsInfo && toolsInfo.problems.length > 0) {
+        warnings.push({
+          code: 'bot_mcp_tool_problem',
+          severity: 'warning',
+          message: `Bot "${bot.name}" reported MCP tool problem(s): ${toolsInfo.problems.join('; ')}`,
+          entityId: bot.name,
+        });
+      }
+    }
+
+    // Build unified graph nodes & edges
+    const nodes: TopologyNode[] = [];
+    const edges: TopologyEdge[] = [];
+    const seenNodeIds = new Set<string>();
+    const addNode = (node: TopologyNode) => {
+      if (!seenNodeIds.has(node.id)) {
+        seenNodeIds.add(node.id);
+        nodes.push(node);
+      }
+    };
+
+    addNode({
+      id: 'router:smart',
+      kind: 'router',
+      label: 'Smart Router',
+      status: 'active',
+      meta: { rulesCount: routingTable.rules.length },
+    });
+
+    addNode({
+      id: 'daemon:mcp',
+      kind: 'daemon',
+      label: 'Daemon /mcp',
+      status: 'active',
+      meta: { activeClients: mcpClients.length },
+    });
+
+    // Sources
+    if (extension) {
+      addNode({
+        id: 'source:discord',
+        kind: 'source',
+        label: 'Discord (CDP)',
+        status: extension.stage,
+        meta: {
+          stage: extension.stage,
+          cdpAttachedCount: extension.cdpAttachedCount,
+          gatewayReadyCount: extension.gatewayReadyCount,
+        },
+      });
+      edges.push({ from: 'source:discord', to: 'router:smart', kind: 'ingests', label: 'push' });
+    }
+
+    for (const poller of pollers) {
+      const nodeId = `source:${poller.source}`;
+      addNode({
+        id: nodeId,
+        kind: 'source',
+        label: poller.displayName,
+        status: poller.enabled ? poller.authStatus : 'disabled',
+        meta: {
+          enabled: poller.enabled,
+          running: poller.running,
+          lastPolledAt: poller.lastPolledAt,
+          consecutiveFailures: poller.consecutiveFailures,
+        },
+      });
+      edges.push({ from: nodeId, to: 'router:smart', kind: 'ingests', label: 'poll' });
+    }
+
+    // Bots
+    const allBots = new Set<string>([
+      ...orca.bots.map((b) => b.name),
+      ...vaultWebhookBots,
+      ...ruleTargetBots,
+      ...mcpClients.map((c) => c.botId).filter((b) => b !== 'unknown'),
+    ]);
+
+    for (const botId of allBots) {
+      const orcaBot = orca.bots.find((b) => b.name === botId);
+      const clientStats = mcpClients.find((c) => c.botId === botId);
+      addNode({
+        id: `bot:${botId}`,
+        kind: 'bot',
+        label: botId,
+        status: orcaBot?.status ?? (vaultWebhookBots.has(botId) ? 'configured' : 'referenced'),
+        meta: {
+          vaultWebhookConfigured: vaultWebhookBots.has(botId),
+          orcaManaged: Boolean(orcaBot),
+          mcpTotalCalls: clientStats?.totalCalls ?? 0,
+        },
+      });
+
+      if (ruleTargetBots.has(botId)) {
+        edges.push({ from: 'router:smart', to: `bot:${botId}`, kind: 'routes_to' });
+      }
+      if (vaultWebhookBots.has(botId)) {
+        edges.push({ from: 'router:smart', to: `bot:${botId}`, kind: 'delivers_webhook' });
+      }
+      if (clientStats) {
+        edges.push({ from: `bot:${botId}`, to: 'daemon:mcp', kind: 'queries_mcp' });
+      }
+    }
+
+    // Agent MCP servers & skills
+    for (const srv of agent.mcpServers) {
+      addNode({
+        id: `mcp:${srv.name}`,
+        kind: 'mcp_server',
+        label: srv.name,
+        status: srv.disabled ? 'disabled' : 'configured',
+        meta: { transport: srv.transport, urlDisplay: srv.urlDisplay },
+      });
+    }
+    for (const skill of agent.skills) {
+      addNode({
+        id: `skill:${skill.plugin}:${skill.name}`,
+        kind: 'skill',
+        label: skill.name,
+        status: 'installed',
+        meta: { plugin: skill.plugin },
+      });
+    }
+
+    const snapshot: OrcaTopologySnapshot = {
+      inspectedAt: new Date(nowMs).toISOString(),
+      cached: false,
+      nodes,
+      edges,
+      warnings,
+      extension,
+      pollers,
+      mcpClients,
+      orca,
+      agent,
+    };
+
+    this.cachedAtMs = nowMs;
+    this.cachedSnapshot = structuredClone(snapshot);
+    return snapshot;
+  }
+
+  private async inspectOrcaCli(warnings: TopologyWarning[]): Promise<OrcaTopologySnapshot['orca']> {
+    const botsRes = await this.runOrca(['bot', 'list', '--json']);
+    if (botsRes.exitCode !== 0 && botsRes.stdout.trim().length === 0) {
+      warnings.push({
+        code: 'orca_cli_unavailable',
+        severity: 'info',
+        message: 'Orca CLI is unavailable or returned no bot data; showing local daemon topology only.',
+      });
+      return {
+        available: false,
+        bots: [],
+        automations: [],
+        webhooksByBot: {},
+        toolsByBot: {},
+      };
+    }
+
+    const bots = parseOrcaBots(botsRes.stdout);
+    const autoRes = await this.runOrca(['automations', 'list', '--json']);
+    const automations = autoRes.exitCode === 0 ? parseOrcaAutomations(autoRes.stdout) : [];
+
+    const webhooksByBot: Record<string, OrcaWebhookInfo[]> = {};
+    const toolsByBot: Record<string, OrcaBotToolsInfo> = {};
+
+    for (const bot of bots) {
+      const whRes = await this.runOrca(['webhooks', 'list', '--bot', bot.name, '--json']);
+      webhooksByBot[bot.name] = whRes.exitCode === 0 ? parseOrcaWebhooks(bot.name, whRes.stdout) : [];
+
+      const toolsRes = await this.runOrca(['bot', 'tools', '--bot', bot.name, '--json']);
+      toolsByBot[bot.name] = toolsRes.exitCode === 0
+        ? parseOrcaBotTools(bot.name, toolsRes.stdout)
+        : { bot: bot.name, own: [], inherited: [], problems: [] };
+    }
+
+    return {
+      available: true,
+      bots,
+      automations,
+      webhooksByBot,
+      toolsByBot,
+    };
+  }
+
+  private async runOrca(args: readonly string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+    try {
+      return await this.execRunner(this.orcaBinary, args, { timeoutMs: this.cliTimeoutMs });
+    } catch {
+      return { stdout: '', stderr: '', exitCode: 127 };
+    }
+  }
+
+  private inspectAgentLocalReadOnly(): OrcaTopologySnapshot['agent'] {
+    const mcpServers: AgentMcpServerSummary[] = [];
+    if (existsSync(this.agentMcpConfigPath)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.agentMcpConfigPath, 'utf8')) as {
+          mcpServers?: Record<string, unknown>;
+        };
+        const serversObj = raw?.mcpServers;
+        if (serversObj && typeof serversObj === 'object' && !Array.isArray(serversObj)) {
+          for (const [name, cfgRaw] of Object.entries(serversObj)) {
+            if (!cfgRaw || typeof cfgRaw !== 'object' || Array.isArray(cfgRaw)) continue;
+            const cfg = cfgRaw as Record<string, unknown>;
+            const rawUrl = cfg.serverUrl ?? cfg.url;
+            const urlDisplay = sanitizeServerUrlDisplay(rawUrl);
+            const commandRaw = typeof cfg.command === 'string' && cfg.command.trim() ? basename(cfg.command.trim()) : null;
+            const transport: AgentMcpServerSummary['transport'] =
+              urlDisplay
+                ? urlDisplay.includes('/sse')
+                  ? 'sse'
+                  : 'http'
+                : commandRaw
+                  ? 'stdio'
+                  : 'unknown';
+            const disabledTools = Array.isArray(cfg.disabledTools)
+              ? cfg.disabledTools.filter((t): t is string => typeof t === 'string')
+              : [];
+
+            mcpServers.push({
+              name,
+              transport,
+              urlDisplay,
+              command: commandRaw,
+              disabledTools,
+              disabled: cfg.disabled === true,
+            });
+          }
+        }
+      } catch {
+        // Ignore unreadable/malformed agent config
+      }
+    }
+
+    const skills: AgentSkillSummary[] = [];
+    if (existsSync(this.agentPluginsDir)) {
+      try {
+        const pluginDirs = readdirSync(this.agentPluginsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+        for (const pluginDir of pluginDirs) {
+          const skillsRoot = join(this.agentPluginsDir, pluginDir.name, 'skills');
+          if (!existsSync(skillsRoot)) continue;
+          const skillEntries = readdirSync(skillsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+          for (const skillDir of skillEntries) {
+            const skillMdPath = join(skillsRoot, skillDir.name, 'SKILL.md');
+            if (!existsSync(skillMdPath)) continue;
+            try {
+              const md = readFileSync(skillMdPath, 'utf8');
+              const parsed = parseSkillFrontmatter(md, skillDir.name);
+              skills.push({
+                plugin: pluginDir.name,
+                name: parsed.name,
+                description: parsed.description,
+              });
+            } catch {
+              // Skip unreadable skill file
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable plugins directory
+      }
+    }
+
+    return { mcpServers, skills };
+  }
+}

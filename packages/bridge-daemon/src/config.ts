@@ -209,6 +209,12 @@ export interface BridgeDaemonConfig {
   gmailPoller?: GmailPollerConfig;
   /** 大阪大学 CLE 統合設定（既定 OFF） */
   cle?: CleIntegrationConfig;
+  /** v2 Physical 0600 Secret Vault file path (null => ephemeral temp file for in-memory tests) */
+  secretsFile?: string | null;
+  /** v2 Allowed Chrome Extension IDs for local CSRF origin validation */
+  allowedExtensionIds?: string[];
+  /** v2 Extension heartbeat staleness threshold in ms (default 45,000) */
+  extensionHeartbeatStalenessMs?: number;
 }
 
 /**
@@ -849,6 +855,22 @@ export function loadBridgeConfig(
     (merged.CLE_BASE_URL ?? 'https://www.cle.osaka-u.ac.jp').trim().replace(/\/+$/, '') ||
     'https://www.cle.osaka-u.ac.jp';
 
+  const secretsFileRaw = (merged.SECRETS_FILE ?? '').trim();
+  const secretsFile = secretsFileRaw
+    ? resolve(cwd, secretsFileRaw)
+    : resolvedDbFile && resolvedDbFile !== ':memory:'
+      ? resolve(dirname(resolvedDbFile), 'secrets.json')
+      : null;
+  const allowedExtensionIds = parseCsvList(merged.ALLOWED_EXTENSION_IDS);
+  const extensionHeartbeatStalenessMs = Math.max(
+    1_000,
+    parseNonNegInt(
+      merged.EXTENSION_HEARTBEAT_STALENESS_MS,
+      45_000,
+      'EXTENSION_HEARTBEAT_STALENESS_MS',
+    ),
+  );
+
   return {
     host: '127.0.0.1',
     port,
@@ -970,5 +992,8 @@ export function loadBridgeConfig(
       ...(cleBrowserPath ? { browserPath: cleBrowserPath } : {}),
       baseUrl: cleBaseUrl,
     },
+    secretsFile,
+    allowedExtensionIds,
+    extensionHeartbeatStalenessMs,
   };
 }

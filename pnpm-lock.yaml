@@ -53,9 +53,18 @@ importers:
 
   packages/bridge-daemon:
     dependencies:
+      '@orca-social-bridge/application':
+        specifier: workspace:*
+        version: link:../application
       '@orca-social-bridge/core':
         specifier: workspace:*
         version: link:../core
+      '@orca-social-bridge/domain':
+        specifier: workspace:*
+        version: link:../domain
+      '@orca-social-bridge/infra-sqlite':
+        specifier: workspace:*
+        version: link:../infra-sqlite
       '@orca-social-bridge/orca-sink':
         specifier: workspace:*
         version: link:../orca-sink
@@ -91,6 +100,9 @@ importers:
       '@orca-social-bridge/core':
         specifier: workspace:*
         version: link:../core
+      '@orca-social-bridge/domain':
+        specifier: workspace:*
+        version: link:../domain
 
 packages:
 

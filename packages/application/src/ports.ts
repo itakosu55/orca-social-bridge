@@ -233,6 +233,7 @@ export interface TelemetryRepositoryPort {
   incrementMetric(input: MetricsIncrementInput): Promise<void> | void;
   listEvents(options?: {
     source?: SourceType;
+    targetBotId?: string;
     eventType?: DeliveryEventType;
     limit?: number;
   }): Promise<DeliveryEventRecord[]> | DeliveryEventRecord[];
@@ -254,6 +255,14 @@ export interface TopologyInspectorPort {
   inspect(): Promise<TopologySummary> | TopologySummary;
 }
 
+export type SourceSyncRequestedEvent = {
+  type: 'source.sync_requested';
+  targetSource: SourceType;
+  reason: string;
+  source?: SourceType;
+  payload?: Record<string, unknown>;
+};
+
 export type DomainEvent =
   | { type: 'envelope.ingested'; source: SourceType; itemKey: string; conversationKey: string; occurredAt: string }
   | { type: 'outbox.enqueued'; batchId: string; source: SourceType; conversationKey: string; targetBotId: string }
@@ -262,7 +271,8 @@ export type DomainEvent =
   | { type: 'outbox.replayed'; batchId: string; source: SourceType; targetBotId: string }
   | { type: 'config.updated'; revisionId: number; summary: string }
   | { type: 'poll.completed'; source: SourceType; ingestedCount: number }
-  | { type: 'poll.failed'; source: SourceType; error: string; consecutiveFailures: number };
+  | { type: 'poll.failed'; source: SourceType; error: string; consecutiveFailures: number }
+  | SourceSyncRequestedEvent;
 
 export interface DomainEventBusPort {
   publish(event: DomainEvent): Promise<void> | void;

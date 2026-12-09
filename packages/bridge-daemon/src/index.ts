@@ -26,6 +26,18 @@ export * from './cle-api.js';
 export * from './cle-attachments.js';
 export * from './cle-sync.js';
 export * from './cle-auth-cli.js';
+export * from './adapters/extension-heartbeat.js';
+export * from './adapters/discord-adapter.js';
+export * from './adapters/google-chat-adapter.js';
+export * from './adapters/gmail-adapter.js';
+export * from './adapters/cle-adapter.js';
+export * from './adapters/manifest-registry.js';
+export * from './v2/multi-bot-webhook-sink.js';
+export * from './v2/security-middleware.js';
+export * from './v2/orca-topology-inspector.js';
+export * from './v2/mcp-registry.js';
+export * from './v2/sse-hub.js';
+export * from './v2/v2-http-router.js';
 
 async function main(): Promise<void> {
   const config = loadBridgeConfig();

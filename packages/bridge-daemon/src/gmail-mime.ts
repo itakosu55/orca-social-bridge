@@ -9,6 +9,7 @@ import {
 } from '@orca-social-bridge/core';
 
 export const DEFAULT_GMAIL_BODY_MAX_CHARS = 4000;
+export const MAX_EMAIL_FTS_CHARS = 16_384;
 
 export interface GmailMessagePart {
   partId?: string;
@@ -260,4 +261,73 @@ export function extractGmailAttachments(
   const out: GmailOrcaWebhookAttachmentItem[] = [];
   collectAttachments(payload, out);
   return out;
+}
+
+const REPLY_HEADER_PATTERNS: readonly RegExp[] = [
+  /^On\s+.+\bwrote:\s*$/i,
+  /^\d{4}[年/-]\d{1,2}[月/-]\d{1,2}.*(?:のメール|wrote):\s*$/i,
+  /^-{2,}\s*(?:Original Message|元のメッセージ|Forwarded message)\s*-{2,}\s*$/i,
+  /^_{10,}\s*$/,
+];
+
+function findReplyHeaderLineIndex(lines: readonly string[]): number {
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (REPLY_HEADER_PATTERNS.some((rx) => rx.test(trimmed))) {
+      return i;
+    }
+    // Multi-line "On Mon, Dec 9, 2026 at 10:00 AM Alice <alice@example.com>\nwrote:"
+    if (/^On\s+.+/i.test(trimmed) && i + 1 < lines.length) {
+      const nextTrimmed = lines[i + 1]!.trim();
+      if (/^wrote:\s*$/i.test(nextTrimmed) || /^<[^>]+>\s*wrote:\s*$/i.test(nextTrimmed)) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function stripTrailingQuotedReplyChains(text: string): string {
+  let lines = text.split('\n');
+
+  const headerIdx = findReplyHeaderLineIndex(lines);
+  if (headerIdx >= 0) {
+    lines = lines.slice(0, headerIdx);
+  }
+
+  // Strip trailing consecutive '>' quote blocks (allowing blank lines between trailing quote blocks)
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1]!.trim();
+    if (last === '' || last.startsWith('>')) {
+      lines.pop();
+    } else {
+      break;
+    }
+  }
+
+  return lines.join('\n').trim();
+}
+
+/**
+ * Normalizes raw plain-text or HTML email content for unified SQLite FTS5 indexing:
+ * 1. Strips `<script>`, `<style>`, `<noscript>`, `<head>`, comments, and HTML tags when present.
+ * 2. Strips trailing quoted reply chains (`On ... wrote:` / consecutive `>` quote blocks).
+ * 3. Caps the indexed text at 16,384 characters (16KB) to prevent N-gram FTS5 bloat.
+ */
+export function normalizeEmailBodyForIndex(rawTextOrHtml: string): string {
+  if (!rawTextOrHtml || typeof rawTextOrHtml !== 'string') return '';
+
+  const hasHtml =
+    /<(?:script|style|noscript|head|html|body|div|p|br|hr|span|table|tr|td|th|ul|ol|li|h[1-6]|blockquote|pre|a|img)\b/i.test(
+      rawTextOrHtml,
+    ) ||
+    /<\/[a-zA-Z][a-zA-Z0-9-]*\s*>/.test(rawTextOrHtml) ||
+    /<!--[\s\S]*?-->/.test(rawTextOrHtml);
+
+  const plain = hasHtml ? htmlToPlainText(rawTextOrHtml) : normalizePlainText(rawTextOrHtml);
+  const stripped = stripTrailingQuotedReplyChains(plain);
+  if (stripped.length <= MAX_EMAIL_FTS_CHARS) {
+    return stripped;
+  }
+  return stripped.slice(0, MAX_EMAIL_FTS_CHARS);
 }

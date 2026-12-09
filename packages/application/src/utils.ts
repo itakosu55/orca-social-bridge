@@ -18,12 +18,24 @@ export function sanitizeErrorMessage(err: unknown): string {
     .slice(0, 500);
 }
 
+export interface InMemoryDomainEventBusOptions {
+  onError?: (err: unknown, event: DomainEvent) => void;
+}
+
 export class InMemoryDomainEventBus implements DomainEventBusPort {
   private readonly handlers = new Set<(event: DomainEvent) => Promise<void> | void>();
 
+  constructor(private readonly options: InMemoryDomainEventBusOptions = {}) {}
+
   async publish(event: DomainEvent): Promise<void> {
-    for (const handler of this.handlers) {
-      await handler(event);
+    for (const handler of [...this.handlers]) {
+      try {
+        await handler(event);
+      } catch (err) {
+        if (this.options.onError) {
+          this.options.onError(err, event);
+        }
+      }
     }
   }
 
@@ -32,6 +44,17 @@ export class InMemoryDomainEventBus implements DomainEventBusPort {
     return () => {
       this.handlers.delete(handler);
     };
+  }
+
+  subscribeType<T extends DomainEvent['type']>(
+    type: T,
+    handler: (event: Extract<DomainEvent, { type: T }>) => Promise<void> | void,
+  ): () => void {
+    return this.subscribe(async (event) => {
+      if (event.type === type) {
+        await handler(event as Extract<DomainEvent, { type: T }>);
+      }
+    });
   }
 }
 

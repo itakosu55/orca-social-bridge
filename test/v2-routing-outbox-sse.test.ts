@@ -1,0 +1,321 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { verifyStandardWebhookSignature } from '@orca-social-bridge/orca-sink';
+import { createBridgeServer, loadBridgeConfig, type BridgeDaemonConfig, type BridgeServerHandle } from '@orca-social-bridge/bridge-daemon';
+
+const tempDirs: string[] = [];
+const handles: BridgeServerHandle[] = [];
+const extraServers: Array<{ close: () => Promise<void> }> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'osb-v2-route-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeConfig(dir: string): BridgeDaemonConfig {
+  return loadBridgeConfig(
+    {
+      PORT: '0',
+      BRIDGE_TOKEN: 'route-token-12345',
+      DRY_RUN: 'false',
+      DB_FILE: join(dir, 'bridge.sqlite'),
+      SECRETS_FILE: join(dir, 'secrets.json'),
+      WEBHOOK_MAX_ATTEMPTS: '2',
+    },
+    { envFile: '__nonexistent__.env', cwd: dir },
+  );
+}
+
+afterEach(async () => {
+  while (handles.length > 0) {
+    await handles.pop()!.stop();
+  }
+  while (extraServers.length > 0) {
+    await extraServers.pop()!.close();
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('Smart Router, Multi-Bot Webhook Sink, Outbox DLQ Replay & SSE /v2/stream', () => {
+  it('routes envelopes via /v2/routing/rules + dry-run, delivers signed ThinTriggerDigest, replays DLQ, and streams SSE', async () => {
+    const dir = makeTempDir();
+    const signingSecret = 'whsec_bXVsdGlib3R0ZXN0c2VjcmV0MTIzNDU2Nzg=';
+
+    // Spin up a local mock webhook receiver (initially returns 503, then 200)
+    let failNextWebhook = false;
+    const receivedWebhooks: Array<{ headers: IncomingMessage['headers']; rawBody: string }> = [];
+    const mockReceiver = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        receivedWebhooks.push({ headers: req.headers, rawBody });
+        if (failNextWebhook) {
+          res.writeHead(503, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    await new Promise<void>((resolve) => mockReceiver.listen(0, '127.0.0.1', resolve));
+    const receiverPort = (mockReceiver.address() as { port: number }).port;
+    const receiverUrl = `http://127.0.0.1:${receiverPort}/hook/community-bot`;
+    extraServers.push({
+      close: () => new Promise<void>((resolve) => mockReceiver.close(() => resolve())),
+    });
+
+    const handle = createBridgeServer({ config: makeConfig(dir), outboxFlushIntervalMs: 60_000 });
+    handles.push(handle);
+    const { url } = await handle.start();
+    const authHeaders = {
+      'content-type': 'application/json',
+      authorization: 'Bearer route-token-12345',
+    };
+
+    // 1. Connect SSE /v2/stream
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${url}/v2/stream`, {
+      headers: { authorization: 'Bearer route-token-12345' },
+      signal: sseAbort.signal,
+    });
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = '';
+    const pumpSse = async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // aborted on test cleanup
+      }
+    };
+    const ssePumpPromise = pumpSse();
+
+    // 2. Check GET /v2/manifests
+    const manifestsRes = await fetch(`${url}/v2/manifests`, { headers: authHeaders });
+    expect(manifestsRes.status).toBe(200);
+    const manifestsJson = (await manifestsRes.json()) as { manifests: Array<{ source: string }> };
+    expect(manifestsJson.manifests.map((m) => m.source).sort()).toEqual(
+      ['cle', 'discord', 'gmail', 'google_chat'].sort(),
+    );
+
+    // 3. Configure per-bot webhook & send signed test ping
+    const putWh = await fetch(`${url}/v2/webhooks/community-bot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ url: receiverUrl, signingSecret }),
+    });
+    expect(putWh.status).toBe(200);
+
+    const testPing = await fetch(`${url}/v2/webhooks/community-bot/test`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(testPing.status).toBe(200);
+    expect(receivedWebhooks).toHaveLength(1);
+    const pingVerify = verifyStandardWebhookSignature({
+      secret: signingSecret,
+      headers: receivedWebhooks[0]!.headers,
+      rawBody: receivedWebhooks[0]!.rawBody,
+    });
+    expect(pingVerify.ok).toBe(true);
+
+    // 4. Configure routing rules via PUT /v2/routing/rules
+    const putRules = await fetch(`${url}/v2/routing/rules`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        routingTable: {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'unmatched' },
+          rules: [
+            {
+              id: 'route-community',
+              name: 'Route Community Mentions',
+              priority: 100,
+              enabled: true,
+              when: {
+                op: 'all',
+                rules: [
+                  { op: 'eq', field: 'source', value: 'discord' },
+                  { op: 'in', field: 'signals', value: ['direct_mention'] },
+                ],
+              },
+              action: {
+                type: 'deliver',
+                targetBotId: 'community-bot',
+                webhookRef: 'community-bot',
+                debouncePolicy: { slidingWindowMs: 300_000, maxWaitMs: 900_000 },
+                deliverHandled: true,
+              },
+            },
+          ],
+        },
+      }),
+    });
+    expect(putRules.status).toBe(200);
+
+    // 5. Dry-run simulator via POST /v2/routing/dry-run
+    const dryRunRes = await fetch(`${url}/v2/routing/dry-run`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        envelope: {
+          source: 'discord',
+          itemKey: 'dry-msg-1',
+          conversationKey: 'discord:channel:ch-99',
+          scope: 'room',
+          containers: [
+            { kind: 'workspace', id: 'ws-1', name: 'Community Guild' },
+            { kind: 'channel', id: 'ch-99', name: 'help-desk' },
+          ],
+          sender: { id: 'u-10', displayName: 'Alice', kind: 'human' },
+          tags: [],
+          signals: ['direct_mention'],
+          content: { rawText: 'How do I deploy?', normalizedText: 'How do I deploy?', attachments: [] },
+          traits: { isBot: false },
+          timestamps: { occurredAt: '2026-12-09T08:00:00.000Z', capturedAt: '2026-12-09T08:00:01.000Z' },
+        },
+      }),
+    });
+    expect(dryRunRes.status).toBe(200);
+    const dryJson = (await dryRunRes.json()) as {
+      matchedRule: { id: string } | null;
+      targetBotId: string | null;
+      previewPayload: { schemaVersion: number; targetBotId: string; digest: string } | null;
+      evaluationTrace: unknown[];
+    };
+    expect(dryJson.matchedRule?.id).toBe('route-community');
+    expect(dryJson.targetBotId).toBe('community-bot');
+    expect(dryJson.previewPayload?.schemaVersion).toBe(2);
+    expect(dryJson.previewPayload?.digest).toContain('How do I deploy?');
+    expect(dryJson.evaluationTrace.length).toBe(1);
+
+    // 6. Enqueue a real envelope -> flush fails with 503 -> retry -> dead_letter -> 1-click replay succeeds!
+    const ingestRes = await handle.v2.ingestUseCase.execute({
+      source: 'discord',
+      itemKey: 'live-msg-1',
+      conversationKey: 'discord:channel:ch-100',
+      scope: 'room',
+      containers: [{ kind: 'channel', id: 'ch-100', name: 'support' }],
+      sender: { id: 'u-20', displayName: 'Bob', kind: 'human' },
+      tags: [],
+      signals: ['direct_mention'],
+      content: { rawText: 'Need help with setup', normalizedText: 'Need help with setup', attachments: [] },
+      traits: {},
+      timestamps: { occurredAt: '2026-12-09T08:05:00.000Z', capturedAt: '2026-12-09T08:05:01.000Z' },
+    });
+    expect(ingestRes.status).toBe('enqueued');
+    if (ingestRes.status !== 'enqueued') throw new Error('expected enqueued');
+    const batchId = ingestRes.batchId;
+
+    // Make webhook fail until dead_letter (maxAttempts=2)
+    failNextWebhook = true;
+    const flush1 = await fetch(`${url}/v2/outbox/${batchId}/flush`, { method: 'POST', headers: authHeaders });
+    expect(flush1.status).toBe(200);
+    expect((await flush1.json()).result.retryScheduledCount).toBe(1);
+
+    const flush2 = await fetch(`${url}/v2/outbox/${batchId}/flush`, { method: 'POST', headers: authHeaders });
+    expect(flush2.status).toBe(200);
+    expect((await flush2.json()).result.deadLetteredCount).toBe(1);
+
+    // Verify DLQ state via GET /v2/outbox
+    const dlqList = await fetch(`${url}/v2/outbox?status=dead_letter`, { headers: authHeaders });
+    const dlqJson = (await dlqList.json()) as { batches: Array<{ batchId: string }>; counts: Record<string, number> };
+    expect(dlqJson.counts.dead_letter).toBe(1);
+    expect(dlqJson.batches[0]?.batchId).toBe(batchId);
+
+    // Fix upstream receiver and trigger 1-click DLQ replay
+    failNextWebhook = false;
+    const replayRes = await fetch(`${url}/v2/outbox/${batchId}/replay`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ flushImmediately: true }),
+    });
+    expect(replayRes.status).toBe(200);
+    expect((await replayRes.json()).status).toBe('delivered');
+
+    // Verify delivered ThinTriggerDigest signature and payload
+    const deliveredHook = receivedWebhooks.at(-1)!;
+    expect(
+      verifyStandardWebhookSignature({
+        secret: signingSecret,
+        headers: deliveredHook.headers,
+        rawBody: deliveredHook.rawBody,
+      }).ok,
+    ).toBe(true);
+    const parsedDelivered = JSON.parse(deliveredHook.rawBody) as {
+      schemaVersion: number;
+      targetBotId: string;
+      digest: string;
+    };
+    expect(parsedDelivered.schemaVersion).toBe(2);
+    expect(parsedDelivered.targetBotId).toBe('community-bot');
+    expect(parsedDelivered.digest).toContain('Need help with setup');
+
+    // 7. Test cancel on another batch
+    const ingest2 = await handle.v2.ingestUseCase.execute({
+      source: 'discord',
+      itemKey: 'live-msg-2',
+      conversationKey: 'discord:channel:ch-200',
+      scope: 'room',
+      containers: [{ kind: 'channel', id: 'ch-200', name: 'general' }],
+      sender: { id: 'u-21', displayName: 'Eve', kind: 'human' },
+      tags: [],
+      signals: ['direct_mention'],
+      content: { rawText: 'Cancel me', normalizedText: 'Cancel me', attachments: [] },
+      traits: {},
+      timestamps: { occurredAt: '2026-12-09T08:10:00.000Z', capturedAt: '2026-12-09T08:10:01.000Z' },
+    });
+    if (ingest2.status !== 'enqueued') throw new Error('expected enqueued');
+    const cancelRes = await fetch(`${url}/v2/outbox/${ingest2.batchId}/cancel`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(cancelRes.status).toBe(200);
+    expect((await cancelRes.json()).batch.status).toBe('canceled');
+
+    // 8. Check metrics, audit events, and config export/import/rollback
+    const metricsRes = await fetch(`${url}/v2/metrics?hours=24`, { headers: authHeaders });
+    expect(metricsRes.status).toBe(200);
+    const metricsJson = (await metricsRes.json()) as { metrics: Array<{ metric: string }> };
+    expect(metricsJson.metrics.some((m) => m.metric === 'delivered')).toBe(true);
+
+    const auditRes = await fetch(`${url}/v2/audit-events?source=discord&targetBotId=community-bot&eventType=delivered`, {
+      headers: authHeaders,
+    });
+    expect(auditRes.status).toBe(200);
+    const auditJson = (await auditRes.json()) as { count: number };
+    expect(auditJson.count).toBeGreaterThanOrEqual(1);
+
+    const exportRes = await fetch(`${url}/v2/config/export`, { headers: authHeaders });
+    const exportedJson = await exportRes.json();
+    const importRes = await fetch(`${url}/v2/config/import`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify(exportedJson),
+    });
+    expect(importRes.status).toBe(200);
+
+    // 9. Verify SSE stream received typed events
+    await new Promise((r) => setTimeout(r, 30));
+    sseAbort.abort();
+    await ssePumpPromise;
+    expect(sseBuffer).toContain('event: config');
+    expect(sseBuffer).toContain('event: outbox');
+  });
+});

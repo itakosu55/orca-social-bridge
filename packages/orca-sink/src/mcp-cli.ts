@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // `orca bot tools add` から直接起動する読み取り専用 MCP サーバー CLI エントリポイント
 // 優先順位:
-//   1. --bridge-url / BRIDGE_URL + BRIDGE_TOKEN 指定時: ローカル daemon HTTP API 経由
-//   2. --db-file / DB_FILE 指定時: SQLite WAL 直接読取（PRAGMA query_only = ON）
-//   3. --history-file / HISTORY_FILE のみ指定時: 同一フォルダに bridge.sqlite があれば自動昇格、無ければレガシー JSON 読取
-//   4. 未指定時: ./data/bridge.sqlite を読み取り専用で参照
+//   1. BRIDGE_TOKEN 解決済み & ローカル bridge-daemon (/mcp) が疎通可能な場合:
+//      `POST http://127.0.0.1:48731/mcp?bot=<botId>` へプロキシ転送（Daemon 一元計測）
+//   2. Daemon 未到達時フォールバック:
+//      - --bridge-url / BRIDGE_URL + BRIDGE_TOKEN 指定時: /v1 HTTP API 経由
+//      - --db-file / DB_FILE / ./data/bridge.sqlite: SQLite WAL 直接読取（PRAGMA query_only = ON）
+//      - --history-file / HISTORY_FILE: レガシー JSON 読取
 
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -14,11 +16,13 @@ import {
   createSqliteDataProvider,
   createStoreDataProvider,
   DEFAULT_BRIDGE_DAEMON_URL,
+  McpDaemonProxyHandler,
   McpHistoryServer,
   resolveBridgeTokenFromPaths,
   startStdioMcpServer,
   type CleSyncRpcClientOptions,
   type McpDataProvider,
+  type McpJsonRpcHandler,
 } from './mcp-server.js';
 
 function getArgValue(args: string[], flag: string): string | undefined {
@@ -32,13 +36,20 @@ function getArgValue(args: string[], flag: string): string | undefined {
 const args = process.argv.slice(2);
 const bridgeUrl = getArgValue(args, '--bridge-url') ?? process.env.BRIDGE_URL ?? '';
 const bridgeDaemonUrl =
-  process.env.ORCA_BRIDGE_DAEMON_URL ?? (bridgeUrl || DEFAULT_BRIDGE_DAEMON_URL);
+  bridgeUrl ||
+  process.env.ORCA_BRIDGE_DAEMON_URL ||
+  DEFAULT_BRIDGE_DAEMON_URL;
+const botId =
+  getArgValue(args, '--bot') ??
+  process.env.ORCA_BOT_NAME ??
+  process.env.ORCA_BOT_ID ??
+  'unknown';
 const explicitDbFile = getArgValue(args, '--db-file') ?? process.env.DB_FILE;
 const explicitHistoryFile = getArgValue(args, '--history-file') ?? process.env.HISTORY_FILE;
 const resolvedDbFile = explicitDbFile ? resolve(explicitDbFile) : undefined;
 const resolvedHistoryFile = explicitHistoryFile ? resolve(explicitHistoryFile) : undefined;
 const bridgeToken = resolveBridgeTokenFromPaths({
-  explicitToken: process.env.BRIDGE_TOKEN ?? '',
+  explicitToken: getArgValue(args, '--token') ?? process.env.BRIDGE_TOKEN ?? '',
   dbFilePath: resolvedDbFile ?? resolve('./data/bridge.sqlite'),
   historyFilePath: resolvedHistoryFile,
 });
@@ -47,33 +58,43 @@ const cleSyncClient: CleSyncRpcClientOptions = {
   bridgeToken,
 };
 
-let provider: McpDataProvider;
+let fallbackProvider: McpDataProvider | null = null;
 let sqliteStore: SqliteHistoryStore | null = null;
 
-if (bridgeUrl && bridgeToken) {
-  provider = createHttpBridgeDataProvider({ bridgeUrl, token: bridgeToken });
-} else if (resolvedDbFile) {
+if (resolvedDbFile) {
   sqliteStore = new SqliteHistoryStore({ dbPath: resolvedDbFile, readOnly: true });
-  provider = createSqliteDataProvider(sqliteStore, cleSyncClient);
+  fallbackProvider = createSqliteDataProvider(sqliteStore, cleSyncClient);
 } else if (resolvedHistoryFile) {
   const siblingSqlite = resolve(dirname(resolvedHistoryFile), 'bridge.sqlite');
   if (resolvedHistoryFile.endsWith('.sqlite') || resolvedHistoryFile.endsWith('.db')) {
     sqliteStore = new SqliteHistoryStore({ dbPath: resolvedHistoryFile, readOnly: true });
-    provider = createSqliteDataProvider(sqliteStore, cleSyncClient);
+    fallbackProvider = createSqliteDataProvider(sqliteStore, cleSyncClient);
   } else if (existsSync(siblingSqlite)) {
     sqliteStore = new SqliteHistoryStore({ dbPath: siblingSqlite, readOnly: true });
-    provider = createSqliteDataProvider(sqliteStore, cleSyncClient);
+    fallbackProvider = createSqliteDataProvider(sqliteStore, cleSyncClient);
   } else {
-    provider = createStoreDataProvider(new LocalHistoryStore({ filePath: resolvedHistoryFile }));
+    fallbackProvider = createStoreDataProvider(new LocalHistoryStore({ filePath: resolvedHistoryFile }));
   }
+} else if (bridgeUrl && bridgeToken) {
+  fallbackProvider = createHttpBridgeDataProvider({ bridgeUrl, token: bridgeToken });
 } else {
   const defaultDb = resolve('./data/bridge.sqlite');
   sqliteStore = new SqliteHistoryStore({ dbPath: defaultDb, readOnly: true });
-  provider = createSqliteDataProvider(sqliteStore, cleSyncClient);
+  fallbackProvider = createSqliteDataProvider(sqliteStore, cleSyncClient);
 }
 
-const server = new McpHistoryServer(provider, { cleSyncClient });
-const handle = startStdioMcpServer(server);
+const fallbackServer = new McpHistoryServer(fallbackProvider, { cleSyncClient });
+
+const handler: McpJsonRpcHandler = bridgeToken
+  ? new McpDaemonProxyHandler({
+      daemonUrl: bridgeDaemonUrl,
+      token: bridgeToken,
+      botId,
+      fallbackServer,
+    })
+  : fallbackServer;
+
+const handle = startStdioMcpServer(handler);
 
 const cleanup = () => {
   handle.close();

@@ -12,6 +12,7 @@
     }
   },
   "dependencies": {
-    "@orca-social-bridge/core": "workspace:*"
+    "@orca-social-bridge/core": "workspace:*",
+    "@orca-social-bridge/domain": "workspace:*"
   }
 }

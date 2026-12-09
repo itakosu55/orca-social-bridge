@@ -13,9 +13,11 @@
 //   GET  /v1/pending        現在未反応待機中の会話メタ一覧（本文非含有）
 
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { dirname, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import {
   buildMessageSortKey,
   createDefaultFiltersFileSchema,
@@ -76,10 +78,50 @@ import {
 } from '@orca-social-bridge/core';
 import {
   buildOrcaWebhookPayload,
+  createSqliteDataProvider,
   createWebhookDeliverer,
   extractSecretValuesForRedaction,
+  McpHistoryServer,
   type WebhookDeliverer,
 } from '@orca-social-bridge/orca-sink';
+import {
+  CounterIdGenerator,
+  EvaluateRoutingDryRunUseCase,
+  FlushDueOutboxUseCase,
+  InMemoryDomainEventBus,
+  IngestEnvelopeUseCase,
+  ManageConfigUseCase,
+  PollingScheduler,
+  ReplayOutboxBatchUseCase,
+  RunScheduledPollUseCase,
+  type PollableSourceAdapterPort,
+  type WebhookSinkPort,
+} from '@orca-social-bridge/application';
+import {
+  FileSecretVault,
+  migrateV2ControlPlaneSchema,
+  SqliteConfigRepository,
+  SqliteOutboxRepository,
+  SqlitePollerCursorRepository,
+  SqliteStoragePolicyRepository,
+  SqliteTelemetryRepository,
+  UnifiedSqliteCommunicationRepository,
+} from '@orca-social-bridge/infra-sqlite';
+import { CleV2Adapter } from './adapters/cle-adapter.js';
+import { DiscordV2Adapter } from './adapters/discord-adapter.js';
+import { ExtensionHeartbeatTracker } from './adapters/extension-heartbeat.js';
+import { GmailV2Adapter } from './adapters/gmail-adapter.js';
+import { GoogleChatV2Adapter } from './adapters/google-chat-adapter.js';
+import { SourceManifestRegistry } from './adapters/manifest-registry.js';
+import { McpClientRegistry } from './v2/mcp-registry.js';
+import { MultiBotOrcaWebhookSink } from './v2/multi-bot-webhook-sink.js';
+import {
+  OrcaTopologyInspector,
+  type OrcaTopologyInspectorOptions,
+} from './v2/orca-topology-inspector.js';
+import { LocalWebSecurityMiddleware } from './v2/security-middleware.js';
+import { SseBroadcastHub } from './v2/sse-hub.js';
+import { V2HttpRouter } from './v2/v2-http-router.js';
 import { AttachmentManager } from './attachment-manager.js';
 import type { CleSessionProvider } from './cle-browser.js';
 import { CleSyncService } from './cle-sync.js';
@@ -219,6 +261,19 @@ export interface BridgeServerDeps {
   cleWebhookFetch?: typeof fetch;
   cleSleep?: (ms: number) => Promise<void>;
   onCleWebhookPayload?: (payload: CleOrcaWebhookPayload) => void;
+  secretsFile?: string;
+  allowedExtensionIds?: string[];
+  v2WebhookSink?: WebhookSinkPort;
+  v2WebhookFetch?: typeof fetch;
+  v2DryRun?: boolean;
+  topologyInspectorOptions?: Partial<OrcaTopologyInspectorOptions>;
+  googleChatV2Fetch?: typeof fetch;
+  gmailV2Fetch?: typeof fetch;
+  googleChatV2Adapter?: PollableSourceAdapterPort;
+  gmailV2Adapter?: PollableSourceAdapterPort;
+  cleV2Adapter?: PollableSourceAdapterPort;
+  outboxFlushIntervalMs?: number;
+  sseHeartbeatIntervalMs?: number;
 }
 
 export interface IngestSummary {
@@ -243,6 +298,31 @@ export interface IngestSummary {
   errors: string[];
 }
 
+export interface BridgeV2ControlPlane {
+  readonly db: DatabaseSync;
+  readonly eventBus: InMemoryDomainEventBus;
+  readonly secretVault: FileSecretVault;
+  readonly commRepo: UnifiedSqliteCommunicationRepository;
+  readonly outboxRepo: SqliteOutboxRepository;
+  readonly configRepo: SqliteConfigRepository;
+  readonly cursorRepo: SqlitePollerCursorRepository;
+  readonly telemetryRepo: SqliteTelemetryRepository;
+  readonly storagePolicyRepo: SqliteStoragePolicyRepository;
+  readonly manifestRegistry: SourceManifestRegistry;
+  readonly pollingScheduler: PollingScheduler;
+  readonly extensionHeartbeat: ExtensionHeartbeatTracker;
+  readonly mcpRegistry: McpClientRegistry;
+  readonly topologyInspector: OrcaTopologyInspector;
+  readonly security: LocalWebSecurityMiddleware;
+  readonly sseHub: SseBroadcastHub;
+  readonly ingestUseCase: IngestEnvelopeUseCase;
+  readonly flushOutboxUseCase: FlushDueOutboxUseCase;
+  readonly replayOutboxUseCase: ReplayOutboxBatchUseCase;
+  readonly manageConfigUseCase: ManageConfigUseCase;
+  readonly dryRunUseCase: EvaluateRoutingDryRunUseCase;
+  issueAuthTicket(ttlMs?: number): { ticket: string; expiresAt: string };
+}
+
 export interface BridgeServerHandle {
   readonly server: Server;
   readonly store: SqliteHistoryStore;
@@ -253,6 +333,7 @@ export interface BridgeServerHandle {
   readonly gmailPoller: GmailPoller | null;
   readonly cleSync: CleSyncService | null;
   readonly logger: SafeLogger;
+  readonly v2: BridgeV2ControlPlane;
   start(): Promise<{ host: string; port: number; url: string }>;
   stop(): Promise<void>;
   ingestRawEvents(rawItems: readonly unknown[]): IngestSummary;
@@ -563,6 +644,274 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             : {}),
         })
       : null;
+
+  // --- v2 Control Plane, Event Bus, Unified FTS5 Repo, Adapters, Scheduler & Security ---
+  const v2NowMs = deps.clock ? () => deps.clock!.now() : () => Date.now();
+  const v2Clock = { nowMs: v2NowMs };
+  const v2Db = store.getDatabase();
+  migrateV2ControlPlaneSchema(v2Db);
+
+  let ephemeralSecretsDir: string | null = null;
+  const resolvedSecretsFile =
+    deps.secretsFile ??
+    config.secretsFile ??
+    (() => {
+      ephemeralSecretsDir = mkdtempSync(join(tmpdir(), 'osb-v2-secrets-'));
+      return join(ephemeralSecretsDir, 'secrets.json');
+    })();
+  const v2SecretVault = new FileSecretVault(resolvedSecretsFile);
+  const v2EventBus = new InMemoryDomainEventBus({
+    onError: (err, ev) => {
+      logger.warn(`v2 DomainEvent handler error (${ev.type})`, err);
+    },
+  });
+  const v2IdGen = new CounterIdGenerator('v2');
+  const v2StoragePolicyRepo = new SqliteStoragePolicyRepository(v2Db);
+  const v2OutboxRepo = new SqliteOutboxRepository(v2Db);
+  const v2ConfigRepo = new SqliteConfigRepository(v2Db);
+  const v2CursorRepo = new SqlitePollerCursorRepository(v2Db);
+  const v2TelemetryRepo = new SqliteTelemetryRepository(v2Db);
+  const v2CommRepo = new UnifiedSqliteCommunicationRepository({
+    db: v2Db,
+    historyStore: store,
+    policyRepo: v2StoragePolicyRepo,
+  });
+
+  const v2SseHub = new SseBroadcastHub(deps.sseHeartbeatIntervalMs ?? 15_000);
+  const v2ExtensionHeartbeat = new ExtensionHeartbeatTracker({
+    stalenessThresholdMs: config.extensionHeartbeatStalenessMs,
+    nowMs: v2NowMs,
+  });
+
+  const v2DiscordAdapter = new DiscordV2Adapter({
+    heartbeatTracker: v2ExtensionHeartbeat,
+    getFilterConfig: () => config.filter,
+  });
+
+  const v2GoogleChatOAuth =
+    pollerOAuthClient ??
+    sharedOAuthClient ??
+    (gcPollerConfig && existsSync(gcPollerConfig.oauthTokenFile)
+      ? new GoogleChatOAuthClient({
+          tokenFilePath: gcPollerConfig.oauthTokenFile,
+          fetch: deps.googleChatV2Fetch ?? pollerFetch,
+          clock: deps.clock,
+          logger,
+        })
+      : null);
+
+  const v2GoogleChatAdapter: PollableSourceAdapterPort =
+    deps.googleChatV2Adapter ??
+    new GoogleChatV2Adapter({
+      oauthClient: v2GoogleChatOAuth,
+      ownerUserId: gcPollerConfig?.ownerUserId ?? gcConfig?.ownerUserId,
+      ownerEmail: gcPollerConfig?.ownerEmail ?? gcConfig?.ownerEmail,
+      includeMentionAll: gcPollerConfig?.includeMentionAll ?? gcConfig?.includeMentionAll,
+      pollWindowMs: gcPollerConfig?.windowMs,
+      maxSpaces: gcPollerConfig?.maxSpaces,
+      fetch: deps.googleChatV2Fetch ?? pollerFetch,
+      nowMs: v2NowMs,
+    });
+
+  const v2GmailOAuth =
+    gmailOAuthClient ??
+    (gmailPollerConfig && existsSync(gmailPollerConfig.oauthTokenFile)
+      ? new GmailOAuthClient({
+          tokenFilePath: gmailPollerConfig.oauthTokenFile,
+          fetch: deps.gmailV2Fetch ?? deps.gmailFetch,
+          clock: deps.clock,
+          logger,
+        })
+      : null);
+
+  const v2GmailAdapter: PollableSourceAdapterPort =
+    deps.gmailV2Adapter ??
+    new GmailV2Adapter({
+      oauthClient: v2GmailOAuth,
+      eventBus: v2EventBus,
+      ownerEmail: gmailPollerConfig?.ownerEmail,
+      maxBodyChars: gmailPollerConfig?.bodyMaxChars,
+      fetch: deps.gmailV2Fetch ?? deps.gmailFetch,
+      nowMs: v2NowMs,
+    });
+
+  const v2CleAdapterImpl =
+    deps.cleV2Adapter ??
+    new CleV2Adapter({
+      cleSync,
+      store,
+      eventBus: v2EventBus,
+      nowMs: v2NowMs,
+    });
+
+  const v2ManifestRegistry = new SourceManifestRegistry({
+    store,
+    commRepo: v2CommRepo,
+  });
+  v2ManifestRegistry.register(v2DiscordAdapter);
+  v2ManifestRegistry.register(v2GoogleChatAdapter);
+  v2ManifestRegistry.register(v2GmailAdapter);
+  v2ManifestRegistry.register(v2CleAdapterImpl);
+
+  const v2IngestUseCase = new IngestEnvelopeUseCase({
+    communicationRepo: v2CommRepo,
+    outboxRepo: v2OutboxRepo,
+    configRepo: v2ConfigRepo,
+    telemetryRepo: v2TelemetryRepo,
+    idGenerator: v2IdGen,
+    clock: v2Clock,
+    eventBus: v2EventBus,
+    defaultTiming: {
+      slidingWindowMs: config.unrepliedDelayMs,
+      maxWaitMs: config.unrepliedMaxWaitMs > 0 ? config.unrepliedMaxWaitMs : 5_400_000,
+      startupGraceMs: config.startupGraceMs,
+      deliverHandled: config.deliverHandled,
+    },
+  });
+
+  const v2ManageConfigUseCase = new ManageConfigUseCase({
+    configRepo: v2ConfigRepo,
+    clock: v2Clock,
+    eventBus: v2EventBus,
+  });
+
+  const v2DryRunUseCase = new EvaluateRoutingDryRunUseCase({
+    communicationRepo: v2CommRepo,
+    configRepo: v2ConfigRepo,
+    clock: v2Clock,
+  });
+
+  const v2WebhookSink =
+    deps.v2WebhookSink ??
+    new MultiBotOrcaWebhookSink({
+      dryRun: deps.v2DryRun ?? config.dryRun,
+      fetch: deps.v2WebhookFetch,
+      nowMs: v2NowMs,
+      logger,
+    });
+
+  const v2FlushOutboxUseCase = new FlushDueOutboxUseCase({
+    outboxRepo: v2OutboxRepo,
+    communicationRepo: v2CommRepo,
+    secretVault: v2SecretVault,
+    webhookSink: v2WebhookSink,
+    telemetryRepo: v2TelemetryRepo,
+    idGenerator: v2IdGen,
+    clock: v2Clock,
+    eventBus: v2EventBus,
+    maxAttempts: config.webhookMaxAttempts,
+  });
+
+  const v2ReplayOutboxUseCase = new ReplayOutboxBatchUseCase({
+    outboxRepo: v2OutboxRepo,
+    telemetryRepo: v2TelemetryRepo,
+    idGenerator: v2IdGen,
+    clock: v2Clock,
+    eventBus: v2EventBus,
+    flushUseCase: v2FlushOutboxUseCase,
+  });
+
+  const v2RunScheduledPollUseCase = new RunScheduledPollUseCase({
+    cursorRepo: v2CursorRepo,
+    ingestUseCase: v2IngestUseCase,
+    telemetryRepo: v2TelemetryRepo,
+    idGenerator: v2IdGen,
+    clock: v2Clock,
+    eventBus: v2EventBus,
+  });
+
+  const v2PollingScheduler = new PollingScheduler({
+    pollUseCase: v2RunScheduledPollUseCase,
+    cursorRepo: v2CursorRepo,
+    configRepo: v2ConfigRepo,
+    eventBus: v2EventBus,
+    clock: v2Clock,
+    onStateChange: (state) => {
+      v2SseHub.broadcast('poller', state);
+    },
+  });
+
+  v2PollingScheduler.registerAdapter(v2GoogleChatAdapter, {
+    enabled: Boolean(gcPollerConfig?.enabled && v2GoogleChatOAuth),
+    intervalMs: gcPollerConfig?.intervalMs ?? 180_000,
+    cooldownMs: 5_000,
+  });
+  v2PollingScheduler.registerAdapter(v2GmailAdapter, {
+    enabled: Boolean(gmailPollerConfig?.enabled && v2GmailOAuth),
+    intervalMs: gmailPollerConfig?.intervalMs ?? 180_000,
+    cooldownMs: 5_000,
+  });
+  v2PollingScheduler.registerAdapter(v2CleAdapterImpl, {
+    enabled: Boolean(cleConfig?.enabled),
+    intervalMs: 86_400_000,
+    cooldownMs: cleConfig?.globalCooldownMs ?? 300_000,
+  });
+
+  const v2McpDataProvider = createSqliteDataProvider(store);
+  if (cleSync) {
+    v2McpDataProvider.syncCleNow = async (opts) => ({
+      ...(await cleSync.sync({ ...opts, trigger: 'mcp' })),
+    });
+  }
+  const v2McpServer = new McpHistoryServer(v2McpDataProvider);
+  const v2McpRegistry = new McpClientRegistry(v2TelemetryRepo, v2NowMs);
+
+  let boundPort = config.port;
+  const v2Security = new LocalWebSecurityMiddleware({
+    bridgeToken: config.bridgeToken,
+    getPort: () => boundPort,
+    allowedExtensionIds: deps.allowedExtensionIds ?? config.allowedExtensionIds ?? [],
+    nowMs: v2NowMs,
+  });
+
+  const v2TopologyInspector = new OrcaTopologyInspector({
+    getExtensionStatus: () => v2ExtensionHeartbeat.getStatus(),
+    getPollersStatus: () => v2PollingScheduler.getSnapshotSync(),
+    getRoutingTable: async () => {
+      const stored = v2ConfigRepo.getEntry<unknown>('routing.table');
+      return stored
+        ? (stored as ReturnType<typeof import('@orca-social-bridge/domain').parseRoutingTable>)
+        : { version: 1, defaultAction: { type: 'store_only', reason: 'default' }, rules: [] };
+    },
+    getVaultSecretsMetadata: () => v2SecretVault.listMetadata(),
+    getMcpClients: () => v2McpRegistry.listClients(),
+    nowMs: v2NowMs,
+    ...deps.topologyInspectorOptions,
+  });
+
+  const v2Router = new V2HttpRouter({
+    security: v2Security,
+    eventBus: v2EventBus,
+    secretVault: v2SecretVault,
+    outboxRepo: v2OutboxRepo,
+    telemetryRepo: v2TelemetryRepo,
+    manifestRegistry: v2ManifestRegistry,
+    pollingScheduler: v2PollingScheduler,
+    extensionHeartbeat: v2ExtensionHeartbeat,
+    mcpHistoryServer: v2McpServer,
+    mcpRegistry: v2McpRegistry,
+    topologyInspector: v2TopologyInspector,
+    sseHub: v2SseHub,
+    manageConfig: v2ManageConfigUseCase,
+    dryRunUseCase: v2DryRunUseCase,
+    flushOutboxUseCase: v2FlushOutboxUseCase,
+    replayOutboxUseCase: v2ReplayOutboxUseCase,
+    v2WebhookFetch: deps.v2WebhookFetch,
+    nowMs: v2NowMs,
+  });
+
+  v2EventBus.subscribe((event) => {
+    if (event.type === 'outbox.enqueued' || event.type === 'outbox.delivered' || event.type === 'outbox.dead_lettered' || event.type === 'outbox.replayed') {
+      v2SseHub.broadcast('outbox', event);
+    } else if (event.type === 'config.updated') {
+      v2SseHub.broadcast('config', event);
+    } else if (event.type === 'poll.completed' || event.type === 'poll.failed' || event.type === 'source.sync_requested') {
+      v2SseHub.broadcast('poller', event);
+    }
+  });
+
+  const pendingV2Ingests = new Set<Promise<unknown>>();
+  let v2OutboxTimer: ReturnType<typeof setInterval> | null = null;
 
   let webhookDelivered = 0;
   let webhookFailed = 0;
@@ -1635,6 +1984,28 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       }
     }
 
+    // 5. v2 Control Plane へ CanonicalEnvelope を非同期供給（ルーティングテーブル未設定時は store_only）
+    if (validEvents.length > 0 || validSelfActivities.length > 0) {
+      const v2Envelopes = v2DiscordAdapter.normalizePushEvent({
+        events: validEvents,
+        activities: validSelfActivities,
+      });
+      if (v2Envelopes.length > 0) {
+        const ingestPromise = (async () => {
+          for (const env of v2Envelopes) {
+            await v2IngestUseCase.execute(env);
+          }
+        })()
+          .catch((err) => {
+            logger.warn('v2 Discord envelope ingest failed', err);
+          })
+          .finally(() => {
+            pendingV2Ingests.delete(ingestPromise);
+          });
+        pendingV2Ingests.add(ingestPromise);
+      }
+    }
+
     return summary;
   }
 
@@ -1808,8 +2179,19 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const server = createServer((req, res) => {
     void (async () => {
       try {
+        if (!v2Security.validateHost(req)) {
+          sendJson(res, 403, { ok: false, error: 'forbidden_host' });
+          return;
+        }
+
         const method = req.method ?? 'GET';
-        const url = new URL(req.url ?? '/', `http://${config.host}:${config.port}`);
+        const url = new URL(req.url ?? '/', `http://${config.host}:${boundPort || config.port}`);
+
+        const v2Handled = await v2Router.handleRequest(req, res, url);
+        if (v2Handled) {
+          return;
+        }
+
         const authStatus = verifyBearerToken(req.headers.authorization, config.bridgeToken);
 
         // GET /v1/health: 稼働確認（トークン付きなら認証検証も同時に実施）
@@ -1842,6 +2224,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           }
 
           const summary = ingestRawBody(parsedBody.value);
+          if (pendingV2Ingests.size > 0) {
+            await Promise.allSettled([...pendingV2Ingests]);
+          }
           const totalAcceptedAnything =
             summary.accepted +
             summary.activitiesAccepted +
@@ -2477,6 +2862,31 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     })();
   });
 
+  const v2Handle: BridgeV2ControlPlane = {
+    db: v2Db,
+    eventBus: v2EventBus,
+    secretVault: v2SecretVault,
+    commRepo: v2CommRepo,
+    outboxRepo: v2OutboxRepo,
+    configRepo: v2ConfigRepo,
+    cursorRepo: v2CursorRepo,
+    telemetryRepo: v2TelemetryRepo,
+    storagePolicyRepo: v2StoragePolicyRepo,
+    manifestRegistry: v2ManifestRegistry,
+    pollingScheduler: v2PollingScheduler,
+    extensionHeartbeat: v2ExtensionHeartbeat,
+    mcpRegistry: v2McpRegistry,
+    topologyInspector: v2TopologyInspector,
+    security: v2Security,
+    sseHub: v2SseHub,
+    ingestUseCase: v2IngestUseCase,
+    flushOutboxUseCase: v2FlushOutboxUseCase,
+    replayOutboxUseCase: v2ReplayOutboxUseCase,
+    manageConfigUseCase: v2ManageConfigUseCase,
+    dryRunUseCase: v2DryRunUseCase,
+    issueAuthTicket: (ttlMs) => v2Security.issueOneTimeTicket(ttlMs),
+  };
+
   return {
     server,
     store,
@@ -2487,14 +2897,29 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     gmailPoller,
     cleSync,
     logger,
+    v2: v2Handle,
     async start() {
       attachmentManager.start();
       tracker.start();
+      v2SseHub.start();
+      if (v2CleAdapterImpl instanceof CleV2Adapter) {
+        v2CleAdapterImpl.startEventSubscriptions();
+      }
+      await v2PollingScheduler.start();
+      const flushInterval = Math.max(500, deps.outboxFlushIntervalMs ?? 5_000);
+      v2OutboxTimer = setInterval(() => {
+        void v2FlushOutboxUseCase.execute().catch((err) => {
+          logger.warn('v2 outbox scheduled flush error', err);
+        });
+      }, flushInterval);
+      v2OutboxTimer.unref?.();
       try {
         await new Promise<void>((resolveListen, rejectListen) => {
           server.once('error', rejectListen);
           server.listen(config.port, '127.0.0.1', () => {
             server.off('error', rejectListen);
+            const addr = server.address();
+            boundPort = typeof addr === 'object' && addr ? addr.port : config.port;
             resolveListen();
           });
         });
@@ -2541,6 +2966,15 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         tracker.stop();
         await tracker.whenIdle();
         await attachmentManager.stop();
+        if (v2OutboxTimer) {
+          clearInterval(v2OutboxTimer);
+          v2OutboxTimer = null;
+        }
+        if (v2CleAdapterImpl instanceof CleV2Adapter) {
+          v2CleAdapterImpl.stopEventSubscriptions();
+        }
+        await v2PollingScheduler.stop();
+        v2SseHub.stop();
         server.closeAllConnections?.();
         if (server.listening) {
           await new Promise<void>((resolveClose) => {
@@ -2549,8 +2983,6 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         }
         throw err;
       }
-      const addr = server.address();
-      const boundPort = typeof addr === 'object' && addr ? addr.port : config.port;
       return {
         host: '127.0.0.1',
         port: boundPort,
@@ -2558,6 +2990,18 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       };
     },
     async stop() {
+      if (v2OutboxTimer) {
+        clearInterval(v2OutboxTimer);
+        v2OutboxTimer = null;
+      }
+      if (v2CleAdapterImpl instanceof CleV2Adapter) {
+        v2CleAdapterImpl.stopEventSubscriptions();
+      }
+      await v2PollingScheduler.stop();
+      v2SseHub.stop();
+      if (pendingV2Ingests.size > 0) {
+        await Promise.allSettled([...pendingV2Ingests]);
+      }
       if (cleSync) {
         await cleSync.stop();
       }
@@ -2581,6 +3025,13 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       }
       // 終了時に WAL チェックポイントを実施してから SQLite をクリーンに閉じる
       store.close(true);
+      if (ephemeralSecretsDir) {
+        try {
+          rmSync(ephemeralSecretsDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     },
     ingestRawEvents,
     ingestRawBody,
