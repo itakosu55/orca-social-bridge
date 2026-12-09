@@ -160,10 +160,16 @@ const NODE_TYPES = {
   flowCard: FlowCardNode,
 };
 
-function extensionStageBadge(stage: ExtensionStage | undefined): {
+function extensionStageBadge(
+  stage: ExtensionStage | undefined,
+  degraded?: boolean,
+): {
   label: string;
   variant: 'ok' | 'warn' | 'err' | 'default';
 } {
+  if (degraded && stage && stage !== 'disconnected') {
+    return { label: `${stage} (delayed)`, variant: 'warn' };
+  }
   switch (stage) {
     case 'gateway_ready':
       return { label: 'gateway_ready', variant: 'ok' };
@@ -175,6 +181,19 @@ function extensionStageBadge(stage: ExtensionStage | undefined): {
     default:
       return { label: 'disconnected', variant: 'err' };
   }
+}
+
+function extensionConnectionHealthBadge(ext: TopologyResponse['extension'] | undefined): {
+  label: 'connected' | 'degraded' | 'disconnected';
+  variant: 'ok' | 'warn' | 'err';
+} {
+  if (!ext || ext.stale || ext.stage === 'disconnected' || ext.connectionStatus === 'disconnected') {
+    return { label: 'disconnected', variant: 'err' };
+  }
+  if (ext.degraded || ext.connectionStatus === 'degraded') {
+    return { label: 'degraded', variant: 'warn' };
+  }
+  return { label: 'connected', variant: 'ok' };
 }
 
 function cleMfaBadge(poller: PollerRuntimeState | undefined): {
@@ -445,7 +464,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     };
 
     const ext = topology?.extension;
-    const extBadge = extensionStageBadge(ext?.stage);
+    const extBadge = extensionStageBadge(ext?.stage, ext?.degraded);
     addNode(
       'source:discord',
       { x: 20, y: 20 },
@@ -455,7 +474,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         badgeText: extBadge.label,
         badgeVariant: extBadge.variant,
         metaLines: [
-          `HB: ${formatRelativeAge(ext?.lastHeartbeatAt, nowMs)}`,
+          `HB: ${formatRelativeAge(ext?.lastHeartbeatAt, nowMs)}${ext?.degraded ? ' (delayed)' : ''}`,
           `Tabs: ${ext?.tabsCount ?? 0} · CDP: ${ext?.cdpAttachedCount ?? 0} · GW: ${ext?.gatewayReadyCount ?? 0}`,
         ],
         iconKind: 'source',
@@ -754,16 +773,29 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
   const renderDetailSheetContent = (sel: DetailSelection, topo: TopologyResponse | undefined) => {
     if (sel.kind === 'discord') {
       const ext = topo?.extension;
+      const healthBadge = extensionConnectionHealthBadge(ext);
       return (
         <div className="space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">Connection Status</span>
+            <Badge variant={healthBadge.variant}>{healthBadge.label}</Badge>
+          </div>
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Heartbeat Stage</span>
-            <Badge variant={extensionStageBadge(ext?.stage).variant}>{ext?.stage ?? 'disconnected'}</Badge>
+            <Badge variant={extensionStageBadge(ext?.stage, ext?.degraded).variant}>{ext?.stage ?? 'disconnected'}</Badge>
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Last Heartbeat</span>
             <span className="font-mono tabular-nums">{formatRelativeAge(ext?.lastHeartbeatAt, nowMs)}</span>
           </div>
+          {ext?.stalenessThresholdMs !== undefined && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">Heartbeat TTL (Warn / Timeout)</span>
+              <span className="font-mono tabular-nums">
+                {formatDurationMs(ext.degradedThresholdMs)} / {formatDurationMs(ext.stalenessThresholdMs)}
+              </span>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Auto-Attach / Decode Errors / Queue</span>
             <span className="font-mono tabular-nums">

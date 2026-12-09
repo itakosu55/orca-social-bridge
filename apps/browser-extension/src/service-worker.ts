@@ -48,6 +48,7 @@ import { validateSafeDiscordChannelNavigationUrl } from './shared/coverage-helpe
 import {
   createInitialSensorHeartbeatView,
   deriveSensorHeartbeatPayload,
+  ensureHeartbeatAlarm,
   HEARTBEAT_ALARM_NAME,
   HEARTBEAT_ALARM_PERIOD_MINUTES,
   HEARTBEAT_INTERVAL_MS,
@@ -286,6 +287,46 @@ function getExtensionVersion(): string {
   }
 }
 
+let alarmMissingWarningLogged = false;
+let lastAlarmCreateErrorLogged: string | null = null;
+let alarmRegisterInFlight: Promise<void> | null = null;
+
+async function ensureServiceWorkerHeartbeatAlarm(): Promise<void> {
+  if (alarmRegisterInFlight) {
+    return alarmRegisterInFlight;
+  }
+  alarmRegisterInFlight = (async () => {
+    const res = await ensureHeartbeatAlarm(chrome.alarms, {
+      alarmName: HEARTBEAT_ALARM_NAME,
+      periodMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
+    });
+    if (!res.ok) {
+      if (res.reason === 'alarms_unavailable') {
+        if (!alarmMissingWarningLogged) {
+          alarmMissingWarningLogged = true;
+          session.addDiagnostic(
+            'warn',
+            'chrome.alarms API が利用できません（manifest の alarms 権限未反映の可能性があります。chrome://extensions から拡張機能を再読み込みしてください）。',
+          );
+          schedulePersistAndBroadcast();
+        }
+      } else {
+        const errMsg = res.error ?? 'unknown';
+        if (lastAlarmCreateErrorLogged !== errMsg) {
+          lastAlarmCreateErrorLogged = errMsg;
+          session.addDiagnostic('warn', `ハートビート Alarm 登録失敗: ${errMsg}`);
+          schedulePersistAndBroadcast();
+        }
+      }
+    } else {
+      lastAlarmCreateErrorLogged = null;
+    }
+  })().finally(() => {
+    alarmRegisterInFlight = null;
+  });
+  return alarmRegisterInFlight;
+}
+
 const heartbeatScheduler = new SensorHeartbeatScheduler({
   intervalMs: HEARTBEAT_INTERVAL_MS,
   isEnabledAndConfigured: () => bridgeSettings.enabled && bridgeSettings.token.trim().length > 0,
@@ -313,11 +354,11 @@ const heartbeatScheduler = new SensorHeartbeatScheduler({
     sensorHeartbeat = view;
     schedulePersistAndBroadcast();
   },
-  registerAlarm: () => {
-    chrome.alarms?.create(HEARTBEAT_ALARM_NAME, {
-      delayInMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
-      periodInMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
-    });
+  registerAlarm: ensureServiceWorkerHeartbeatAlarm,
+  onAlarmError: (err) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    session.addDiagnostic('warn', `ハートビート Alarm 登録エラー: ${msg}`);
+    schedulePersistAndBroadcast();
   },
 });
 
@@ -605,14 +646,14 @@ function getBrowserCapabilities() {
 
 chrome.runtime.onInstalled.addListener(() => {
   void (async () => {
-    try {
-      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
-    } catch (err) {
-      console.warn('[OrcaSocialBridge] setPanelBehavior 設定失敗:', err);
-    }
+    void chrome.sidePanel
+      ?.setPanelBehavior?.({ openPanelOnActionClick: true })
+      .catch((err) => {
+        console.warn('[OrcaSocialBridge] setPanelBehavior 設定失敗:', err);
+      });
     await ensureInitialized();
-    heartbeatScheduler.start();
-    void heartbeatScheduler.triggerNow('on_installed');
+    await heartbeatScheduler.ensureStarted();
+    await heartbeatScheduler.triggerNow('on_installed');
     void autoAttachController.maybeAutoAttach('on_installed');
   })();
 });
@@ -623,8 +664,8 @@ chrome.runtime.onStartup.addListener(() => {
     await ensureInitialized();
     await autoAttachController.resetForStartup();
     schedulePersistAndBroadcast();
-    heartbeatScheduler.start();
-    void heartbeatScheduler.triggerNow('on_startup');
+    await heartbeatScheduler.ensureStarted();
+    await heartbeatScheduler.triggerNow('on_startup');
     await autoAttachController.maybeAutoAttach('on_startup');
   })();
 });
@@ -633,20 +674,20 @@ chrome.alarms?.onAlarm?.addListener((alarm) => {
   if (alarm?.name !== HEARTBEAT_ALARM_NAME) return;
   void (async () => {
     await ensureInitialized();
-    heartbeatScheduler.start();
+    await heartbeatScheduler.ensureStarted();
     await heartbeatScheduler.triggerNow('alarm');
   })();
 });
 
 void (async () => {
-  try {
-    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
-  } catch (err) {
-    console.warn('[OrcaSocialBridge] setPanelBehavior 初期化失敗:', err);
-  }
+  void chrome.sidePanel
+    ?.setPanelBehavior?.({ openPanelOnActionClick: true })
+    .catch((err) => {
+      console.warn('[OrcaSocialBridge] setPanelBehavior 初期化失敗:', err);
+    });
   await ensureInitialized();
-  heartbeatScheduler.start();
-  void heartbeatScheduler.triggerNow('sw_init');
+  await heartbeatScheduler.ensureStarted();
+  await heartbeatScheduler.triggerNow('sw_init');
   if (!startupEventHandled) {
     void autoAttachController.maybeAutoAttach('sw_init');
   }
@@ -655,6 +696,7 @@ void (async () => {
 chrome.debugger.onEvent.addListener((source, method, params) => {
   void (async () => {
     await ensureInitialized();
+    heartbeatScheduler.start();
     if (typeof source.tabId !== 'number') return;
     const prevGatewayReady = isGatewayReadyForAttachedSession(session.state);
     const prevSelfUserId = session.state.selfUserId;
@@ -668,6 +710,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       (prevSelfUserId === null && session.state.selfUserId !== null)
     ) {
       void heartbeatScheduler.triggerNow(nextGatewayReady ? 'gateway_ready' : 'gateway_closed');
+    } else {
+      void heartbeatScheduler.maybeTriggerIfDue('cdp_activity');
     }
   })();
 });
@@ -675,6 +719,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 chrome.debugger.onDetach.addListener((source, reason) => {
   void (async () => {
     await ensureInitialized();
+    heartbeatScheduler.start();
     const normalizedReason = reason || 'detached';
     if (normalizedReason === 'canceled_by_user') {
       await autoAttachController.markSuppressed(source.tabId);
@@ -699,6 +744,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   void (async () => {
     await ensureInitialized();
+    heartbeatScheduler.start();
     await autoAttachController.clearReloadMarkerForTab(tabId);
     if (session.state.attachedTab && session.state.attachedTab.id === tabId) {
       await session.handleDetached('tab_closed');
@@ -711,12 +757,14 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   void (async () => {
     await ensureInitialized();
+    heartbeatScheduler.start();
     if (session.state.attachedTab && session.state.attachedTab.id === tabId) {
       const nextUrl = typeof changeInfo.url === 'string' ? changeInfo.url : tab?.url;
       const nextTitle = typeof changeInfo.title === 'string' ? changeInfo.title : tab?.title;
       if (typeof nextUrl === 'string' || typeof nextTitle === 'string') {
         session.updateAttachedTabInfo({ url: nextUrl, title: nextTitle });
       }
+      void heartbeatScheduler.maybeTriggerIfDue('attached_tab_updated');
       return;
     }
     if (typeof changeInfo.url === 'string' || isDiscordAppUrl(tab?.url)) {
@@ -744,6 +792,8 @@ chrome.runtime.onConnect.addListener((port) => {
 
   void (async () => {
     await ensureInitialized();
+    heartbeatScheduler.start();
+    void heartbeatScheduler.maybeTriggerIfDue('ui_connected');
     try {
       port.postMessage({
         type: 'STATE_UPDATED',
@@ -760,9 +810,11 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
   void (async () => {
     try {
       await ensureInitialized();
+      heartbeatScheduler.start();
       const message = (rawMessage ?? {}) as Record<string, unknown>;
       switch (message.type) {
         case 'GET_STATE':
+          void heartbeatScheduler.maybeTriggerIfDue('get_state');
           sendResponse({
             ok: true,
             ...getEnvelope(),
@@ -878,7 +930,8 @@ chrome.runtime.onMessage.addListener((rawMessage, _sender, sendResponse) => {
             daemonStats = null;
           }
           schedulePersistAndBroadcast();
-          void heartbeatScheduler.triggerNow('health_checked');
+          await heartbeatScheduler.ensureStarted();
+          await heartbeatScheduler.triggerNow('health_checked');
           if (
             health.ok &&
             autoAttachSettings.autoAttach &&

@@ -3168,7 +3168,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       v2OutboxTimer.unref?.();
       const staleCheckInterval = Math.min(
         10_000,
-        Math.max(500, Math.floor((config.extensionHeartbeatStalenessMs ?? 45_000) / 3)),
+        Math.max(500, Math.floor((config.extensionHeartbeatStalenessMs ?? 120_000) / 3)),
       );
       v2ExtensionStaleTimer = setInterval(() => {
         const staleStatus = v2ExtensionHeartbeat.checkStaleTransition();

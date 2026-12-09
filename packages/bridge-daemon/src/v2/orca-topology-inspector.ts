@@ -437,6 +437,9 @@ export class OrcaTopologyInspector {
           discordNode.status = liveExtension.stage;
           discordNode.meta = {
             stage: liveExtension.stage,
+            connectionStatus: liveExtension.connectionStatus,
+            degraded: liveExtension.degraded,
+            lastHeartbeatAgeMs: liveExtension.lastHeartbeatAgeMs,
             cdpAttachedCount: liveExtension.cdpAttachedCount,
             gatewayReadyCount: liveExtension.gatewayReadyCount,
             tabsCount: liveExtension.tabsCount,
@@ -452,7 +455,6 @@ export class OrcaTopologyInspector {
 
     const warnings: TopologyWarning[] = [];
 
-    const extension = this.options.getExtensionStatus?.() ?? null;
     const pollers = (await this.options.getPollersStatus?.()) ?? [];
     const routingTable = (await this.options.getRoutingTable?.()) ?? {
       version: 1,
@@ -464,6 +466,7 @@ export class OrcaTopologyInspector {
 
     const orca = await this.inspectOrcaCli(warnings);
     const agent = this.inspectAgentLocalReadOnly();
+    const extension = this.options.getExtensionStatus?.() ?? null;
 
     // Collect target bots and webhookRef -> targetBotId correlations from Smart Router rules
     const ruleTargetBots = new Set<string>();
@@ -574,6 +577,9 @@ export class OrcaTopologyInspector {
         status: extension.stage,
         meta: {
           stage: extension.stage,
+          connectionStatus: extension.connectionStatus,
+          degraded: extension.degraded,
+          lastHeartbeatAgeMs: extension.lastHeartbeatAgeMs,
           cdpAttachedCount: extension.cdpAttachedCount,
           gatewayReadyCount: extension.gatewayReadyCount,
           tabsCount: extension.tabsCount,
@@ -654,8 +660,9 @@ export class OrcaTopologyInspector {
       });
     }
 
+    const finalNowMs = this.nowMsFn();
     const snapshot: OrcaTopologySnapshot = {
-      inspectedAt: new Date(nowMs).toISOString(),
+      inspectedAt: new Date(finalNowMs).toISOString(),
       cached: false,
       nodes,
       edges,
@@ -667,7 +674,7 @@ export class OrcaTopologyInspector {
       agent,
     };
 
-    this.cachedAtMs = nowMs;
+    this.cachedAtMs = finalNowMs;
     this.cachedSnapshot = structuredClone(snapshot);
     return snapshot;
   }

@@ -350,6 +350,8 @@ export class V2HttpRouter {
         if (
           prev.stage !== status.stage ||
           prev.connected !== status.connected ||
+          prev.degraded !== status.degraded ||
+          prev.connectionStatus !== status.connectionStatus ||
           prev.lastError !== status.lastError
         ) {
           this.ctx.topologyInspector.invalidateCache();

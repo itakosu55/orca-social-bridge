@@ -821,4 +821,50 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
     });
     expect(screen.getByTestId('banner-switch-localhost-btn')).toBeInTheDocument();
   });
+
+  it('displays degraded (delayed) badge and connection status details when extension heartbeat is delayed', async () => {
+    const baseFetch = createFetchMock({ authenticated: true, calls: [] });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const u = new URL(rawUrl, 'http://localhost:48731');
+        if (u.pathname === '/v2/topology') {
+          const origRes = await baseFetch(input, init);
+          const json = (await origRes.json()) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              ...json,
+              extension: {
+                ...(json.extension as Record<string, unknown>),
+                stage: 'gateway_ready',
+                connectionStatus: 'degraded',
+                connected: true,
+                degraded: true,
+                stale: false,
+                degradedThresholdMs: 60_000,
+                stalenessThresholdMs: 120_000,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('gateway_ready (delayed)')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('topology-mode-cards'));
+    fireEvent.click(screen.getByTestId('topology-card-source:discord'));
+    await waitFor(() => {
+      expect(screen.getByTestId('topology-detail-sheet')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Connection Status')).toBeInTheDocument();
+    expect(screen.getByText('degraded')).toBeInTheDocument();
+  });
 });

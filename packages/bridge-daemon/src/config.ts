@@ -18,6 +18,7 @@ import {
   type TimingOverridesConfig,
 } from '@orca-social-bridge/core';
 import { decodeWebhookSecret } from '@orca-social-bridge/orca-sink';
+import { DEFAULT_EXTENSION_STALENESS_MS } from './adapters/extension-heartbeat.js';
 import { parseDailySyncTimeJst } from './cle-sync.js';
 
 export class ConfigError extends Error {
@@ -884,7 +885,7 @@ export function loadBridgeConfig(
     1_000,
     parseNonNegInt(
       merged.EXTENSION_HEARTBEAT_STALENESS_MS,
-      45_000,
+      DEFAULT_EXTENSION_STALENESS_MS,
       'EXTENSION_HEARTBEAT_STALENESS_MS',
     ),
   );

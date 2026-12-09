@@ -354,22 +354,24 @@ export class DiscordV2Adapter implements PushSourceAdapterPort {
       };
     }
 
-    const status =
-      ext.stage === 'gateway_ready'
-        ? 'healthy'
-        : ext.stage === 'disconnected'
-          ? 'degraded'
-          : 'degraded';
+    const status = ext.stage === 'gateway_ready' && !ext.degraded ? 'healthy' : 'degraded';
 
     return {
       source: 'discord',
       status,
       lastEventAt: this.lastEventAt ?? ext.lastHeartbeatAt,
       lastPollAt: null,
-      lastError: ext.stage === 'disconnected' ? 'extension_disconnected' : null,
+      lastError:
+        ext.stage === 'disconnected'
+          ? 'extension_disconnected'
+          : ext.degraded
+            ? 'extension_heartbeat_delayed'
+            : null,
       consecutiveFailures: 0,
       detail: {
         extensionStage: ext.stage,
+        connectionStatus: ext.connectionStatus,
+        degraded: ext.degraded,
         extensionVersion: ext.extensionVersion,
         cdpAttachedCount: ext.cdpAttachedCount,
         gatewayReadyCount: ext.gatewayReadyCount,

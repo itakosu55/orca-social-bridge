@@ -4,6 +4,8 @@ export type ExtensionConnectionStage =
   | 'cdp_detached'
   | 'gateway_ready';
 
+export type ExtensionConnectionHealth = 'connected' | 'degraded' | 'disconnected';
+
 export interface ExtensionTabHeartbeat {
   tabId: number | string;
   url: string;
@@ -29,8 +31,11 @@ export interface ExtensionHeartbeatPayload {
 
 export interface ExtensionLiveStatus {
   stage: ExtensionConnectionStage;
+  connectionStatus: ExtensionConnectionHealth;
   connected: boolean;
+  degraded: boolean;
   stale: boolean;
+  degradedThresholdMs: number;
   stalenessThresholdMs: number;
   lastHeartbeatAt: string | null;
   ageMs: number | null;
@@ -54,12 +59,14 @@ export interface ExtensionLiveStatus {
 }
 
 export interface ExtensionHeartbeatTrackerOptions {
+  degradedThresholdMs?: number;
   stalenessThresholdMs?: number;
   nowMs?: () => number;
   onHeartbeat?: (status: ExtensionLiveStatus) => void;
 }
 
-export const DEFAULT_EXTENSION_STALENESS_MS = 45_000;
+export const DEFAULT_EXTENSION_DEGRADED_MS = 60_000;
+export const DEFAULT_EXTENSION_STALENESS_MS = 120_000;
 
 export function parseExtensionHeartbeatPayload(raw: unknown): ExtensionHeartbeatPayload {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -170,16 +177,26 @@ export function parseExtensionHeartbeatPayload(raw: unknown): ExtensionHeartbeat
  * `disconnected` | `no_target_tab` | `cdp_detached` | `gateway_ready`.
  */
 export class ExtensionHeartbeatTracker {
+  private readonly degradedThresholdMs: number;
   private readonly stalenessThresholdMs: number;
   private readonly nowMsFn: () => number;
   private readonly onHeartbeat?: (status: ExtensionLiveStatus) => void;
 
   private lastHeartbeatMs: number | null = null;
   private lastPayload: ExtensionHeartbeatPayload | null = null;
+  private degradedEmitted = false;
   private staleEmitted = false;
 
   constructor(options: ExtensionHeartbeatTrackerOptions = {}) {
     this.stalenessThresholdMs = Math.max(1_000, options.stalenessThresholdMs ?? DEFAULT_EXTENSION_STALENESS_MS);
+    const defaultDegradedMs =
+      this.stalenessThresholdMs === DEFAULT_EXTENSION_STALENESS_MS
+        ? DEFAULT_EXTENSION_DEGRADED_MS
+        : Math.max(500, Math.min(this.stalenessThresholdMs - 1, Math.floor(this.stalenessThresholdMs / 2)));
+    this.degradedThresholdMs =
+      options.degradedThresholdMs !== undefined
+        ? Math.max(500, Math.min(this.stalenessThresholdMs, options.degradedThresholdMs))
+        : defaultDegradedMs;
     this.nowMsFn = options.nowMs ?? (() => Date.now());
     this.onHeartbeat = options.onHeartbeat;
   }
@@ -188,6 +205,7 @@ export class ExtensionHeartbeatTracker {
     const parsed = parseExtensionHeartbeatPayload(rawPayload);
     const now = this.nowMsFn();
     this.lastHeartbeatMs = now;
+    this.degradedEmitted = false;
     this.staleEmitted = false;
     this.lastPayload = {
       ...parsed,
@@ -199,16 +217,23 @@ export class ExtensionHeartbeatTracker {
   }
 
   /**
-   * Returns a disconnected `ExtensionLiveStatus` once when a previously connected extension
-   * becomes stale beyond `stalenessThresholdMs`, allowing SSE listeners to react promptly.
+   * Returns an `ExtensionLiveStatus` once when a previously connected extension enters
+   * `degraded` (beyond `degradedThresholdMs`) or `disconnected` (beyond `stalenessThresholdMs`),
+   * allowing SSE listeners to react promptly.
    */
   checkStaleTransition(nowMs = this.nowMsFn()): ExtensionLiveStatus | null {
-    if (this.lastHeartbeatMs === null || this.lastPayload === null || this.staleEmitted) {
+    if (this.lastHeartbeatMs === null || this.lastPayload === null) {
       return null;
     }
     const status = this.getStatus(nowMs);
     if (status.stale && status.stage === 'disconnected') {
+      if (this.staleEmitted) return null;
       this.staleEmitted = true;
+      this.degradedEmitted = true;
+      return status;
+    }
+    if (status.degraded && !this.degradedEmitted) {
+      this.degradedEmitted = true;
       return status;
     }
     return null;
@@ -218,8 +243,11 @@ export class ExtensionHeartbeatTracker {
     if (this.lastHeartbeatMs === null || this.lastPayload === null) {
       return {
         stage: 'disconnected',
+        connectionStatus: 'disconnected',
         connected: false,
+        degraded: false,
         stale: true,
+        degradedThresholdMs: this.degradedThresholdMs,
         stalenessThresholdMs: this.stalenessThresholdMs,
         lastHeartbeatAt: null,
         ageMs: null,
@@ -245,6 +273,12 @@ export class ExtensionHeartbeatTracker {
 
     const ageMs = Math.max(0, nowMs - this.lastHeartbeatMs);
     const stale = ageMs > this.stalenessThresholdMs;
+    const degraded = !stale && ageMs > this.degradedThresholdMs;
+    const connectionStatus: ExtensionConnectionHealth = stale
+      ? 'disconnected'
+      : degraded
+        ? 'degraded'
+        : 'connected';
     const tabs = this.lastPayload.tabs.map((t) => ({ ...t }));
     const cdpAttachedCount = tabs.filter((t) => t.cdpAttached).length;
     const gatewayReadyCount = tabs.filter((t) => t.cdpAttached && t.gatewayReady).length;
@@ -263,8 +297,11 @@ export class ExtensionHeartbeatTracker {
 
     return {
       stage,
+      connectionStatus,
       connected: !stale,
+      degraded,
       stale,
+      degradedThresholdMs: this.degradedThresholdMs,
       stalenessThresholdMs: this.stalenessThresholdMs,
       lastHeartbeatAt: new Date(this.lastHeartbeatMs).toISOString(),
       ageMs,

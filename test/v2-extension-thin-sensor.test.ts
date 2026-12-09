@@ -5,6 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createInitialSnapshot, type PassiveCdpSnapshot } from '@orca-social-bridge/adapter-discord-cdp';
 import {
   createBridgeServer,
+  DEFAULT_EXTENSION_DEGRADED_MS,
+  DEFAULT_EXTENSION_STALENESS_MS,
+  DiscordV2Adapter,
+  ExtensionHeartbeatTracker,
   loadBridgeConfig,
   type BridgeDaemonConfig,
   type BridgeServerHandle,
@@ -18,7 +22,9 @@ import {
 } from '@orca-social-bridge/extension-core';
 import {
   deriveSensorHeartbeatPayload,
+  ensureHeartbeatAlarm,
   HEARTBEAT_ALARM_NAME,
+  HEARTBEAT_ALARM_PERIOD_MINUTES,
   HEARTBEAT_INTERVAL_MS,
   SensorHeartbeatScheduler,
 } from '../apps/browser-extension/src/shared/heartbeat.js';
@@ -306,6 +312,219 @@ describe('Phase 4 Extension Thin Sensor: 4-Stage Heartbeat Derivation & 15s Sche
     expect(v3.lastHeartbeatError).toBe('daemon_offline');
 
     scheduler.stop();
+  });
+
+  it('registers MV3 chrome.alarms idempotently without resetting active alarms and coalesces maybeTriggerIfDue', async () => {
+    // 1. ensureHeartbeatAlarm avoids resetting an existing valid alarm on SW wake/onAlarm
+    const createCalls: Array<{ name: string; alarmInfo: { delayInMinutes?: number; periodInMinutes?: number } }> = [];
+    let storedAlarm: { name: string; scheduledTime: number; periodInMinutes?: number } | undefined;
+    const nowMs = 1_700_000_000_000;
+
+    const alarmsApi = {
+      async get(name: string) {
+        return storedAlarm?.name === name ? storedAlarm : undefined;
+      },
+      async create(name: string, alarmInfo: { delayInMinutes?: number; periodInMinutes?: number }) {
+        createCalls.push({ name, alarmInfo });
+        storedAlarm = {
+          name,
+          scheduledTime: nowMs + (alarmInfo.delayInMinutes ?? 0.5) * 60_000,
+          periodInMinutes: alarmInfo.periodInMinutes,
+        };
+      },
+    };
+
+    const first = await ensureHeartbeatAlarm(alarmsApi, { nowMs });
+    expect(first).toEqual({ ok: true, created: true });
+    expect(createCalls).toHaveLength(1);
+    expect(createCalls[0]).toEqual({
+      name: HEARTBEAT_ALARM_NAME,
+      alarmInfo: {
+        delayInMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
+        periodInMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
+      },
+    });
+
+    // Subsequent SW wake or onAlarm does NOT recreate/reset active alarm
+    const second = await ensureHeartbeatAlarm(alarmsApi, { nowMs: nowMs + 10_000 });
+    expect(second).toEqual({ ok: true, created: false });
+    expect(createCalls).toHaveLength(1);
+
+    // Stale alarm from OS sleep/hibernate IS recreated
+    storedAlarm = {
+      name: HEARTBEAT_ALARM_NAME,
+      scheduledTime: nowMs - 180_000,
+      periodInMinutes: HEARTBEAT_ALARM_PERIOD_MINUTES,
+    };
+    const third = await ensureHeartbeatAlarm(alarmsApi, { nowMs });
+    expect(third).toEqual({ ok: true, created: true });
+    expect(createCalls).toHaveLength(2);
+
+    // Missing alarms permission returns clean diagnostic reason
+    const unavailable = await ensureHeartbeatAlarm(undefined);
+    expect(unavailable).toEqual({ ok: false, reason: 'alarms_unavailable' });
+
+    // 2. maybeTriggerIfDue enforces minIntervalMs while ensuring scheduler/alarm started
+    const clock = new MutableClock(1_000_000);
+    const reasons: string[] = [];
+    let alarmRegisteredCount = 0;
+    const scheduler = new SensorHeartbeatScheduler({
+      intervalMs: 15_000,
+      nowMs: () => clock.nowMs(),
+      isEnabledAndConfigured: () => true,
+      registerAlarm: async () => {
+        alarmRegisteredCount += 1;
+      },
+      buildHeartbeat: async (reason) =>
+        deriveSensorHeartbeatPayload({
+          extensionVersion: '0.1.0',
+          session: createInitialSnapshot(),
+          tabs: [],
+          autoAttachSettings: createDefaultAutoAttachSettings(),
+          autoAttachSuppressed: false,
+          sentEventsCount: 0,
+          queueDepth: 0,
+          lastCdpFrameAt: null,
+          lastError: null,
+          reason,
+        }),
+      sendHeartbeat: async (payload) => {
+        reasons.push(payload.reason ?? '');
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            ok: true,
+            status: {
+              stage: 'no_target_tab',
+              connected: true,
+              stale: false,
+              lastHeartbeatAt: '2026-12-09T10:00:00.000Z',
+            },
+          },
+        };
+      },
+    });
+
+    await scheduler.ensureStarted();
+    expect(alarmRegisteredCount).toBe(1);
+
+    // Subsequent ensureStarted() re-checks alarm registration (alarmRegisterPromise was cleared)
+    await scheduler.ensureStarted();
+    expect(alarmRegisteredCount).toBe(2);
+
+    // Frequent start() calls within intervalMs are debounced to avoid spamming alarms.get
+    scheduler.start();
+    expect(alarmRegisteredCount).toBe(2);
+    clock.currentMs += 16_000;
+    scheduler.start();
+    await Promise.resolve();
+    expect(alarmRegisteredCount).toBe(3);
+
+    await scheduler.triggerNow('sw_init');
+    expect(reasons).toEqual(['sw_init']);
+
+    // Activity within 15s is skipped
+    clock.currentMs += 10_000;
+    const skipped = await scheduler.maybeTriggerIfDue('cdp_activity');
+    expect(skipped).toBeNull();
+    expect(reasons).toEqual(['sw_init']);
+
+    // Activity past 15s fires cdp_activity
+    clock.currentMs += 6_000;
+    const triggered = await scheduler.maybeTriggerIfDue('cdp_activity');
+    expect(triggered?.daemonReachable).toBe(true);
+    expect(reasons).toEqual(['sw_init', 'cdp_activity']);
+
+    scheduler.stop();
+  });
+
+  it('aligns Daemon default staleness (120s) and degraded (60s) thresholds with MV3 30s alarm jitter', () => {
+    expect(DEFAULT_EXTENSION_DEGRADED_MS).toBe(60_000);
+    expect(DEFAULT_EXTENSION_STALENESS_MS).toBe(120_000);
+
+    const clock = new MutableClock(Date.parse('2026-12-09T10:00:00.000Z'));
+    const tracker = new ExtensionHeartbeatTracker({ nowMs: () => clock.nowMs() });
+    const adapter = new DiscordV2Adapter({ heartbeatTracker: tracker });
+
+    // Before first heartbeat -> disconnected
+    expect(tracker.getStatus()).toMatchObject({
+      stage: 'disconnected',
+      connectionStatus: 'disconnected',
+      connected: false,
+      degraded: false,
+      stale: true,
+    });
+
+    tracker.recordHeartbeat({
+      extensionVersion: '0.1.0',
+      autoAttachEnabled: true,
+      tabs: [{ tabId: 1, url: 'https://discord.com/channels/@me', cdpAttached: true, gatewayReady: true, guildCount: 1 }],
+      decodeErrors: 0,
+      queueDepth: 0,
+      reason: 'alarm',
+    });
+
+    // At +45s (typical 30s MV3 alarm + jitter), extension stays connected (NOT false disconnected)
+    clock.currentMs += 45_000;
+    expect(tracker.getStatus()).toMatchObject({
+      stage: 'gateway_ready',
+      connectionStatus: 'connected',
+      connected: true,
+      degraded: false,
+      stale: false,
+    });
+    expect(tracker.checkStaleTransition()).toBeNull();
+    expect(adapter.getHealth().status).toBe('healthy');
+
+    // At +75s (exceeds 60s degraded threshold, within 120s staleness threshold) -> degraded transition once
+    clock.currentMs += 30_000;
+    const degradedTransition = tracker.checkStaleTransition();
+    expect(degradedTransition).toMatchObject({
+      stage: 'gateway_ready',
+      connectionStatus: 'degraded',
+      connected: true,
+      degraded: true,
+      stale: false,
+    });
+    expect(tracker.checkStaleTransition()).toBeNull();
+    expect(adapter.getHealth()).toMatchObject({
+      status: 'degraded',
+      lastError: 'extension_heartbeat_delayed',
+    });
+
+    // Delayed alarm recovers back to connected
+    tracker.recordHeartbeat({
+      extensionVersion: '0.1.0',
+      autoAttachEnabled: true,
+      tabs: [{ tabId: 1, url: 'https://discord.com/channels/@me', cdpAttached: true, gatewayReady: true, guildCount: 1 }],
+      decodeErrors: 0,
+      queueDepth: 0,
+      reason: 'alarm',
+    });
+    expect(tracker.getStatus()).toMatchObject({
+      stage: 'gateway_ready',
+      connectionStatus: 'connected',
+      connected: true,
+      degraded: false,
+      stale: false,
+    });
+
+    // Exceeds 120s staleness threshold -> disconnected transition once
+    clock.currentMs += 125_000;
+    const staleTransition = tracker.checkStaleTransition();
+    expect(staleTransition).toMatchObject({
+      stage: 'disconnected',
+      connectionStatus: 'disconnected',
+      connected: false,
+      degraded: false,
+      stale: true,
+    });
+    expect(tracker.checkStaleTransition()).toBeNull();
+    expect(adapter.getHealth()).toMatchObject({
+      status: 'degraded',
+      lastError: 'extension_disconnected',
+    });
   });
 });
 

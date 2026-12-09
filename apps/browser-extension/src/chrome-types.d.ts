@@ -57,6 +57,9 @@ declare const chrome: {
   };
   alarms?: {
     create(name: string, alarmInfo: { delayInMinutes?: number; periodInMinutes?: number }): Promise<void> | void;
+    get?(
+      name: string,
+    ): Promise<{ name: string; scheduledTime: number; periodInMinutes?: number } | undefined>;
     clear?(name?: string): Promise<boolean> | void;
     onAlarm: {
       addListener(cb: (alarm: { name: string }) => void): void;

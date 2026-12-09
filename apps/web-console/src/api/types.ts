@@ -35,10 +35,15 @@ export interface PasskeyItem {
 
 export type ExtensionStage = 'disconnected' | 'no_target_tab' | 'cdp_detached' | 'gateway_ready';
 
+export type ExtensionConnectionHealth = 'connected' | 'degraded' | 'disconnected';
+
 export interface ExtensionLiveStatus {
   stage: ExtensionStage;
+  connectionStatus?: ExtensionConnectionHealth;
   connected?: boolean;
+  degraded?: boolean;
   stale: boolean;
+  degradedThresholdMs?: number;
   stalenessThresholdMs?: number;
   lastHeartbeatAt: string | null;
   lastHeartbeatAgeMs: number | null;

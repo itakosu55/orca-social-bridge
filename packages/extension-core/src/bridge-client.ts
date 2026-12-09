@@ -171,8 +171,12 @@ export interface ExtensionHeartbeatRequestPayload {
 
 export interface ExtensionHeartbeatStatusSummary {
   stage: 'disconnected' | 'no_target_tab' | 'cdp_detached' | 'gateway_ready';
+  connectionStatus?: 'connected' | 'degraded' | 'disconnected';
   connected: boolean;
+  degraded?: boolean;
   stale: boolean;
+  degradedThresholdMs?: number;
+  stalenessThresholdMs?: number;
   lastHeartbeatAt: string | null;
   tabsCount?: number;
   cdpAttachedCount?: number;

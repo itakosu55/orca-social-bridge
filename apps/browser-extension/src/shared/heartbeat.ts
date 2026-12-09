@@ -16,6 +16,73 @@ import { isDiscordAppUrl, type AutoAttachTabCandidate } from './auto-attach.js';
 export const HEARTBEAT_INTERVAL_MS = 15_000;
 export const HEARTBEAT_ALARM_NAME = 'orca-social-bridge-heartbeat';
 export const HEARTBEAT_ALARM_PERIOD_MINUTES = 0.5;
+export const HEARTBEAT_ALARM_STALE_GRACE_MS = 120_000;
+
+export interface ChromeAlarmLike {
+  name: string;
+  scheduledTime: number;
+  periodInMinutes?: number;
+}
+
+export interface ChromeAlarmsApiLike {
+  create(
+    name: string,
+    alarmInfo: { delayInMinutes?: number; periodInMinutes?: number },
+  ): Promise<void> | void;
+  get?(name: string): Promise<ChromeAlarmLike | undefined>;
+}
+
+export type EnsureHeartbeatAlarmResult =
+  | { ok: true; created: boolean }
+  | { ok: false; reason: 'alarms_unavailable' | 'create_failed'; error?: string };
+
+/**
+ * MV3 `chrome.alarms` 定期ハートビートを冪等に登録する。
+ * 既に同一周期かつ未来時刻（または猶予内）のアラームが存在する場合は再作成してタイマーをリセットしない。
+ */
+export async function ensureHeartbeatAlarm(
+  alarmsApi: ChromeAlarmsApiLike | undefined,
+  options: {
+    alarmName?: string;
+    periodMinutes?: number;
+    nowMs?: number;
+    staleGraceMs?: number;
+  } = {},
+): Promise<EnsureHeartbeatAlarmResult> {
+  if (!alarmsApi?.create) {
+    return { ok: false, reason: 'alarms_unavailable' };
+  }
+  const alarmName = options.alarmName ?? HEARTBEAT_ALARM_NAME;
+  const periodMinutes = options.periodMinutes ?? HEARTBEAT_ALARM_PERIOD_MINUTES;
+  const nowMs = options.nowMs ?? Date.now();
+  const staleGraceMs = options.staleGraceMs ?? HEARTBEAT_ALARM_STALE_GRACE_MS;
+
+  try {
+    const existing = alarmsApi.get ? await alarmsApi.get(alarmName) : undefined;
+    const hasMatchingPeriod =
+      existing &&
+      typeof existing.periodInMinutes === 'number' &&
+      Math.abs(existing.periodInMinutes - periodMinutes) < 0.01;
+    const isStaleScheduledTime =
+      existing &&
+      typeof existing.scheduledTime === 'number' &&
+      existing.scheduledTime < nowMs - staleGraceMs;
+    if (hasMatchingPeriod && !isStaleScheduledTime) {
+      return { ok: true, created: false };
+    }
+    await alarmsApi.create(alarmName, {
+      delayInMinutes: periodMinutes,
+      periodInMinutes: periodMinutes,
+    });
+    return { ok: true, created: true };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'create_failed',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 export type LocalSensorStage = 'no_target_tab' | 'cdp_detached' | 'gateway_ready';
 
@@ -225,25 +292,32 @@ export interface SensorHeartbeatSchedulerDeps {
   isEnabledAndConfigured: () => boolean;
   onStatusChanged?: (view: SensorHeartbeatView) => void;
   nowIso?: () => string;
+  nowMs?: () => number;
   setIntervalFn?: typeof setInterval;
   clearIntervalFn?: typeof clearInterval;
   registerAlarm?: () => Promise<void> | void;
+  onAlarmError?: (err: unknown) => void;
 }
 
 export class SensorHeartbeatScheduler {
   private readonly intervalMs: number;
   private readonly nowIso: () => string;
+  private readonly nowMsFn: () => number;
   private readonly setIntervalFn: typeof setInterval;
   private readonly clearIntervalFn: typeof clearInterval;
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight = false;
   private pendingReason: string | null = null;
+  private lastAttemptMs: number | null = null;
+  private lastAlarmCheckMs: number | null = null;
+  private alarmRegisterPromise: Promise<void> | null = null;
   private view: SensorHeartbeatView = createInitialSensorHeartbeatView();
 
   constructor(private readonly deps: SensorHeartbeatSchedulerDeps) {
     this.intervalMs = Math.max(1_000, deps.intervalMs ?? HEARTBEAT_INTERVAL_MS);
     this.nowIso = deps.nowIso ?? (() => new Date().toISOString());
+    this.nowMsFn = deps.nowMs ?? (() => Date.now());
     this.setIntervalFn = deps.setIntervalFn ?? setInterval;
     this.clearIntervalFn = deps.clearIntervalFn ?? clearInterval;
   }
@@ -252,17 +326,54 @@ export class SensorHeartbeatScheduler {
     return { ...this.view };
   }
 
+  private ensureAlarm(force = false): Promise<void> {
+    if (!this.deps.registerAlarm) {
+      return Promise.resolve();
+    }
+    if (this.alarmRegisterPromise) {
+      return this.alarmRegisterPromise;
+    }
+    const now = this.nowMsFn();
+    if (!force && this.lastAlarmCheckMs !== null && now - this.lastAlarmCheckMs < this.intervalMs) {
+      return Promise.resolve();
+    }
+    this.lastAlarmCheckMs = now;
+    let raw: Promise<void>;
+    try {
+      raw = Promise.resolve(this.deps.registerAlarm());
+    } catch (err) {
+      this.deps.onAlarmError?.(err);
+      return Promise.resolve();
+    }
+    const wrapped: Promise<void> = raw
+      .catch((err) => {
+        this.deps.onAlarmError?.(err);
+      })
+      .finally(() => {
+        if (this.alarmRegisterPromise === wrapped) {
+          this.alarmRegisterPromise = null;
+        }
+      });
+    this.alarmRegisterPromise = wrapped;
+    return wrapped;
+  }
+
   start(): void {
     if (!this.timer) {
       this.timer = this.setIntervalFn(() => {
         void this.triggerNow('periodic_15s');
       }, this.intervalMs);
     }
-    try {
-      void Promise.resolve(this.deps.registerAlarm?.()).catch(() => undefined);
-    } catch {
-      // alarm 登録不可環境では無視
+    void this.ensureAlarm(false);
+  }
+
+  async ensureStarted(): Promise<void> {
+    if (!this.timer) {
+      this.timer = this.setIntervalFn(() => {
+        void this.triggerNow('periodic_15s');
+      }, this.intervalMs);
     }
+    await this.ensureAlarm(true);
   }
 
   stop(): void {
@@ -270,6 +381,22 @@ export class SensorHeartbeatScheduler {
       this.clearIntervalFn(this.timer);
       this.timer = null;
     }
+    this.lastAlarmCheckMs = null;
+  }
+
+  async maybeTriggerIfDue(
+    reason: string,
+    minIntervalMs = this.intervalMs,
+  ): Promise<SensorHeartbeatView | null> {
+    this.start();
+    if (this.inFlight) {
+      return null;
+    }
+    const now = this.nowMsFn();
+    if (this.lastAttemptMs !== null && now - this.lastAttemptMs < Math.max(1_000, minIntervalMs)) {
+      return null;
+    }
+    return this.triggerNow(reason);
   }
 
   async triggerNow(reason: string): Promise<SensorHeartbeatView> {
@@ -284,6 +411,7 @@ export class SensorHeartbeatScheduler {
       while (currentReason) {
         const nextReason = currentReason;
         this.pendingReason = null;
+        this.lastAttemptMs = this.nowMsFn();
 
         try {
           const derived = await this.deps.buildHeartbeat(nextReason);
