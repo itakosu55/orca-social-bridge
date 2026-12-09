@@ -722,11 +722,27 @@ export class OrcaTopologyInspector {
   }
 
   private async runOrca(args: readonly string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-    try {
-      return await this.execRunner(this.orcaBinary, args, { timeoutMs: this.cliTimeoutMs });
-    } catch {
-      return { stdout: '', stderr: '', exitCode: 127 };
+    const candidates = [this.orcaBinary];
+    if (!this.options.orcaBinary && !this.options.execRunner) {
+      const envBin = process.env.ORCA_CLI_PATH?.trim();
+      if (envBin) candidates.unshift(envBin);
+      const shimPath = join(homedir(), '.config', 'orca', 'linux-orca-cli-shim', 'orca');
+      if (existsSync(shimPath)) candidates.push(shimPath);
+      const appBin = '/opt/Orca/resources/bin/orca-ide';
+      if (existsSync(appBin)) candidates.push(appBin);
     }
+
+    for (const bin of candidates) {
+      try {
+        const res = await this.execRunner(bin, args, { timeoutMs: this.cliTimeoutMs });
+        if (res.exitCode === 0 || (res.stderr && !res.stderr.includes('ENOENT'))) {
+          return res;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+    return { stdout: '', stderr: '', exitCode: 127 };
   }
 
   /**
