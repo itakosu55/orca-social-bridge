@@ -236,9 +236,10 @@ Options:
     throw new Error('Daemon did not return a one-time ticket.');
   }
 
+  const localBrowserBaseUrl = `http://localhost:${options.port}`;
   const launchUrl = targetTailscaleHost
     ? `https://${targetTailscaleHost}/?ticket=${encodeURIComponent(data.ticket)}`
-    : `${baseUrl}/?ticket=${encodeURIComponent(data.ticket)}`;
+    : `${localBrowserBaseUrl}/?ticket=${encodeURIComponent(data.ticket)}`;
   stdout(launchUrl);
   if (options.openBrowser) {
     openFn(launchUrl);

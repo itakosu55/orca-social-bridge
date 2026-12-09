@@ -1,3 +1,9 @@
+import type {
+  AuthenticationResponseJSON,
+  PublicKeyCredentialCreationOptionsJSON,
+  PublicKeyCredentialRequestOptionsJSON,
+  RegistrationResponseJSON,
+} from '@simplewebauthn/browser';
 import type { CanonicalEnvelope, RoutingTable, StorageRetentionPolicy } from '@orca-social-bridge/domain';
 import type {
   AuthProvidersResponse,
@@ -11,6 +17,7 @@ import type {
   McpClientTelemetryRecord,
   MetricsHourlyRecord,
   OutboxListResponse,
+  PasskeyItem,
   PollerRuntimeState,
   RoutingRulesResponse,
   SecretMetadata,
@@ -80,6 +87,49 @@ export const api = {
     apiFetch<{ ok: boolean; authenticated: boolean }>('/v2/auth/logout', {
       method: 'POST',
     }),
+  getPasskeyLoginOptions: () =>
+    apiFetch<{
+      ok: boolean;
+      challengeId: string;
+      options: PublicKeyCredentialRequestOptionsJSON;
+    }>('/v2/auth/passkey/login/options', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  verifyPasskeyLogin: (challengeId: string, response: AuthenticationResponseJSON) =>
+    apiFetch<AuthStatusResponse>('/v2/auth/passkey/login/verify', {
+      method: 'POST',
+      body: JSON.stringify({ challengeId, response }),
+    }),
+  listPasskeys: () => apiFetch<{ ok: boolean; passkeys: PasskeyItem[] }>('/v2/auth/passkeys'),
+  getPasskeyRegisterOptions: (label?: string) =>
+    apiFetch<{
+      ok: boolean;
+      challengeId: string;
+      options: PublicKeyCredentialCreationOptionsJSON;
+    }>('/v2/auth/passkey/register/options', {
+      method: 'POST',
+      body: JSON.stringify(label ? { label } : {}),
+    }),
+  verifyPasskeyRegister: (
+    challengeId: string,
+    response: RegistrationResponseJSON,
+    label?: string,
+  ) =>
+    apiFetch<{ ok: boolean; passkey: PasskeyItem }>('/v2/auth/passkey/register/verify', {
+      method: 'POST',
+      body: JSON.stringify({ challengeId, response, ...(label ? { label } : {}) }),
+    }),
+  deletePasskey: (id: string) =>
+    apiFetch<{ ok: boolean; deletedId: string }>(
+      `/v2/auth/passkeys/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  issueLocalhostTicket: () =>
+    apiFetch<{ ok: boolean; url: string; ticket: string; expiresAt: string }>(
+      '/v2/auth/localhost-ticket',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
 
   getTopology: (refresh = false) =>
     apiFetch<TopologyResponse>(`/v2/topology${refresh ? '?refresh=1' : ''}`),

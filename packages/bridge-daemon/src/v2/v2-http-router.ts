@@ -39,7 +39,7 @@ import type { AuthLifecycleManager } from './auth-lifecycle.js';
 import type { McpClientRegistry } from './mcp-registry.js';
 import { MultiBotOrcaWebhookSink } from './multi-bot-webhook-sink.js';
 import type { OrcaTopologyInspector } from './orca-topology-inspector.js';
-import type { LocalWebSecurityMiddleware } from './security-middleware.js';
+import { parseHostHeader, type LocalWebSecurityMiddleware } from './security-middleware.js';
 import type { SseBroadcastHub } from './sse-hub.js';
 
 export interface WebhookTestRecord {
@@ -177,11 +177,84 @@ export class V2HttpRouter {
     // 2. Public v2 auth endpoints (Host check already verified by caller; CSRF checked here)
     if ((path === '/v2/auth/status' || path === '/v2/auth/session') && method === 'GET') {
       const auth = this.ctx.security.authenticateRequest(req);
+      const hostCtx = this.ctx.security.resolveWebAuthnHostContext(req);
+      const passkeyCountForHost =
+        this.ctx.authLifecycle && hostCtx.rpId
+          ? this.ctx.authLifecycle.countPasskeysForRpId(hostCtx.rpId)
+          : 0;
       sendJson(res, 200, {
         ok: true,
         authenticated: auth.authenticated,
         method: auth.method,
-        ...(auth.authenticated && auth.method === 'session' ? { expiresAt: auth.expiresAt } : {}),
+        ...(auth.authenticated && auth.method === 'session'
+          ? { authMethod: auth.authMethod, expiresAt: auth.expiresAt }
+          : {}),
+        passkeySupportedHost: hostCtx.passkeySupportedHost,
+        rpId: hostCtx.rpId,
+        passkeyAvailable: hostCtx.passkeySupportedHost && passkeyCountForHost > 0,
+        passkeyCountForHost,
+        ...(hostCtx.suggestedLocalUrl ? { suggestedLocalUrl: hostCtx.suggestedLocalUrl } : {}),
+      });
+      return true;
+    }
+
+    if (path === '/v2/auth/passkey/login/options' && method === 'POST') {
+      const auth = this.ctx.security.authenticateRequest(req);
+      const csrf = this.ctx.security.validateCsrf(req, auth, { allowAnonymousSameOrigin: true });
+      if (!csrf.ok) {
+        sendJson(res, csrf.status, { ok: false, error: csrf.error });
+        return true;
+      }
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const hostCtx = this.ctx.security.resolveWebAuthnHostContext(req);
+      const resOpts = await this.ctx.authLifecycle.createPasskeyLoginOptions(hostCtx);
+      if (!resOpts.ok) {
+        sendJson(res, resOpts.status, { ok: false, error: resOpts.error });
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        challengeId: resOpts.challengeId,
+        options: resOpts.options,
+      });
+      return true;
+    }
+
+    if (path === '/v2/auth/passkey/login/verify' && method === 'POST') {
+      const auth = this.ctx.security.authenticateRequest(req);
+      const csrf = this.ctx.security.validateCsrf(req, auth, { allowAnonymousSameOrigin: true });
+      if (!csrf.ok) {
+        sendJson(res, csrf.status, { ok: false, error: csrf.error });
+        return true;
+      }
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      const hostCtx = this.ctx.security.resolveWebAuthnHostContext(req);
+      const verifyRes = await this.ctx.authLifecycle.verifyPasskeyLogin(hostCtx, bodyRes.value);
+      if (!verifyRes.ok) {
+        sendJson(res, verifyRes.status, { ok: false, error: verifyRes.error });
+        return true;
+      }
+      const sessionRes = this.ctx.security.issueSessionForMethod('passkey', {
+        secure: this.ctx.security.isHttpsRequest(req),
+      });
+      res.setHeader('Set-Cookie', sessionRes.cookieHeader);
+      sendJson(res, 200, {
+        ok: true,
+        authenticated: true,
+        method: sessionRes.method,
+        authMethod: sessionRes.method,
+        expiresAt: sessionRes.expiresAt,
       });
       return true;
     }
@@ -223,6 +296,7 @@ export class V2HttpRouter {
         ok: true,
         authenticated: true,
         method: sessionRes.method,
+        authMethod: sessionRes.method,
         expiresAt: sessionRes.expiresAt,
       });
       return true;
@@ -325,6 +399,105 @@ export class V2HttpRouter {
       const ttlMs = typeof ttlRaw === 'number' && Number.isFinite(ttlRaw) ? ttlRaw : undefined;
       const issued = this.ctx.security.issueOneTimeTicket(ttlMs);
       sendJson(res, 200, { ok: true, ...issued });
+      return true;
+    }
+
+    // Mint 1-click localhost ticket URL so user on 127.0.0.1 can hop to localhost for Passkey setup
+    if (path === '/v2/auth/localhost-ticket' && method === 'POST') {
+      const issued = this.ctx.security.issueOneTimeTicket();
+      const parsedHost = parseHostHeader(req.headers.host);
+      const boundPort = this.ctx.security.getBoundPort();
+      const effectivePort = parsedHost?.port ?? (boundPort > 0 ? boundPort : 48731);
+      const portSuffix = effectivePort !== 80 ? `:${effectivePort}` : '';
+      const localhostUrl = `http://localhost${portSuffix}/?ticket=${encodeURIComponent(issued.ticket)}`;
+      sendJson(res, 200, {
+        ok: true,
+        url: localhostUrl,
+        ticket: issued.ticket,
+        expiresAt: issued.expiresAt,
+      });
+      return true;
+    }
+
+    // Passkey management (authenticated)
+    if (path === '/v2/auth/passkeys' && method === 'GET') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const hostCtx = this.ctx.security.resolveWebAuthnHostContext(req);
+      sendJson(res, 200, {
+        ok: true,
+        passkeys: this.ctx.authLifecycle.listPasskeys(hostCtx.rpId),
+      });
+      return true;
+    }
+
+    if (path === '/v2/auth/passkey/register/options' && method === 'POST') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const bodyRes = await readJsonBody(req, true);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      const label =
+        bodyRes.value && typeof bodyRes.value === 'object' && !Array.isArray(bodyRes.value)
+          ? (bodyRes.value as { label?: unknown }).label
+          : undefined;
+      const hostCtx = this.ctx.security.resolveWebAuthnHostContext(req);
+      const resOpts = await this.ctx.authLifecycle.createPasskeyRegistrationOptions(hostCtx, label);
+      if (!resOpts.ok) {
+        sendJson(res, resOpts.status, { ok: false, error: resOpts.error });
+        return true;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        challengeId: resOpts.challengeId,
+        options: resOpts.options,
+      });
+      return true;
+    }
+
+    if (path === '/v2/auth/passkey/register/verify' && method === 'POST') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      const hostCtx = this.ctx.security.resolveWebAuthnHostContext(req);
+      const verifyRes = await this.ctx.authLifecycle.verifyPasskeyRegistration(hostCtx, bodyRes.value);
+      if (!verifyRes.ok) {
+        sendJson(res, verifyRes.status, { ok: false, error: verifyRes.error });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, passkey: verifyRes.passkey });
+      return true;
+    }
+
+    const passkeyDeleteMatch = /^\/v2\/auth\/passkeys\/([^/]+)$/.exec(path);
+    if (passkeyDeleteMatch && method === 'DELETE') {
+      if (!this.ctx.authLifecycle) {
+        sendJson(res, 503, { ok: false, error: 'auth_lifecycle_unavailable' });
+        return true;
+      }
+      const id = decodeURIComponent(passkeyDeleteMatch[1]!);
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: 'invalid_passkey_id' });
+        return true;
+      }
+      const deleted = this.ctx.authLifecycle.deletePasskey(id);
+      if (!deleted) {
+        sendJson(res, 404, { ok: false, error: 'passkey_not_found' });
+        return true;
+      }
+      sendJson(res, 200, { ok: true, deletedId: id });
       return true;
     }
 

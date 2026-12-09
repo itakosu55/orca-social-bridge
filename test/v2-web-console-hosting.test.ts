@@ -200,7 +200,9 @@ describe('Phase 3 Daemon Unified SPA Hosting, Ticket Auth, SSE Cookie & New Cont
     );
     expect(openedUrl).toBeNull();
     expect(cliResult).not.toBeNull();
-    expect(printed[0]).toBe(`${url}/?ticket=${encodeURIComponent(cliResult!.ticket)}`);
+    expect(printed[0]).toBe(
+      `http://localhost:${port}/?ticket=${encodeURIComponent(cliResult!.ticket)}`,
+    );
 
     // 5. Exchange ticket via /v2/auth/ticket-exchange -> HttpOnly; SameSite=Strict cookie
     const exchangeRes = await fetch(`${url}/v2/auth/ticket-exchange`, {

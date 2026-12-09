@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { startRegistration } from '@simplewebauthn/browser';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { StorageRetentionPolicySchema, type StorageRetentionPolicy } from '@orca-social-bridge/domain';
@@ -8,18 +9,21 @@ import {
   Database,
   Download,
   ExternalLink,
+  Fingerprint,
   History,
   KeyRound,
   Lock,
   Play,
+  Plus,
   RotateCcw,
   Save,
   ShieldAlert,
+  Trash2,
   Upload,
   Wrench,
 } from 'lucide-react';
 import { api } from '@/api/client';
-import type { StoragePolicyItem } from '@/api/types';
+import type { AuthStatusResponse, StoragePolicyItem } from '@/api/types';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -54,7 +58,12 @@ const RuntimeConfigSchema = z.object({
 
 type RuntimeConfigFormValues = z.infer<typeof RuntimeConfigSchema>;
 
-export function ConfigAuthScreen() {
+interface ConfigAuthScreenProps {
+  authStatus?: AuthStatusResponse | null;
+  onAuthStatusChange?: () => void;
+}
+
+export function ConfigAuthScreen({ authStatus, onAuthStatusChange }: ConfigAuthScreenProps = {}) {
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
   const isMobile = useIsMobile();
@@ -74,6 +83,10 @@ export function ConfigAuthScreen() {
   const secretsQuery = useQuery({
     queryKey: ['secrets'],
     queryFn: () => api.getSecrets(),
+  });
+  const passkeysQuery = useQuery({
+    queryKey: ['passkeys'],
+    queryFn: () => api.listPasskeys(),
   });
   const authProvidersQuery = useQuery({
     queryKey: ['auth-providers'],
@@ -217,6 +230,68 @@ export function ConfigAuthScreen() {
     onError: (err) => {
       pushToast({
         title: 'メンテナンス失敗',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  // Passkey management
+  const [passkeyLabelInput, setPasskeyLabelInput] = React.useState('');
+
+  const addPasskeyMutation = useMutation({
+    mutationFn: async (label: string) => {
+      const cleanLabel = label.trim() || undefined;
+      const { challengeId, options } = await api.getPasskeyRegisterOptions(cleanLabel);
+      const attestation = await startRegistration({ optionsJSON: options });
+      return api.verifyPasskeyRegister(challengeId, attestation, cleanLabel);
+    },
+    onSuccess: (res) => {
+      setPasskeyLabelInput('');
+      void queryClient.invalidateQueries({ queryKey: ['passkeys'] });
+      onAuthStatusChange?.();
+      pushToast({
+        title: `パスキー「${res.passkey.label}」を追加しました`,
+        tone: 'success',
+      });
+    },
+    onError: (err) => {
+      if (err instanceof Error && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+        pushToast({ title: 'パスキーの追加がキャンセルされました', tone: 'info' });
+        return;
+      }
+      pushToast({
+        title: 'パスキーの追加に失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const deletePasskeyMutation = useMutation({
+    mutationFn: (id: string) => api.deletePasskey(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['passkeys'] });
+      onAuthStatusChange?.();
+      pushToast({ title: 'パスキーを削除しました', tone: 'info' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'パスキーの削除に失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const switchLocalhostMutation = useMutation({
+    mutationFn: () => api.issueLocalhostTicket(),
+    onSuccess: (res) => {
+      window.location.href = res.url;
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'localhost への切り替えに失敗しました',
         description: err instanceof Error ? err.message : undefined,
         tone: 'error',
       });
@@ -368,11 +443,141 @@ export function ConfigAuthScreen() {
 
   const providers = authProvidersQuery.data?.providers;
   const secrets = secretsQuery.data?.secrets ?? [];
+  const passkeys = passkeysQuery.data?.passkeys ?? [];
   const policies = storageQuery.data?.policies ?? [];
   const stats = storageQuery.data?.stats;
 
   return (
     <div className="space-y-4">
+      {/* Passkey & 7-Day Session Authentication */}
+      <Card data-testid="passkey-settings-card">
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
+            <CardTitle className="flex items-center gap-2">
+              <Fingerprint className="h-4 w-4 text-primary shrink-0" />
+              パスキー & セッション認証 (<code className="font-mono">0600 auth-state.json</code>)
+            </CardTitle>
+            <CardDescription className="mt-1 break-words">
+              7日間の永続セッションと WebAuthn パスキー（生体認証）による 1 タップ再認証を管理します。公開鍵とセッションハッシュは SQLite と物理分離されます。
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <Badge variant={authStatus?.passkeySupportedHost ? 'ok' : 'warn'}>
+              {authStatus?.rpId ? `RP ID: ${authStatus.rpId}` : 'Passkey 非対応ホスト'}
+            </Badge>
+            {authStatus?.authMethod && (
+              <Badge variant="default">認証方式: {authStatus.authMethod}</Badge>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs">
+          {authStatus?.expiresAt && (
+            <div className="text-[11px] text-muted-foreground">
+              現在のセッション有効期限:{' '}
+              <span className="font-mono tabular-nums">
+                {formatDateTimeLocal(authStatus.expiresAt)}
+              </span>
+            </div>
+          )}
+
+          {authStatus?.passkeySupportedHost ? (
+            <form
+              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                addPasskeyMutation.mutate(passkeyLabelInput);
+              }}
+            >
+              <Input
+                aria-label="パスキーのデバイス名"
+                className="w-full sm:max-w-xs"
+                placeholder="デバイス名 (任意・例: ノートPC Touch ID)"
+                value={passkeyLabelInput}
+                onChange={(e) => setPasskeyLabelInput(e.target.value)}
+                disabled={addPasskeyMutation.isPending}
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="add-passkey-btn"
+                className="w-full sm:w-auto"
+                disabled={addPasskeyMutation.isPending}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {addPasskeyMutation.isPending ? '登録中...' : 'このドメインのパスキーを追加'}
+              </Button>
+            </form>
+          ) : authStatus?.suggestedLocalUrl ? (
+            <div className="rounded-md border border-border bg-muted/40 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="text-xs text-muted-foreground leading-relaxed">
+                現在 <code className="font-mono">127.0.0.1</code> で開いているためパスキーを登録できません。
+                <code className="font-mono mx-1">localhost</code> へ切り替えて登録してください。
+              </div>
+              <Button
+                size="sm"
+                data-testid="settings-switch-localhost-btn"
+                className="w-full sm:w-auto shrink-0"
+                disabled={switchLocalhostMutation.isPending}
+                onClick={() => switchLocalhostMutation.mutate()}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                localhost で開いてパスキーを設定
+              </Button>
+            </div>
+          ) : null}
+
+          <div
+            data-testid="passkey-list"
+            className="rounded-md border border-border divide-y divide-border/70"
+          >
+            {passkeys.length === 0 ? (
+              <div className="p-3 text-[11px] text-muted-foreground">
+                登録済みのパスキーはまだありません。
+              </div>
+            ) : (
+              passkeys.map((pk) => {
+                const isSynced = pk.deviceType === 'multiDevice' || pk.backedUp;
+                return (
+                  <div
+                    key={pk.id}
+                    data-testid={`passkey-item-${pk.id}`}
+                    className="p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold break-words">{pk.label}</span>
+                        <Badge variant={pk.isCurrentHost ? 'ok' : 'default'}>
+                          {pk.rpId}
+                          {pk.isCurrentHost ? ' · 現在のドメイン' : ''}
+                        </Badge>
+                        <Badge variant={isSynced ? 'info' : 'default'}>
+                          {isSynced ? '同期パスキー' : '端末パスキー'}
+                        </Badge>
+                      </div>
+                      <div className="text-[11px] text-muted-foreground font-mono tabular-nums break-words">
+                        登録: {formatDateTimeLocal(pk.createdAt)} · 最終利用:{' '}
+                        {pk.lastUsedAt ? formatDateTimeLocal(pk.lastUsedAt) : '未使用'}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      data-testid={`delete-passkey-${pk.id}`}
+                      className="w-full sm:w-auto shrink-0 text-red-600 dark:text-red-300"
+                      disabled={deletePasskeyMutation.isPending}
+                      onClick={() => deletePasskeyMutation.mutate(pk.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      削除
+                    </Button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         {/* Polling, Debounce & Filter Configuration */}
         <Card>

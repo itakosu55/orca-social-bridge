@@ -312,19 +312,19 @@ describe('Phase 4 Extension Thin Sensor: 4-Stage Heartbeat Derivation & 15s Sche
 describe('Phase 4 Extension Thin Sensor: 1-Click Web Console Launcher & Deep-Link URLs', () => {
   it('mints one-time ticket and builds deep-link URLs with safe offline/no-token fallback', async () => {
     expect(buildWebConsoleUrl('http://127.0.0.1:48731/', 'routing', 'osbt_abc')).toBe(
-      'http://127.0.0.1:48731/routing?ticket=osbt_abc',
+      'http://localhost:48731/routing?ticket=osbt_abc',
     );
     expect(buildWebConsoleUrl('http://127.0.0.1:48731', 'config')).toBe(
-      'http://127.0.0.1:48731/config',
+      'http://localhost:48731/config',
     );
     expect(buildWebConsoleUrl('https://evil.example.com', 'metrics')).toBe(
-      'http://127.0.0.1:48731/metrics',
+      'http://localhost:48731/metrics',
     );
 
     const createdUrls: string[] = [];
     const focusedWindows: number[] = [];
 
-    // 1. Token configured & ticket minted
+    // 1. Token configured & ticket minted (API talks to 127.0.0.1, browser tab opens on localhost)
     const okRes = await openWebConsoleWithTicket({
       settings: { enabled: true, bridgeUrl: 'http://127.0.0.1:49000', token: 'tok-123' },
       view: 'routing',
@@ -343,7 +343,7 @@ describe('Phase 4 Extension Thin Sensor: 1-Click Web Console Launcher & Deep-Lin
     });
     expect(okRes).toMatchObject({
       ok: true,
-      url: 'http://127.0.0.1:49000/routing?ticket=osbt_ticket_1',
+      url: 'http://localhost:49000/routing?ticket=osbt_ticket_1',
       tabId: 10,
       authenticatedWithTicket: true,
     });
@@ -365,7 +365,7 @@ describe('Phase 4 Extension Thin Sensor: 1-Click Web Console Launcher & Deep-Lin
     });
     expect(fallbackOffline).toMatchObject({
       ok: true,
-      url: 'http://127.0.0.1:49000/config',
+      url: 'http://localhost:49000/config',
       authenticatedWithTicket: false,
       fallbackReason: 'offline',
     });
@@ -381,14 +381,14 @@ describe('Phase 4 Extension Thin Sensor: 1-Click Web Console Launcher & Deep-Lin
     });
     expect(noToken).toMatchObject({
       ok: true,
-      url: 'http://127.0.0.1:48731/metrics',
+      url: 'http://localhost:48731/metrics',
       authenticatedWithTicket: false,
       fallbackReason: 'missing_token',
     });
     expect(createdUrls).toEqual([
-      'http://127.0.0.1:49000/routing?ticket=osbt_ticket_1',
-      'http://127.0.0.1:49000/config',
-      'http://127.0.0.1:48731/metrics',
+      'http://localhost:49000/routing?ticket=osbt_ticket_1',
+      'http://localhost:49000/config',
+      'http://localhost:48731/metrics',
     ]);
   });
 });

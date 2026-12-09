@@ -25,12 +25,26 @@ export function normalizeWebConsoleView(raw: unknown): WebConsoleView {
   return 'topology';
 }
 
+export function normalizeConsoleTabBaseUrl(bridgeUrl: string): string {
+  const safeBase = (isLoopbackUrl(bridgeUrl) ? bridgeUrl : DEFAULT_BRIDGE_URL).replace(/\/+$/, '');
+  try {
+    const parsed = new URL(safeBase);
+    if (parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]' || parsed.hostname === '::1') {
+      parsed.hostname = 'localhost';
+      return parsed.toString().replace(/\/+$/, '');
+    }
+  } catch {
+    // Fallback to safeBase if URL parsing fails
+  }
+  return safeBase;
+}
+
 export function buildWebConsoleUrl(
   bridgeUrl: string,
   view: WebConsoleView = 'topology',
   ticket?: string | null,
 ): string {
-  const baseUrl = (isLoopbackUrl(bridgeUrl) ? bridgeUrl : DEFAULT_BRIDGE_URL).replace(/\/+$/, '');
+  const baseUrl = normalizeConsoleTabBaseUrl(bridgeUrl);
   const path = VIEW_PATHS[view] ?? '/';
   if (ticket && ticket.trim().length > 0) {
     return `${baseUrl}${path}?ticket=${encodeURIComponent(ticket.trim())}`;

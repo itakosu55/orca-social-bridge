@@ -49,6 +49,11 @@ class MockEventSource {
 interface MockControlPlaneState {
   authenticated: boolean;
   calls: Array<{ method: string; path: string; body?: unknown }>;
+  passkeySupportedHost?: boolean;
+  rpId?: string | null;
+  passkeyAvailable?: boolean;
+  passkeyCountForHost?: number;
+  suggestedLocalUrl?: string;
 }
 
 function createFetchMock(state: MockControlPlaneState) {
@@ -71,7 +76,22 @@ function createFetchMock(state: MockControlPlaneState) {
         ok: true,
         authenticated: state.authenticated,
         method: state.authenticated ? 'session' : 'none',
+        ...(state.passkeySupportedHost !== undefined
+          ? { passkeySupportedHost: state.passkeySupportedHost }
+          : {}),
+        ...(state.rpId !== undefined ? { rpId: state.rpId } : {}),
+        ...(state.passkeyAvailable !== undefined
+          ? { passkeyAvailable: state.passkeyAvailable }
+          : {}),
+        ...(state.passkeyCountForHost !== undefined
+          ? { passkeyCountForHost: state.passkeyCountForHost }
+          : {}),
+        ...(state.suggestedLocalUrl ? { suggestedLocalUrl: state.suggestedLocalUrl } : {}),
       });
+    }
+
+    if (u.pathname === '/v2/auth/passkeys' && method === 'GET') {
+      return json({ ok: true, passkeys: [] });
     }
 
     if (u.pathname === '/v2/auth/session' && method === 'POST') {
@@ -566,6 +586,22 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
     MockEventSource.instances = [];
     vi.stubGlobal('ResizeObserver', MockResizeObserver);
     vi.stubGlobal('EventSource', MockEventSource);
+    const storageMap = new Map<string, string>();
+    Object.defineProperty(window, 'localStorage', {
+      writable: true,
+      value: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k);
+        },
+        clear: () => {
+          storageMap.clear();
+        },
+      },
+    });
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
       value: vi.fn().mockImplementation((query: string) => ({
@@ -673,6 +709,22 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
   });
 
   it('defaults Topology to Card List View on mobile viewports, opens detail sheet on tap, and navigates via bottom nav', async () => {
+    const storageMap = new Map<string, string>();
+    Object.defineProperty(window, 'localStorage', {
+      writable: true,
+      value: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k);
+        },
+        clear: () => {
+          storageMap.clear();
+        },
+      },
+    });
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
       value: vi.fn().mockImplementation((query: string) => ({
@@ -703,5 +755,70 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
     await waitFor(() => {
       expect(screen.getByTestId('mobile-audit-cards')).toBeInTheDocument();
     });
+  });
+
+  it('renders Passkey Login CTA first with collapsible BRIDGE_TOKEN fallback when passkeyAvailable is true', async () => {
+    const state: MockControlPlaneState = {
+      authenticated: false,
+      calls: [],
+      passkeySupportedHost: true,
+      rpId: 'localhost',
+      passkeyAvailable: true,
+      passkeyCountForHost: 1,
+    };
+    vi.stubGlobal('fetch', createFetchMock(state));
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('passkey-login-btn')).toBeInTheDocument();
+    });
+    expect(screen.queryByLabelText('BRIDGE_TOKEN')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('toggle-token-login-btn'));
+    expect(screen.getByLabelText('BRIDGE_TOKEN')).toBeInTheDocument();
+  });
+
+  it('renders post-login Passkey setup banner on localhost and localhost switch banner on 127.0.0.1', async () => {
+    window.localStorage.clear();
+    const localhostState: MockControlPlaneState = {
+      authenticated: true,
+      calls: [],
+      passkeySupportedHost: true,
+      rpId: 'localhost',
+      passkeyAvailable: false,
+      passkeyCountForHost: 0,
+    };
+    vi.stubGlobal('fetch', createFetchMock(localhostState));
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('passkey-setup-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('banner-create-passkey-btn')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('banner-dismiss-passkey-btn'));
+    expect(screen.queryByTestId('passkey-setup-banner')).not.toBeInTheDocument();
+    cleanup();
+
+    window.localStorage.clear();
+    const ipState: MockControlPlaneState = {
+      authenticated: true,
+      calls: [],
+      passkeySupportedHost: false,
+      rpId: null,
+      passkeyAvailable: false,
+      passkeyCountForHost: 0,
+      suggestedLocalUrl: 'http://localhost:48731',
+    };
+    vi.stubGlobal('fetch', createFetchMock(ipState));
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('passkey-localhost-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('banner-switch-localhost-btn')).toBeInTheDocument();
   });
 });

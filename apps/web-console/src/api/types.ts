@@ -12,8 +12,25 @@ import type {
 export interface AuthStatusResponse {
   ok: boolean;
   authenticated: boolean;
-  method: 'bearer' | 'session' | 'ticket' | 'token' | 'none';
+  method: 'bearer' | 'session' | 'ticket' | 'token' | 'passkey' | 'none';
+  authMethod?: 'token' | 'ticket' | 'passkey';
   expiresAt?: string;
+  passkeySupportedHost?: boolean;
+  rpId?: string | null;
+  passkeyAvailable?: boolean;
+  passkeyCountForHost?: number;
+  suggestedLocalUrl?: string;
+}
+
+export interface PasskeyItem {
+  id: string;
+  label: string;
+  rpId: string;
+  deviceType: 'singleDevice' | 'multiDevice';
+  backedUp: boolean;
+  createdAt: string;
+  lastUsedAt: string | null;
+  isCurrentHost: boolean;
 }
 
 export type ExtensionStage = 'disconnected' | 'no_target_tab' | 'cdp_detached' | 'gateway_ready';

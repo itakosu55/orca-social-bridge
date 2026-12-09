@@ -276,6 +276,7 @@ export interface BridgeServerDeps {
   cleSleep?: (ms: number) => Promise<void>;
   onCleWebhookPayload?: (payload: CleOrcaWebhookPayload) => void;
   secretsFile?: string;
+  authStateFile?: string | null;
   allowedExtensionIds?: string[];
   allowedHosts?: string[];
   allowedOrigins?: string[];
@@ -333,6 +334,7 @@ export interface BridgeV2ControlPlane {
   readonly mcpRegistry: McpClientRegistry;
   readonly topologyInspector: OrcaTopologyInspector;
   readonly security: LocalWebSecurityMiddleware;
+  readonly authLifecycle: AuthLifecycleManager;
   readonly sseHub: SseBroadcastHub;
   readonly ingestUseCase: IngestEnvelopeUseCase;
   readonly flushOutboxUseCase: FlushDueOutboxUseCase;
@@ -978,6 +980,21 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const v2McpServer = new McpHistoryServer(v2McpDataProvider);
   const v2McpRegistry = new McpClientRegistry(v2TelemetryRepo, v2NowMs);
 
+  const resolvedAuthStateFile =
+    deps.authStateFile !== undefined ? deps.authStateFile : (config.authStateFile ?? null);
+
+  const v2AuthLifecycle = new AuthLifecycleManager({
+    config,
+    secretVault: v2SecretVault,
+    sseHub: v2SseHub,
+    authStatePath: resolvedAuthStateFile,
+    cleSync,
+    logger,
+    nowMs: v2NowMs,
+    launchCleReauth: deps.launchCleReauth,
+    launchGoogleOAuthReauth: deps.launchGoogleOAuthReauth,
+  });
+
   let boundPort = config.port;
   const v2Security = new LocalWebSecurityMiddleware({
     bridgeToken: config.bridgeToken,
@@ -986,6 +1003,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     allowedHosts: deps.allowedHosts ?? config.allowedHosts ?? [],
     allowedOrigins: deps.allowedOrigins ?? config.allowedOrigins ?? [],
     nowMs: v2NowMs,
+    sessionPersistence: v2AuthLifecycle,
   });
 
   const v2TopologyInspector = new OrcaTopologyInspector({
@@ -1001,17 +1019,6 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     getMcpClients: () => v2McpRegistry.listClients(),
     nowMs: v2NowMs,
     ...deps.topologyInspectorOptions,
-  });
-
-  const v2AuthLifecycle = new AuthLifecycleManager({
-    config,
-    secretVault: v2SecretVault,
-    sseHub: v2SseHub,
-    cleSync,
-    logger,
-    nowMs: v2NowMs,
-    launchCleReauth: deps.launchCleReauth,
-    launchGoogleOAuthReauth: deps.launchGoogleOAuthReauth,
   });
 
   const v2StaticSpaHandler = new StaticSpaHandler({
@@ -1058,6 +1065,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const pendingV2Ingests = new Set<Promise<unknown>>();
   let v2OutboxTimer: ReturnType<typeof setInterval> | null = null;
   let v2ExtensionStaleTimer: ReturnType<typeof setInterval> | null = null;
+  let v2AuthPruneTimer: ReturnType<typeof setInterval> | null = null;
 
   let webhookDelivered = 0;
   let webhookFailed = 0;
@@ -3072,6 +3080,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     mcpRegistry: v2McpRegistry,
     topologyInspector: v2TopologyInspector,
     security: v2Security,
+    authLifecycle: v2AuthLifecycle,
     sseHub: v2SseHub,
     ingestUseCase: v2IngestUseCase,
     flushOutboxUseCase: v2FlushOutboxUseCase,
@@ -3169,6 +3178,11 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         }
       }, staleCheckInterval);
       v2ExtensionStaleTimer.unref?.();
+      v2AuthLifecycle.pruneExpiredSessions(v2NowMs());
+      v2AuthPruneTimer = setInterval(() => {
+        v2AuthLifecycle.pruneExpiredSessions(v2NowMs());
+      }, 60 * 60 * 1000);
+      v2AuthPruneTimer.unref?.();
       try {
         await new Promise<void>((resolveListen, rejectListen) => {
           server.once('error', rejectListen);
@@ -3230,6 +3244,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           clearInterval(v2ExtensionStaleTimer);
           v2ExtensionStaleTimer = null;
         }
+        if (v2AuthPruneTimer) {
+          clearInterval(v2AuthPruneTimer);
+          v2AuthPruneTimer = null;
+        }
         if (v2CleAdapterImpl instanceof CleV2Adapter) {
           v2CleAdapterImpl.stopEventSubscriptions();
         }
@@ -3258,6 +3276,11 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         clearInterval(v2ExtensionStaleTimer);
         v2ExtensionStaleTimer = null;
       }
+      if (v2AuthPruneTimer) {
+        clearInterval(v2AuthPruneTimer);
+        v2AuthPruneTimer = null;
+      }
+      v2AuthLifecycle.flushAuthState();
       if (v2CleAdapterImpl instanceof CleV2Adapter) {
         v2CleAdapterImpl.stopEventSubscriptions();
       }

@@ -1,7 +1,10 @@
 import * as React from 'react';
+import { startRegistration } from '@simplewebauthn/browser';
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BarChart3,
+  ExternalLink,
+  Fingerprint,
   GitBranch,
   LogOut,
   Moon,
@@ -13,6 +16,7 @@ import {
 } from 'lucide-react';
 import { api } from '@/api/client';
 import { useSseLiveSync, type SseConnectionState } from '@/api/sse';
+import type { AuthStatusResponse } from '@/api/types';
 import { LoginGate } from '@/components/LoginGate';
 import { ConfigAuthScreen } from '@/components/screens/ConfigAuthScreen';
 import { MetricsAuditScreen } from '@/components/screens/MetricsAuditScreen';
@@ -21,7 +25,7 @@ import { TopologyScreen, type ConsoleTabId } from '@/components/screens/Topology
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { ToastProvider } from '@/components/ui/toast';
+import { ToastProvider, useToast } from '@/components/ui/toast';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 
@@ -68,11 +72,36 @@ function SseStatusBadge({ status }: { status: SseConnectionState }) {
   );
 }
 
+function getPasskeyDismissStorageKey(authStatus: AuthStatusResponse | null): string | null {
+  if (!authStatus || authStatus.passkeySupportedHost === undefined) return null;
+  if (authStatus.passkeySupportedHost && authStatus.rpId) {
+    return `orca_passkey_prompt_dismissed_${authStatus.rpId}`;
+  }
+  if (!authStatus.passkeySupportedHost && authStatus.suggestedLocalUrl) {
+    return 'orca_passkey_prompt_dismissed_local_ip';
+  }
+  return null;
+}
+
+function readDismissedFlag(key: string | null): boolean {
+  if (!key || typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function ConsoleAppRoot() {
   const queryClient = useQueryClient();
+  const { pushToast } = useToast();
   const [exchangingTicket, setExchangingTicket] = React.useState(false);
   const [ticketError, setTicketError] = React.useState<string | null>(null);
   const [authenticated, setAuthenticated] = React.useState<boolean | null>(null);
+  const [authStatus, setAuthStatus] = React.useState<AuthStatusResponse | null>(null);
+  const [passkeyCreating, setPasskeyCreating] = React.useState(false);
+  const [localhostHopping, setLocalhostHopping] = React.useState(false);
+  const [bannerDismissed, setBannerDismissed] = React.useState(false);
   const [activeTab, setActiveTab] = React.useState<ConsoleTabId>(resolveInitialTabFromPath);
   const [refreshing, setRefreshing] = React.useState(false);
   const [darkMode, setDarkMode] = React.useState<boolean>(() => {
@@ -83,6 +112,22 @@ export function ConsoleAppRoot() {
   React.useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  const refreshAuthStatus = React.useCallback(async () => {
+    try {
+      const res = await api.getAuthStatus();
+      setAuthStatus(res);
+      setAuthenticated(res.authenticated);
+      return res;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const dismissKey = getPasskeyDismissStorageKey(authStatus);
+  React.useEffect(() => {
+    setBannerDismissed(readDismissedFlag(dismissKey));
+  }, [dismissKey]);
 
   // Bootstrap authentication & handle ?ticket=... one-time ticket exchange
   React.useEffect(() => {
@@ -101,6 +146,17 @@ export function ConsoleAppRoot() {
             setAuthenticated(res.authenticated);
             setTicketError(null);
           }
+          try {
+            const fullStatus = await api.getAuthStatus();
+            if (!cancelled) {
+              setAuthStatus(fullStatus);
+              setAuthenticated(fullStatus.authenticated);
+            }
+          } catch {
+            if (!cancelled) {
+              setAuthStatus(res);
+            }
+          }
         } catch (err) {
           if (!cancelled) {
             setAuthenticated(false);
@@ -109,6 +165,12 @@ export function ConsoleAppRoot() {
                 ? `ワンタイムチケットの検証に失敗しました (${err.message})`
                 : 'ワンタイムチケットの検証に失敗しました',
             );
+            try {
+              const status = await api.getAuthStatus();
+              if (!cancelled) setAuthStatus(status);
+            } catch {
+              // ignore
+            }
           }
         } finally {
           if (!cancelled) setExchangingTicket(false);
@@ -119,10 +181,12 @@ export function ConsoleAppRoot() {
       try {
         const res = await api.getAuthStatus();
         if (!cancelled) {
+          setAuthStatus(res);
           setAuthenticated(res.authenticated);
         }
       } catch {
         if (!cancelled) {
+          setAuthStatus(null);
           setAuthenticated(false);
         }
       }
@@ -160,7 +224,7 @@ export function ConsoleAppRoot() {
   const handleRefreshAll = async () => {
     setRefreshing(true);
     try {
-      await queryClient.invalidateQueries();
+      await Promise.all([queryClient.invalidateQueries(), refreshAuthStatus()]);
     } finally {
       setRefreshing(false);
     }
@@ -172,6 +236,66 @@ export function ConsoleAppRoot() {
     } finally {
       setAuthenticated(false);
       queryClient.clear();
+      await refreshAuthStatus();
+    }
+  };
+
+  const handleDismissPasskeyBanner = () => {
+    if (dismissKey && typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(dismissKey, '1');
+      } catch {
+        // ignore storage failure
+      }
+    }
+    setBannerDismissed(true);
+  };
+
+  const handleCreatePasskeyFromBanner = async () => {
+    setPasskeyCreating(true);
+    try {
+      const { challengeId, options } = await api.getPasskeyRegisterOptions();
+      const attestation = await startRegistration({ optionsJSON: options });
+      const res = await api.verifyPasskeyRegister(challengeId, attestation);
+      await Promise.all([
+        refreshAuthStatus(),
+        queryClient.invalidateQueries({ queryKey: ['passkeys'] }),
+      ]);
+      pushToast({
+        title: `パスキー「${res.passkey.label}」を登録しました`,
+        description: '7日後のセッション期限切れ時も生体認証 1 タップで復帰できます。',
+        tone: 'success',
+      });
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'NotAllowedError' || err.name === 'AbortError')) {
+        pushToast({
+          title: 'パスキーの作成がキャンセルされました',
+          tone: 'info',
+        });
+      } else {
+        pushToast({
+          title: 'パスキーの登録に失敗しました',
+          description: err instanceof Error ? err.message : undefined,
+          tone: 'error',
+        });
+      }
+    } finally {
+      setPasskeyCreating(false);
+    }
+  };
+
+  const handleOpenLocalhostForPasskey = async () => {
+    setLocalhostHopping(true);
+    try {
+      const res = await api.issueLocalhostTicket();
+      window.location.href = res.url;
+    } catch (err) {
+      pushToast({
+        title: 'localhost への切り替えに失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+      setLocalhostHopping(false);
     }
   };
 
@@ -188,15 +312,25 @@ export function ConsoleAppRoot() {
       <LoginGate
         exchangingTicket={exchangingTicket}
         ticketError={ticketError}
+        authStatus={authStatus}
         onAuthenticated={() => {
           setTicketError(null);
           setAuthenticated(true);
+          void refreshAuthStatus();
         }}
       />
     );
   }
 
   const cleInfo = providersQuery.data?.providers.cle;
+  const showPasskeyRegisterBanner =
+    !bannerDismissed &&
+    authStatus?.passkeySupportedHost === true &&
+    (authStatus.passkeyCountForHost ?? 0) === 0;
+  const showLocalhostSwitchBanner =
+    !bannerDismissed &&
+    authStatus?.passkeySupportedHost === false &&
+    Boolean(authStatus?.suggestedLocalUrl);
 
   return (
     <div className="min-h-dvh overflow-x-clip bg-background text-foreground">
@@ -274,6 +408,73 @@ export function ConsoleAppRoot() {
       </header>
 
       <main className="mx-auto max-w-[1440px] px-3 sm:px-4 py-3 sm:py-4 pb-24 md:pb-8 min-w-0">
+        {showPasskeyRegisterBanner && (
+          <div
+            data-testid="passkey-setup-banner"
+            className="mb-3 rounded-lg border border-primary/30 bg-primary/5 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <Fingerprint className="h-4 w-4 text-primary shrink-0 mt-0.5 sm:mt-0" />
+              <p className="text-xs text-foreground leading-relaxed">
+                パスキーを作成すると、7日後のセッション期限切れ時も生体認証 1 タップで安全にログイン復帰できます
+                {authStatus?.rpId ? `（${authStatus.rpId}）` : ''}。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                size="sm"
+                data-testid="banner-create-passkey-btn"
+                disabled={passkeyCreating}
+                onClick={() => void handleCreatePasskeyFromBanner()}
+              >
+                <Fingerprint className="h-3.5 w-3.5" />
+                {passkeyCreating ? '作成中...' : 'パスキーを作成'}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                data-testid="banner-dismiss-passkey-btn"
+                onClick={handleDismissPasskeyBanner}
+              >
+                あとで
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {showLocalhostSwitchBanner && (
+          <div
+            data-testid="passkey-localhost-banner"
+            className="mb-3 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <Fingerprint className="h-4 w-4 text-primary shrink-0 mt-0.5 sm:mt-0" />
+              <p className="text-xs text-foreground leading-relaxed">
+                <code className="font-mono">127.0.0.1</code> ではブラウザ仕様上パスキーを使用できません。
+                <code className="font-mono mx-1">localhost</code> へ切り替えると 7日後の生体認証復帰を設定できます。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                size="sm"
+                data-testid="banner-switch-localhost-btn"
+                disabled={localhostHopping}
+                onClick={() => void handleOpenLocalhostForPasskey()}
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {localhostHopping ? '切り替え中...' : 'localhost で開いてパスキーを設定'}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={handleDismissPasskeyBanner}
+              >
+                あとで
+              </Button>
+            </div>
+          </div>
+        )}
+
         <Tabs value={activeTab} onValueChange={(v) => navigateTab(v as ConsoleTabId)}>
           <TabsList className="hidden md:inline-flex mb-3">
             <TabsTrigger value="topology">1. トポロジ & 接続状況</TabsTrigger>
@@ -289,7 +490,12 @@ export function ConsoleAppRoot() {
             <RoutingScreen />
           </TabsContent>
           <TabsContent value="config" className="mt-0 md:mt-3 min-w-0">
-            <ConfigAuthScreen />
+            <ConfigAuthScreen
+              authStatus={authStatus}
+              onAuthStatusChange={() => {
+                void refreshAuthStatus();
+              }}
+            />
           </TabsContent>
           <TabsContent value="metrics" className="mt-0 md:mt-3 min-w-0">
             <MetricsAuditScreen />

@@ -163,9 +163,9 @@ Design properties:
    - Optimistic concurrency control via `expectedRevision`.
    - Immutable revision snapshots supporting 1-click rollback (`ManageConfigUseCase.rollbackToRevision`).
    - **Safe JSON Export / Import**: Strictly rejects any secret-like keys or values (`whsec_`, `Bearer `, `token`, `password`, `webhook_url`, etc.) so exported configs are safe to version or share.
-3. **Tier 3 — Physical `0600` Secret Vault (`FileSecretVault`)**:
-   - Stores webhook URLs, Standard Webhooks signing secrets (`whsec_...`), `bridge.token`, and OAuth/session credentials in a dedicated JSON file written atomically via temp-file + `chmod 0o600` + `rename`.
-   - Public/UI queries (`listMetadata()`) return only masked previews (`whsec_****abcd`, `updatedAt`, `configured`), never plaintext.
+3. **Tier 3 — Physical `0600` Secret Vault & Auth State (`FileSecretVault` & `data/auth-state.json`)**:
+   - `FileSecretVault` (`secrets.json`) stores webhook URLs, Standard Webhooks signing secrets (`whsec_...`), `bridge.token`, and OAuth/session credentials in a dedicated `0600` JSON file written atomically via temp-file + `chmod 0o600` + `rename`. Public/UI queries (`listMetadata()`) return only masked previews (`whsec_****abcd`, `updatedAt`, `configured`), never plaintext.
+   - `AuthLifecycleManager` persists active 7-day (`604800s`) session SHA-256 hashes (`tokenHash`, never raw session tokens) and WebAuthn passkey public keys in `data/auth-state.json` (`0600` atomic writes, physically isolated from `bridge.sqlite` so read-only `/mcp` queries and Safe JSON Config Export cannot read or tamper with authentication trust anchors).
 
 ### 6.2 SQLite v2 Control-Plane Tables
 
@@ -181,17 +181,24 @@ All v2 tables (`v2_migrations`, `v2_envelopes`, `v2_config_entries`, `v2_config_
 
 All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local Web Security Middleware**:
 - **`Host` Header Allowlist**: By default only `127.0.0.1:<port>`, `localhost:<port>`, and `[::1]:<port>` are accepted; all other hosts return `403 { ok: false, error: "forbidden_host" }` to block DNS rebinding. When `ALLOWED_HOSTS` is configured (e.g. `ALLOWED_HOSTS=my-bridge-host.example.ts.net` for Tailscale Serve HTTPS 443 -> `http://127.0.0.1:48731`), bare entries match `<host>` and `<host>:443` while `<host>:<port>` entries match that explicit port only.
-- **Authentication**: Requests accept either `Authorization: Bearer <BRIDGE_TOKEN>` or an `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` (7-day TTL) session cookie (`osb_session`) issued by `POST /v2/auth/session`. Proxy headers such as `Tailscale-User-Login` are **never** trusted to bypass `BRIDGE_TOKEN` / `?ticket=` authentication.
+- **Authentication & Passkey Recovery**: Requests accept either `Authorization: Bearer <BRIDGE_TOKEN>` or an `HttpOnly; SameSite=Strict; Path=/; Max-Age=604800` (7-day TTL) session cookie (`osb_session`) issued by `POST /v2/auth/session` or `POST /v2/auth/passkey/login/verify`, persisted across daemon restarts via SHA-256 `tokenHash` in `0600` `auth-state.json`. Proxy headers such as `Tailscale-User-Login` are **never** trusted to bypass authentication. WebAuthn `rpId` and `expectedOrigin` are derived dynamically from the validated `Host` header + HTTPS/localhost scheme (`localhost` -> `http://localhost:<port>`, `ALLOWED_HOSTS` + `X-Forwarded-Proto: https` -> `https://<host>`, while IP literals like `127.0.0.1` disable WebAuthn and offer a 1-click `?ticket=` jump to `http://localhost:<port>`).
 - **Reverse-Proxy HTTPS `Secure` Cookie**: When `X-Forwarded-Proto` starts with `https` (or the socket is TLS / `Origin` is `https://` on an allowed host), session `Set-Cookie` headers (and logout cookie clears) include `; Secure`, while plain local `http://127.0.0.1:<port>` omits `; Secure` so local and Tailscale HTTPS sessions coexist seamlessly.
 - **CSRF Protection**: Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) reject `Sec-Fetch-Site: cross-site` with `403`. Cookie-authenticated mutations must provide a matching local `Origin` (`http://127.0.0.1:<port>`, `http://localhost:<port>`, configured `chrome-extension://<id>`), or an HTTPS origin derived from `ALLOWED_HOSTS` (`https://my-bridge-host.example.ts.net`). CORS (`Access-Control-Allow-Origin`) is never relaxed for web origins.
 
 ### 7.1 Auth & Extension Heartbeat
 | Endpoint | Method | Request / Query | Response |
 | --- | --- | --- | --- |
-| `/v2/auth/status`, `/v2/auth/session` | `GET` | Host-checked | `{ ok: true, authenticated: boolean, method: 'bearer' \| 'session' \| 'none', expiresAt? }` |
-| `/v2/auth/session`, `/v2/auth/login`, `/v2/auth/ticket-exchange` | `POST` | `{ token }` or `{ ticket }` | Sets `osb_session` cookie; returns `{ ok: true, authenticated: true, method, expiresAt }` |
+| `/v2/auth/status`, `/v2/auth/session` | `GET` | Host-checked | `{ ok: true, authenticated: boolean, method: 'bearer' \| 'session' \| 'none', authMethod?, expiresAt?, passkeySupportedHost, rpId, passkeyAvailable, passkeyCountForHost, suggestedLocalUrl? }` |
+| `/v2/auth/session`, `/v2/auth/login`, `/v2/auth/ticket-exchange` | `POST` | `{ token }` or `{ ticket }` | Sets `osb_session` cookie; returns `{ ok: true, authenticated: true, method, authMethod, expiresAt }` |
+| `/v2/auth/passkey/login/options` | `POST` | Public, CSRF Origin checked | Single-use 120s `generateAuthenticationOptions` (`challengeId`, `options`) for current `rpId` |
+| `/v2/auth/passkey/login/verify` | `POST` | `{ challengeId, response }` (429 rate-limited) | Verifies assertion (`userVerification: 'required'`), persists updated counter, sets 7-day `osb_session` cookie |
+| `/v2/auth/passkeys` | `GET` | Auth required | Lists registered passkeys across all RP IDs (never returning raw `publicKey`) |
+| `/v2/auth/passkey/register/options` | `POST` | Auth + CSRF Origin required | Single-use 120s `generateRegistrationOptions` (`{ challengeId, options }`) |
+| `/v2/auth/passkey/register/verify` | `POST` | `{ challengeId, response, label? }` | Verifies attestation, persists passkey in `0600` `auth-state.json` |
+| `/v2/auth/passkeys/:id` | `DELETE` | Auth + CSRF Origin required | Revokes and removes passkey from `auth-state.json` |
+| `/v2/auth/localhost-ticket` | `POST` | Auth + CSRF Origin required | Mints 1-click `http://localhost:<port>/?ticket=...` URL for `127.0.0.1` -> `localhost` upgrade |
 | `/v2/auth/ticket` | `POST` | Bearer / Session | Mints a short-lived single-use ticket `{ ok: true, ticket, expiresAt }` for `pnpm ui` |
-| `/v2/auth/logout` | `POST` | Cookie / Origin | Clears `osb_session` cookie; `{ ok: true, authenticated: false }` |
+| `/v2/auth/logout` | `POST` | Cookie / Origin | Clears `osb_session` cookie and removes `tokenHash` from `auth-state.json`; `{ ok: true, authenticated: false }` |
 | `/v2/auth/providers` | `GET` | — | Masked/safe auth provider summary (`bridgeToken`, `google_chat`, `gmail`, `cle` 30-day MFA countdown) |
 | `/v2/auth/cle/launch`, `/v2/pollers/cle/reauth` | `POST` | — | Concurrency-locked (`409` if running) headed CLE MFA browser launcher (`202` + SSE progress) |
 | `/v2/auth/google/:service/reauth` | `POST` | — | Concurrency-locked local PKCE OAuth flow returning `authUrl` (`google_chat` \| `gmail`) |
@@ -252,7 +259,7 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
   - Strict `Content-Security-Policy` (`default-src 'self'; frame-ancestors 'none'`), `X-Frame-Options: DENY`, and `X-Content-Type-Options: nosniff`.
   - Unauthenticated access to the static SPA shell so the Login Gate renders cleanly, while keeping all `/v2/*` control endpoints and `/v2/stream` protected by `osb_session` (`HttpOnly; SameSite=Strict`) or `Authorization: Bearer <BRIDGE_TOKEN>`.
 - **`pnpm ui` & Tailscale Serve Remote Access (`packages/bridge-daemon/src/ui-cli.ts`)**:
-  - `pnpm ui` resolves the local `BRIDGE_TOKEN` (`.env`, `data/secrets.json`, or `data/bridge-token.local`), mints a single-use ticket via `POST /v2/auth/ticket`, prints `http://127.0.0.1:<port>/?ticket=<ticket>`, and opens the browser (unless `--no-open` / `--print-only` is passed).
+  - `pnpm ui` resolves the local `BRIDGE_TOKEN` (`.env`, `data/secrets.json`, or `data/bridge-token.local`), mints a single-use ticket via `POST http://127.0.0.1:<port>/v2/auth/ticket`, prints `http://localhost:<port>/?ticket=<ticket>` (so WebAuthn Passkey registration & recovery work out of the box), and opens the browser (unless `--no-open` / `--print-only` is passed).
   - `pnpm ui -- --tailscale` (or `pnpm ui:tailscale` / `--remote` / `--host <hostname[:port]>`) mints the one-time ticket locally and prints `https://my-bridge-host.example.ts.net/?ticket=<ticket>` (defaulting to print-only unless `--open` is passed), allowing remote devices on the Tailnet to access the Console via `tailscale serve --bg http://127.0.0.1:48731` while `bridge-daemon` stays bound strictly to `127.0.0.1`.
   - SSE `/v2/stream` emits `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` to prevent proxy buffering.
 - On startup, the SPA exchanges `?ticket=...` via `POST /v2/auth/session` (setting the `HttpOnly; SameSite=Strict` cookie) and immediately strips `?ticket=...` from the browser URL via `window.history.replaceState`.
@@ -295,5 +302,5 @@ Once authenticated, `apps/web-console` opens `EventSource('/v2/stream', { withCr
 - `LocalWebSecurityMiddleware` and `V2HttpRouter` accept `chrome-extension://*` origins on Bearer/`x-bridge-token`-authenticated `/v1/extension/heartbeat`, `/v2/extension/heartbeat`, and `/v2/auth/ticket` requests (including `OPTIONS` preflight with exact `Origin` reflection, never wildcard `*`).
 - **1-Click Web Console Launcher** (`apps/browser-extension/src/shared/console-launcher.ts`):
   - Extension `sidepanel`, `options`, and `coverage` pages expose a **"管理コンソールで一元管理を開く"** launcher and deep-link shortcuts (`topology` `/`, `routing` `/routing`, `config` `/config`, `metrics` `/metrics`).
-  - When `BRIDGE_TOKEN` is configured, `OPEN_WEB_CONSOLE` calls `POST <daemonUrl>/v2/auth/ticket` and opens `<daemonUrl>/<view>?ticket=<ticket>` for zero-prompt `HttpOnly; SameSite=Strict` cookie login; when offline or unconfigured, it falls back cleanly to `<daemonUrl>/<view>`.
+  - When `BRIDGE_TOKEN` is configured, `OPEN_WEB_CONSOLE` calls `POST <daemonUrl>/v2/auth/ticket` (keeping background API calls on `http://127.0.0.1:<port>`) and normalizes the opened browser tab URL onto `http://localhost:<port>/<view>?ticket=<ticket>` for zero-prompt `HttpOnly; SameSite=Strict` cookie login on the WebAuthn-capable `localhost` origin; when offline or unconfigured, it falls back cleanly to `http://localhost:<port>/<view>`.
 - Legacy `filters.local.json` editing in `options.html` is collapsed under a deprecated compatibility toggle (`#legacy-filters-details`) with direct guidance to the Web Management Console.

@@ -211,6 +211,8 @@ export interface BridgeDaemonConfig {
   cle?: CleIntegrationConfig;
   /** v2 Physical 0600 Secret Vault file path (null => ephemeral temp file for in-memory tests) */
   secretsFile?: string | null;
+  /** v2 Physical 0600 Auth State file path (sessions & passkeys; null => in-memory only) */
+  authStateFile?: string | null;
   /** v2 Resolved .env file path if present (null when nonexistent or suppressed in tests) */
   envFilePath?: string | null;
   /** v2 Allowed Extension IDs for local CSRF origin validation */
@@ -869,6 +871,12 @@ export function loadBridgeConfig(
     : resolvedDbFile && resolvedDbFile !== ':memory:'
       ? resolve(dirname(resolvedDbFile), 'secrets.json')
       : null;
+  const authStateFileRaw = (merged.AUTH_STATE_FILE ?? '').trim();
+  const authStateFile = authStateFileRaw
+    ? resolve(cwd, authStateFileRaw)
+    : resolvedDbFile && resolvedDbFile !== ':memory:'
+      ? resolve(dirname(resolvedDbFile), 'auth-state.json')
+      : null;
   const allowedExtensionIds = parseCsvList(merged.ALLOWED_EXTENSION_IDS);
   const allowedHosts = parseCsvList(merged.ALLOWED_HOSTS);
   const allowedOrigins = parseCsvList(merged.ALLOWED_ORIGINS);
@@ -1003,6 +1011,7 @@ export function loadBridgeConfig(
       baseUrl: cleBaseUrl,
     },
     secretsFile,
+    authStateFile,
     envFilePath: resolvedEnvFilePath,
     allowedExtensionIds,
     allowedHosts,

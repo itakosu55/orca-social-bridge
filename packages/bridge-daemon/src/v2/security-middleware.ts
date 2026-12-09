@@ -9,6 +9,10 @@ function sha256(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
 }
 
+export function hashSessionToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
 export function timingSafeCompareStrings(a: string, b: string): boolean {
   return timingSafeEqual(sha256(a), sha256(b));
 }
@@ -313,11 +317,36 @@ export function isAllowedExplicitOrigin(
   return false;
 }
 
+export type SessionAuthMethod = 'token' | 'ticket' | 'passkey';
+
+export interface PersistedSessionRecord {
+  tokenHash: string;
+  createdAt: string;
+  expiresAt: string;
+  lastSeenAt: string;
+  authMethod: SessionAuthMethod;
+}
+
+export interface SessionPersistencePort {
+  saveSession(record: PersistedSessionRecord): void;
+  verifyAndTouchSession(tokenHash: string, nowMs: number): PersistedSessionRecord | null;
+  deleteSession(tokenHash: string): boolean;
+  pruneExpiredSessions(nowMs: number): number;
+}
+
+export interface WebAuthnHostContext {
+  passkeySupportedHost: boolean;
+  rpId: string | null;
+  expectedOrigin: string | null;
+  suggestedLocalUrl?: string;
+}
+
 interface SessionEntry {
-  sessionId: string;
-  method: 'token' | 'ticket';
+  tokenHash: string;
+  authMethod: SessionAuthMethod;
   createdAtMs: number;
   expiresAtMs: number;
+  lastSeenAtMs: number;
 }
 
 interface TicketEntry {
@@ -334,11 +363,18 @@ export interface LocalWebSecurityOptions {
   sessionTtlMs?: number;
   ticketTtlMs?: number;
   nowMs?: () => number;
+  sessionPersistence?: SessionPersistencePort;
 }
 
 export type AuthIdentity =
   | { authenticated: true; method: 'bearer' }
-  | { authenticated: true; method: 'session'; sessionId: string; expiresAt: string }
+  | {
+      authenticated: true;
+      method: 'session';
+      authMethod: SessionAuthMethod;
+      sessionId: string;
+      expiresAt: string;
+    }
   | { authenticated: false; method: 'none'; invalidBearer?: boolean };
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -362,6 +398,10 @@ export class LocalWebSecurityMiddleware {
     this.nowMsFn = options.nowMs ?? (() => Date.now());
   }
 
+  getBoundPort(): number {
+    return this.options.getPort();
+  }
+
   validateHost(req: IncomingMessage): boolean {
     const port = this.options.getPort();
     return isAllowedHostHeader(
@@ -369,6 +409,56 @@ export class LocalWebSecurityMiddleware {
       port > 0 ? port : undefined,
       this.options.allowedHosts ?? [],
     );
+  }
+
+  /**
+   * Resolves WebAuthn Relying Party ID & expected Origin from the validated Host header + protocol.
+   * IP literals (`127.0.0.1`, `[::1]`) and non-HTTPS remote hosts cannot host WebAuthn passkeys.
+   */
+  resolveWebAuthnHostContext(req: IncomingMessage): WebAuthnHostContext {
+    const parsed = parseHostHeader(req.headers.host);
+    if (!parsed) {
+      return { passkeySupportedHost: false, rpId: null, expectedOrigin: null };
+    }
+
+    const boundPort = this.options.getPort();
+    const effectivePort = parsed.port ?? (boundPort > 0 ? boundPort : undefined);
+
+    if (parsed.hostname === 'localhost') {
+      const originPortSuffix =
+        effectivePort !== undefined && effectivePort !== 80 ? `:${effectivePort}` : '';
+      return {
+        passkeySupportedHost: true,
+        rpId: 'localhost',
+        expectedOrigin: `http://localhost${originPortSuffix}`,
+      };
+    }
+
+    if (parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]') {
+      const originPortSuffix =
+        effectivePort !== undefined && effectivePort !== 80 ? `:${effectivePort}` : '';
+      return {
+        passkeySupportedHost: false,
+        rpId: null,
+        expectedOrigin: null,
+        suggestedLocalUrl: `http://localhost${originPortSuffix}`,
+      };
+    }
+
+    if (
+      isAllowedExternalHostHeader(req.headers.host, this.options.allowedHosts ?? []) &&
+      this.isHttpsRequest(req)
+    ) {
+      const originPortSuffix =
+        parsed.port !== undefined && parsed.port !== 443 ? `:${parsed.port}` : '';
+      return {
+        passkeySupportedHost: true,
+        rpId: parsed.hostname,
+        expectedOrigin: `https://${parsed.hostname}${originPortSuffix}`,
+      };
+    }
+
+    return { passkeySupportedHost: false, rpId: null, expectedOrigin: null };
   }
 
   isHttpsRequest(req: IncomingMessage): boolean {
@@ -444,17 +534,33 @@ export class LocalWebSecurityMiddleware {
     const cookies = parseCookieHeader(req.headers.cookie);
     const rawSessionId = cookies.get(SESSION_COOKIE_NAME);
     if (rawSessionId) {
-      const entry = this.sessions.get(rawSessionId);
-      if (entry && entry.expiresAtMs > now) {
-        return {
-          authenticated: true,
-          method: 'session',
-          sessionId: entry.sessionId,
-          expiresAt: new Date(entry.expiresAtMs).toISOString(),
-        };
-      }
-      if (entry) {
-        this.sessions.delete(rawSessionId);
+      const tokenHash = hashSessionToken(rawSessionId);
+      if (this.options.sessionPersistence) {
+        const persisted = this.options.sessionPersistence.verifyAndTouchSession(tokenHash, now);
+        if (persisted) {
+          return {
+            authenticated: true,
+            method: 'session',
+            authMethod: persisted.authMethod,
+            sessionId: persisted.tokenHash,
+            expiresAt: persisted.expiresAt,
+          };
+        }
+      } else {
+        const entry = this.sessions.get(tokenHash);
+        if (entry && entry.expiresAtMs > now) {
+          entry.lastSeenAtMs = now;
+          return {
+            authenticated: true,
+            method: 'session',
+            authMethod: entry.authMethod,
+            sessionId: entry.tokenHash,
+            expiresAt: new Date(entry.expiresAtMs).toISOString(),
+          };
+        }
+        if (entry) {
+          this.sessions.delete(tokenHash);
+        }
       }
     }
 
@@ -566,13 +672,74 @@ export class LocalWebSecurityMiddleware {
     return { ok: false, status: 401, error: 'unauthorized' };
   }
 
+  issueSessionForMethod(
+    authMethod: SessionAuthMethod,
+    opts?: { secure?: boolean },
+  ): {
+    ok: true;
+    sessionId: string;
+    tokenHash: string;
+    method: SessionAuthMethod;
+    expiresAt: string;
+    cookieHeader: string;
+  } {
+    const now = this.nowMsFn();
+    this.pruneExpired(now);
+
+    const sessionId = randomBytes(32).toString('base64url');
+    const tokenHash = hashSessionToken(sessionId);
+    const expiresAtMs = now + this.sessionTtlMs;
+    const createdAtIso = new Date(now).toISOString();
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+
+    if (this.options.sessionPersistence) {
+      this.options.sessionPersistence.saveSession({
+        tokenHash,
+        createdAt: createdAtIso,
+        expiresAt: expiresAtIso,
+        lastSeenAt: createdAtIso,
+        authMethod,
+      });
+    } else {
+      this.sessions.set(tokenHash, {
+        tokenHash,
+        authMethod,
+        createdAtMs: now,
+        expiresAtMs,
+        lastSeenAtMs: now,
+      });
+    }
+
+    const maxAgeSec = Math.floor(this.sessionTtlMs / 1000);
+    const secureAttr = opts?.secure ? '; Secure' : '';
+    const cookieHeader = `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`;
+
+    return {
+      ok: true,
+      sessionId,
+      tokenHash,
+      method: authMethod,
+      expiresAt: expiresAtIso,
+      cookieHeader,
+    };
+  }
+
   createSessionFromCredentials(
     body: {
       token?: unknown;
       ticket?: unknown;
     },
     opts?: { secure?: boolean },
-  ): { ok: true; sessionId: string; method: 'token' | 'ticket'; expiresAt: string; cookieHeader: string } | { ok: false } {
+  ):
+    | {
+        ok: true;
+        sessionId: string;
+        tokenHash: string;
+        method: SessionAuthMethod;
+        expiresAt: string;
+        cookieHeader: string;
+      }
+    | { ok: false } {
     const now = this.nowMsFn();
     this.pruneExpired(now);
 
@@ -597,33 +764,16 @@ export class LocalWebSecurityMiddleware {
       return { ok: false };
     }
 
-    const sessionId = randomBytes(32).toString('base64url');
-    const expiresAtMs = now + this.sessionTtlMs;
-    this.sessions.set(sessionId, {
-      sessionId,
-      method: authMethod,
-      createdAtMs: now,
-      expiresAtMs,
-    });
-
-    const maxAgeSec = Math.floor(this.sessionTtlMs / 1000);
-    const secureAttr = opts?.secure ? '; Secure' : '';
-    const cookieHeader = `${SESSION_COOKIE_NAME}=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`;
-
-    return {
-      ok: true,
-      sessionId,
-      method: authMethod,
-      expiresAt: new Date(expiresAtMs).toISOString(),
-      cookieHeader,
-    };
+    return this.issueSessionForMethod(authMethod, opts);
   }
 
   logout(req: IncomingMessage, res: ServerResponse): void {
     const cookies = parseCookieHeader(req.headers.cookie);
     const sessionId = cookies.get(SESSION_COOKIE_NAME);
     if (sessionId) {
-      this.sessions.delete(sessionId);
+      const tokenHash = hashSessionToken(sessionId);
+      this.sessions.delete(tokenHash);
+      this.options.sessionPersistence?.deleteSession(tokenHash);
     }
     const secureAttr = this.isHttpsRequest(req) ? '; Secure' : '';
     res.setHeader(
@@ -638,6 +788,7 @@ export class LocalWebSecurityMiddleware {
         this.sessions.delete(k);
       }
     }
+    this.options.sessionPersistence?.pruneExpiredSessions(now);
     for (const [k, t] of this.tickets.entries()) {
       if (t.expiresAtMs <= now) {
         this.tickets.delete(k);
