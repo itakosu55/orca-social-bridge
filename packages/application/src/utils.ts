@@ -1,3 +1,4 @@
+import { DEFAULT_DEBOUNCE_TIMING, type DebounceTimingConfig } from '@orca-social-bridge/domain';
 import type { ClockPort, DomainEvent, DomainEventBusPort, IdGeneratorPort } from './ports.js';
 
 export const systemClockPort: ClockPort = {
@@ -15,7 +16,64 @@ export function sanitizeErrorMessage(err: unknown): string {
   return raw
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
     .replace(/\bwhsec_[A-Za-z0-9+/=_-]{4,}/g, 'whsec_[REDACTED]')
+    .replace(/\borcawh_[A-Za-z0-9._-]{4,}/g, 'orcawh_[REDACTED]')
     .slice(0, 500);
+}
+
+/**
+ * Formats a webhook URL for diagnostics without exposing query params,
+ * embedded credentials, or secret token path segments.
+ */
+export function describeSafeWebhookTarget(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    const segments = parsed.pathname.split('/').filter((s) => s.length > 0);
+    if (segments.length === 0) {
+      return `${parsed.protocol}//${parsed.host}`;
+    }
+    if (segments[0] === 'hooks' && segments.length >= 2 && /^wh_[A-Za-z0-9_-]+$/.test(segments[1]!)) {
+      const hookId = segments[1]!;
+      return segments.length > 2
+        ? `${parsed.protocol}//${parsed.host}/hooks/${hookId}/[REDACTED]`
+        : `${parsed.protocol}//${parsed.host}/hooks/${hookId}`;
+    }
+    return `${parsed.protocol}//${parsed.host}/[REDACTED]`;
+  } catch {
+    return '[invalid-url]';
+  }
+}
+
+/**
+ * Resolves effective debounce timing by applying rule overrides on top of
+ * daemon defaults and falling back to domain defaults.
+ */
+export function resolveEffectiveDebounceTiming(
+  overrides: {
+    slidingWindowMs?: number;
+    maxWaitMs?: number;
+    startupGraceMs?: number;
+    deliverHandled?: boolean;
+  },
+  defaultTiming?: Partial<DebounceTimingConfig>,
+): DebounceTimingConfig {
+  return {
+    slidingWindowMs:
+      overrides.slidingWindowMs ??
+      defaultTiming?.slidingWindowMs ??
+      DEFAULT_DEBOUNCE_TIMING.slidingWindowMs,
+    maxWaitMs:
+      overrides.maxWaitMs ??
+      defaultTiming?.maxWaitMs ??
+      DEFAULT_DEBOUNCE_TIMING.maxWaitMs,
+    startupGraceMs:
+      overrides.startupGraceMs ??
+      defaultTiming?.startupGraceMs ??
+      DEFAULT_DEBOUNCE_TIMING.startupGraceMs,
+    deliverHandled:
+      overrides.deliverHandled ??
+      defaultTiming?.deliverHandled ??
+      DEFAULT_DEBOUNCE_TIMING.deliverHandled,
+  };
 }
 
 export interface InMemoryDomainEventBusOptions {

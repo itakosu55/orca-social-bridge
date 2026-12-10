@@ -877,6 +877,24 @@ export function MetricsAuditScreen() {
                   {selectedEvent.source} → {selectedEvent.targetBotId ?? '—'}
                 </span>
               </div>
+              {selectedEvent.conversationKey && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-muted-foreground">Conversation</span>
+                  <span className="font-mono break-all text-right">{selectedEvent.conversationKey}</span>
+                </div>
+              )}
+              {typeof selectedEvent.detail.webhookRef === 'string' && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-muted-foreground">Webhook Ref</span>
+                  <span className="font-mono">{selectedEvent.detail.webhookRef}</span>
+                </div>
+              )}
+              {typeof selectedEvent.detail.webhookTarget === 'string' && (
+                <div className="flex justify-between gap-2">
+                  <span className="text-muted-foreground">Webhook Target</span>
+                  <span className="font-mono break-all text-right">{selectedEvent.detail.webhookTarget}</span>
+                </div>
+              )}
               {selectedEvent.batchId && (
                 <div className="flex justify-between gap-2">
                   <span className="text-muted-foreground">Batch ID</span>

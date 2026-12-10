@@ -9,6 +9,7 @@ import {
   type RoutingAction,
   type RoutingRule,
   type RoutingTable,
+  type RuleNode,
   type RuleTraceNode,
 } from '@orca-social-bridge/domain';
 import {
@@ -76,6 +77,76 @@ const DEFAULT_SAMPLE_ENVELOPE: CanonicalEnvelope = {
   },
 };
 
+function hasCommaSeparatedStringLeaf(node: RuleNode): boolean {
+  if (node.op === 'all' || node.op === 'any') {
+    return node.rules.some(hasCommaSeparatedStringLeaf);
+  }
+  if (node.op === 'not') {
+    return hasCommaSeparatedStringLeaf(node.rule);
+  }
+  if (
+    (node.op === 'eq' || node.op === 'neq' || node.op === 'in' || node.op === 'not_in') &&
+    typeof node.value === 'string' &&
+    node.value.includes(',')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeCommaSeparatedLeaves(node: RuleNode): RuleNode {
+  if (node.op === 'all' || node.op === 'any') {
+    return { op: node.op, rules: node.rules.map(normalizeCommaSeparatedLeaves) };
+  }
+  if (node.op === 'not') {
+    return { op: 'not', rule: normalizeCommaSeparatedLeaves(node.rule) };
+  }
+  if (
+    (node.op === 'eq' || node.op === 'neq' || node.op === 'in' || node.op === 'not_in') &&
+    typeof node.value === 'string' &&
+    node.value.includes(',')
+  ) {
+    const items = node.value
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (items.length > 1) {
+      const nextOp = node.op === 'neq' || node.op === 'not_in' ? 'not_in' : 'in';
+      return { ...node, op: nextOp, value: items };
+    }
+  }
+  return node;
+}
+
+function extractRuleSourceFilter(node: RuleNode): string | null {
+  if (node.op === 'all') {
+    for (const child of node.rules) {
+      if (child.op === 'eq' && child.field === 'source' && typeof child.value === 'string') {
+        return child.value;
+      }
+    }
+  } else if (node.op === 'eq' && node.field === 'source' && typeof node.value === 'string') {
+    return node.value;
+  }
+  return null;
+}
+
+function hasNarrowingPredicate(node: RuleNode): boolean {
+  if (node.op === 'all' || node.op === 'any') {
+    return node.rules.some(hasNarrowingPredicate);
+  }
+  if (node.op === 'not') {
+    return hasNarrowingPredicate(node.rule);
+  }
+  return (
+    node.field.startsWith('containers.') ||
+    node.field.startsWith('sender.') ||
+    node.field.startsWith('traits.') ||
+    node.field === 'tags' ||
+    node.field === 'scope'
+  );
+}
+
 function TraceTree({ node, depth = 0 }: { node: RuleTraceNode; depth?: number }) {
   return (
     <div className={cn('text-xs space-y-1', depth > 0 && 'pl-3 border-l border-border')}>
@@ -135,12 +206,14 @@ export function RoutingScreen() {
   const [rawJsonText, setRawJsonText] = React.useState('');
   const [rawJsonError, setRawJsonError] = React.useState<string | null>(null);
   const [dirty, setDirty] = React.useState(false);
+  const [draftBaseRevision, setDraftBaseRevision] = React.useState<number | undefined>(undefined);
 
   React.useEffect(() => {
-    if (rulesQuery.data && !dirty) {
+    if (rulesQuery.data?.routingTable && !dirty) {
       setDraftTable(structuredClone(rulesQuery.data.routingTable));
       setRawJsonText(JSON.stringify(rulesQuery.data.routingTable, null, 2));
       setRawJsonError(null);
+      setDraftBaseRevision(rulesQuery.data.revisionId);
     }
   }, [rulesQuery.data, dirty]);
 
@@ -158,12 +231,24 @@ export function RoutingScreen() {
     mutationFn: (table: RoutingTable) =>
       api.saveRoutingRules({
         routingTable: table,
-        expectedRevision: rulesQuery.data?.revisionId,
+        expectedRevision: draftBaseRevision ?? rulesQuery.data?.revisionId,
         summary: `Updated routing table (${table.rules.length} rules)`,
       }),
-    onSuccess: (res) => {
+    onSuccess: (res, submittedTable) => {
       setDirty(false);
-      queryClient.setQueryData(['routing-rules'], res);
+      if (typeof res?.revisionId === 'number') {
+        setDraftBaseRevision(res.revisionId);
+      }
+      if (res?.routingTable) {
+        queryClient.setQueryData(['routing-rules'], res);
+      } else {
+        queryClient.setQueryData(['routing-rules'], {
+          ok: true,
+          revisionId: res?.revisionId ?? draftBaseRevision ?? 0,
+          routingTable: submittedTable,
+        });
+        void queryClient.invalidateQueries({ queryKey: ['routing-rules'] });
+      }
       void queryClient.invalidateQueries({ queryKey: ['topology'] });
       void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
       void queryClient.invalidateQueries({ queryKey: ['config-revisions'] });
@@ -275,6 +360,11 @@ export function RoutingScreen() {
   const manifests = manifestsQuery.data?.manifests ?? [];
   const observed = manifestsQuery.data?.observedEntities;
   const webhooks = webhooksQuery.data?.webhooks ?? [];
+  const configuredWebhookRefs = React.useMemo(
+    () => new Set(webhooks.filter((w) => w.urlConfigured).map((w) => w.webhookRef)),
+    [webhooks],
+  );
+  const webhookRefDatalistId = React.useId();
 
   const optInBotSet = React.useMemo(() => {
     const topoIds = topologyQuery.data?.webhookOptIn?.optInBotIds;
@@ -322,12 +412,51 @@ export function RoutingScreen() {
     [optedInBotsList, otherAvailableBots],
   );
 
-  // Merge bots discovered from Orca Inspector + Vault webhooks + opt-in + rules
+  // Merge bots discovered from Orca Inspector + Vault webhooks + opt-in + rules (keyed by webhookRef so multi-ref bots don't collide)
   const mergedWebhooks = React.useMemo(() => {
     const map = new Map<string, MaskedWebhookItem>();
-    for (const w of webhooks) map.set(w.botId, w);
+    const existingBots = new Set<string>();
+    for (const w of webhooks) {
+      map.set(w.webhookRef, w);
+      existingBots.add(w.botId);
+    }
+    const ensureRuleRef = (targetBotId: string, rawRef: string) => {
+      const ref = rawRef.trim();
+      const botId = targetBotId.trim();
+      if (!ref || !botId) return;
+      const existing = map.get(ref);
+      if (existing) {
+        const refs = new Set(existing.referencedByBots ?? []);
+        refs.add(botId);
+        map.set(ref, { ...existing, referencedByBots: [...refs].sort() });
+        existingBots.add(existing.botId);
+        return;
+      }
+      existingBots.add(botId);
+      map.set(ref, {
+        botId,
+        webhookRef: ref,
+        optedIn: optInBotSet.has(botId),
+        urlConfigured: false,
+        maskedUrl: null,
+        secretConfigured: false,
+        maskedSecret: null,
+        updatedAt: null,
+        lastTestResult: null,
+        referencedByBots: [botId],
+      });
+    };
+    for (const r of draftTable.rules) {
+      if (r.enabled && r.action.type === 'deliver') {
+        ensureRuleRef(r.action.targetBotId, r.action.webhookRef);
+      }
+    }
+    if (draftTable.defaultAction.type === 'deliver') {
+      ensureRuleRef(draftTable.defaultAction.targetBotId, draftTable.defaultAction.webhookRef);
+    }
     const ensureBot = (botId: string) => {
-      if (!map.has(botId)) {
+      if (!existingBots.has(botId) && !map.has(botId)) {
+        existingBots.add(botId);
         map.set(botId, {
           botId,
           webhookRef: botId,
@@ -345,9 +474,17 @@ export function RoutingScreen() {
     for (const id of optInBotSet) ensureBot(id);
     for (const id of ruleTargetBotSet) ensureBot(id);
 
-    return [...map.values()]
-      .sort((a, b) => a.botId.localeCompare(b.botId))
-      .map((w) => {
+    const sorted = [...map.values()].sort(
+      (a, b) => a.botId.localeCompare(b.botId) || a.webhookRef.localeCompare(b.webhookRef),
+    );
+    const primaryRefByBot = new Map<string, string>();
+    for (const w of sorted) {
+      if (!primaryRefByBot.has(w.botId) || w.webhookRef === w.botId) {
+        primaryRefByBot.set(w.botId, w.webhookRef);
+      }
+    }
+
+    return sorted.map((w) => {
         const optedIn = optInBotSet.has(w.botId);
         const orcaBot = topologyQuery.data?.orca.bots.find((b) => b.name === w.botId);
         const orcaWebhookDetected =
@@ -366,9 +503,10 @@ export function RoutingScreen() {
           ruleReferenced,
           vaultConfigured,
           excluded,
+          isPrimaryForBot: primaryRefByBot.get(w.botId) === w.webhookRef,
         };
       });
-  }, [webhooks, topologyQuery.data, optInBotSet, ruleTargetBotSet]);
+  }, [webhooks, topologyQuery.data, optInBotSet, ruleTargetBotSet, draftTable]);
 
   const primaryBotWebhooks = React.useMemo(
     () => mergedWebhooks.filter((w) => !w.excluded),
@@ -468,7 +606,30 @@ export function RoutingScreen() {
                   ルールがまだありません。「ルール追加」からスマートルーティング規則を作成してください。
                 </div>
               ) : (
-                draftTable.rules.map((rule, idx) => (
+                (() => {
+                  const orderedEnabledRules = [...draftTable.rules]
+                    .filter((r) => r.enabled)
+                    .sort((a, b) => b.priority - a.priority);
+                  return draftTable.rules.map((rule, idx) => {
+                    const ruleSource = extractRuleSourceFilter(rule.when);
+                    const ruleHasNarrowing = hasNarrowingPredicate(rule.when);
+                    const shadowedBy =
+                      rule.enabled && ruleSource && ruleHasNarrowing
+                        ? orderedEnabledRules.find(
+                            (other) =>
+                              other.id !== rule.id &&
+                              other.priority >= rule.priority &&
+                              extractRuleSourceFilter(other.when) === ruleSource &&
+                              !hasNarrowingPredicate(other.when),
+                          )
+                        : undefined;
+                    const hasCommaBug = hasCommaSeparatedStringLeaf(rule.when);
+                    const missingWebhookRef =
+                      rule.enabled &&
+                      rule.action.type === 'deliver' &&
+                      !configuredWebhookRefs.has(rule.action.webhookRef);
+
+                    return (
                   <div key={rule.id} className="rounded-lg border border-border bg-background/60 p-3 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
@@ -641,6 +802,59 @@ export function RoutingScreen() {
                           </NativeSelect>
 
                           <label className="inline-flex items-center gap-1.5 text-xs sm:text-[11px] text-muted-foreground">
+                            <span>Webhook Ref:</span>
+                            <Input
+                              aria-label="Webhook Ref"
+                              list={webhookRefDatalistId}
+                              className="w-full sm:w-36 h-10 md:h-7 text-base md:text-[11px] font-mono"
+                              value={rule.action.webhookRef}
+                              onChange={(e) => {
+                                const ref = e.target.value;
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  rules: prev.rules.map((r, i) =>
+                                    i === idx && r.action.type === 'deliver'
+                                      ? {
+                                          ...r,
+                                          action: {
+                                            ...r.action,
+                                            webhookRef: ref,
+                                          },
+                                        }
+                                      : r,
+                                  ),
+                                }));
+                              }}
+                            />
+                          </label>
+
+                          {rule.action.webhookRef !== rule.action.targetBotId &&
+                            configuredWebhookRefs.has(rule.action.targetBotId) && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => {
+                                  const botId =
+                                    rule.action.type === 'deliver' ? rule.action.targetBotId : '';
+                                  if (!botId) return;
+                                  updateDraft((prev) => ({
+                                    ...prev,
+                                    rules: prev.rules.map((r, i) =>
+                                      i === idx && r.action.type === 'deliver'
+                                        ? {
+                                            ...r,
+                                            action: { ...r.action, webhookRef: botId },
+                                          }
+                                        : r,
+                                    ),
+                                  }));
+                                }}
+                              >
+                                Target Bot に合わせる
+                              </Button>
+                            )}
+
+                          <label className="inline-flex items-center gap-1.5 text-xs sm:text-[11px] text-muted-foreground">
                             <span>Debounce(m):</span>
                             <Input
                               type="number"
@@ -698,34 +912,82 @@ export function RoutingScreen() {
                         </>
                       )}
                     </div>
-                    {rule.enabled && rule.action.type === 'deliver' && !optInBotSet.has(rule.action.targetBotId) && (
-                      <div
-                        data-testid={`rule-unopted-warning-${rule.id}`}
-                        className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <span className="flex items-center gap-1.5">
-                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                          宛先 Bot「{rule.action.targetBotId}」は Webhook 未オプトイン（対象外）のため、このままでは配送されません。
-                        </span>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            optInBotMutation.mutate({
-                              botId: rule.action.type === 'deliver' ? rule.action.targetBotId : '',
-                              optedIn: true,
-                            })
-                          }
-                          disabled={optInBotMutation.isPending}
-                        >
-                          オプトイン ON にする
-                        </Button>
+                    {((rule.enabled && rule.action.type === 'deliver' && !optInBotSet.has(rule.action.targetBotId)) ||
+                      missingWebhookRef ||
+                      hasCommaBug ||
+                      shadowedBy) && (
+                      <div className="space-y-1.5 text-[11px]">
+                        {rule.enabled && rule.action.type === 'deliver' && !optInBotSet.has(rule.action.targetBotId) && (
+                          <div
+                            data-testid={`rule-unopted-warning-${rule.id}`}
+                            className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-700 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              宛先 Bot「{rule.action.targetBotId}」は Webhook 未オプトイン（対象外）のため、このままでは配送されません。
+                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                optInBotMutation.mutate({
+                                  botId: rule.action.type === 'deliver' ? rule.action.targetBotId : '',
+                                  optedIn: true,
+                                })
+                              }
+                              disabled={optInBotMutation.isPending}
+                            >
+                              オプトイン ON にする
+                            </Button>
+                          </div>
+                        )}
+                        {missingWebhookRef && rule.action.type === 'deliver' && (
+                          <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              Webhook Ref <code className="font-mono">{rule.action.webhookRef}</code> が Vault に未設定のため配信に失敗します。下の Webhook Manager で設定するか Webhook Ref を変更してください。
+                            </span>
+                          </div>
+                        )}
+                        {hasCommaBug && (
+                          <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              条件値にカンマ区切り文字列が含まれています（単一文字列扱いとなり一致しない可能性があります）。
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                updateDraft((prev) => ({
+                                  ...prev,
+                                  rules: prev.rules.map((r, i) =>
+                                    i === idx ? { ...r, when: normalizeCommaSeparatedLeaves(r.when) } : r,
+                                  ),
+                                }));
+                              }}
+                            >
+                              配列 (in) に変換
+                            </Button>
+                          </div>
+                        )}
+                        {shadowedBy && (
+                          <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300">
+                            優先度の高いルール「{shadowedBy.name} (P{shadowedBy.priority})」が先に一致するため、このルールに到達しない可能性があります。上へ移動してください。
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                ))
+                    );
+                  });
+                })()
               )}
+
+              <datalist id={webhookRefDatalistId}>
+                {mergedWebhooks.map((w) => (
+                  <option key={w.webhookRef} value={w.webhookRef} />
+                ))}
+              </datalist>
 
               {/* Default Fallback Action */}
               <div className="rounded-md border border-border bg-muted/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
@@ -1068,13 +1330,27 @@ export function RoutingScreen() {
                 );
                 return (
                   <div
-                    key={w.botId}
-                    data-testid={`webhook-bot-card-${w.botId}`}
+                    key={`${w.botId}:${w.webhookRef}`}
+                    data-testid={
+                      w.isPrimaryForBot
+                        ? `webhook-bot-card-${w.botId}`
+                        : `webhook-bot-card-${w.botId}-${w.webhookRef}`
+                    }
                     className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
                         <span className="font-semibold truncate">{w.botId}</span>
+                        {w.webhookRef !== w.botId && (
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+                            ref: {w.webhookRef}
+                          </span>
+                        )}
+                        {w.referencedByBots && w.referencedByBots.some((b) => b !== w.botId) && (
+                          <span className="text-[10px] text-muted-foreground">
+                            参照元: {w.referencedByBots.join(', ')}
+                          </span>
+                        )}
                         {!w.optedIn && w.orcaWebhookDetected && (
                           <Badge variant="info">Orca で Webhook 検出（オプトイン候補）</Badge>
                         )}
@@ -1088,7 +1364,11 @@ export function RoutingScreen() {
                       <label className="inline-flex items-center gap-1.5 shrink-0 cursor-pointer">
                         <span className="text-[11px] text-muted-foreground">対象</span>
                         <Switch
-                          data-testid={`webhook-optin-switch-${w.botId}`}
+                          data-testid={
+                            w.isPrimaryForBot
+                              ? `webhook-optin-switch-${w.botId}`
+                              : `webhook-optin-switch-${w.botId}-${w.webhookRef}`
+                          }
                           aria-label={`Webhook 対象オプトイン: ${w.botId}`}
                           checked={w.optedIn}
                           disabled={optInBotMutation.isPending}
@@ -1182,7 +1462,7 @@ export function RoutingScreen() {
                 <thead>
                   <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
                     <th className="px-3 py-2 font-semibold">Webhook 対象</th>
-                    <th className="px-3 py-2 font-semibold">Bot ID</th>
+                    <th className="px-3 py-2 font-semibold">Bot ID / Ref</th>
                     <th className="px-3 py-2 font-semibold">状態 / Orca Drift</th>
                     <th className="px-3 py-2 font-semibold">Webhook URL (Masked)</th>
                     <th className="px-3 py-2 font-semibold">Signing Secret</th>
@@ -1197,13 +1477,21 @@ export function RoutingScreen() {
                     );
                     return (
                       <tr
-                        key={w.botId}
-                        data-testid={`webhook-bot-row-${w.botId}`}
+                        key={`${w.botId}:${w.webhookRef}`}
+                        data-testid={
+                          w.isPrimaryForBot
+                            ? `webhook-bot-row-${w.botId}`
+                            : `webhook-bot-row-${w.botId}-${w.webhookRef}`
+                        }
                         className="border-b border-border/70 hover:bg-muted/30"
                       >
                         <td className="px-3 py-2">
                           <Switch
-                            data-testid={`webhook-optin-switch-${w.botId}`}
+                            data-testid={
+                              w.isPrimaryForBot
+                                ? `webhook-optin-switch-${w.botId}`
+                                : `webhook-optin-switch-${w.botId}-${w.webhookRef}`
+                            }
                             aria-label={`Webhook 対象オプトイン: ${w.botId}`}
                             checked={w.optedIn}
                             disabled={optInBotMutation.isPending}
@@ -1215,6 +1503,11 @@ export function RoutingScreen() {
                         <td className="px-3 py-2 font-semibold">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span>{w.botId}</span>
+                            {w.webhookRef !== w.botId && (
+                              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal">
+                                ref: {w.webhookRef}
+                              </span>
+                            )}
                             {!w.optedIn && w.orcaWebhookDetected && (
                               <Badge variant="info">Orca で Webhook 検出（オプトイン候補）</Badge>
                             )}
@@ -1225,6 +1518,11 @@ export function RoutingScreen() {
                               <Badge variant="err">ルール参照中 (未オプトイン)</Badge>
                             )}
                           </div>
+                          {w.referencedByBots && w.referencedByBots.some((b) => b !== w.botId) && (
+                            <div className="text-[10px] font-normal text-muted-foreground mt-0.5">
+                              参照元 Bot: {w.referencedByBots.join(', ')}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2">
                           {!w.optedIn ? (

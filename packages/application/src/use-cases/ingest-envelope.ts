@@ -1,6 +1,5 @@
 import {
   DebounceWindow,
-  DEFAULT_DEBOUNCE_TIMING,
   evaluateRoutingTable,
   parseCanonicalEnvelope,
   parseRoutingTable,
@@ -19,7 +18,12 @@ import type {
   OutboxRepositoryPort,
   TelemetryRepositoryPort,
 } from '../ports.js';
-import { noopEventBus, systemClockPort, toBucketHour } from '../utils.js';
+import {
+  noopEventBus,
+  resolveEffectiveDebounceTiming,
+  systemClockPort,
+  toBucketHour,
+} from '../utils.js';
 
 export interface IngestEnvelopeUseCaseDeps {
   communicationRepo: CommunicationRepositoryPort;
@@ -190,39 +194,75 @@ export class IngestEnvelopeUseCase {
     }
 
     const { targetBotId, webhookRef, debouncePolicy, deliverHandled } = decision.action;
-    const existingBatch = await this.deps.outboxRepo.findOpenBatchByConversation(
+    const resolvedTiming = resolveEffectiveDebounceTiming(
+      {
+        slidingWindowMs: debouncePolicy?.slidingWindowMs,
+        maxWaitMs: debouncePolicy?.maxWaitMs,
+        startupGraceMs: debouncePolicy?.startupGraceMs,
+        deliverHandled,
+      },
+      this.deps.defaultTiming,
+    );
+
+    let existingBatch = await this.deps.outboxRepo.findOpenBatchByConversation(
       envelope.conversationKey,
       targetBotId,
     );
 
-    const window = existingBatch
-      ? DebounceWindow.restore(existingBatch.windowState)
-      : DebounceWindow.create({
+    let canceledOldBatch: {
+      batch: OutboxBatchRecord;
+      cancelReason: string;
+    } | null = null;
+
+    let window: DebounceWindow;
+    if (existingBatch) {
+      const candidate = DebounceWindow.restore(existingBatch.windowState);
+      candidate.reroute(targetBotId, webhookRef, resolvedTiming);
+      if (candidate.status === 'canceled') {
+        const canceledState = candidate.snapshot();
+        const canceledRecord: OutboxBatchRecord = {
+          ...existingBatch,
+          targetBotId,
+          webhookRef,
+          status: 'canceled',
+          handlingStatus: canceledState.handlingStatus,
+          windowState: canceledState,
+          dueAt: new Date(canceledState.dueAtMs).toISOString(),
+          maxWaitAt:
+            canceledState.maxWaitAtMs !== null
+              ? new Date(canceledState.maxWaitAtMs).toISOString()
+              : null,
+          updatedAt: nowIso,
+        };
+        await this.deps.outboxRepo.saveBatch(canceledRecord);
+        canceledOldBatch = {
+          batch: canceledRecord,
+          cancelReason: canceledState.cancelReason ?? 'handled',
+        };
+        existingBatch = null;
+        window = DebounceWindow.create({
           batchId: this.deps.idGenerator.nextId(),
           source: envelope.source,
           conversationKey: envelope.conversationKey,
           targetBotId,
           webhookRef,
           nowMs,
-          timing: {
-            slidingWindowMs:
-              debouncePolicy?.slidingWindowMs ??
-              this.deps.defaultTiming?.slidingWindowMs ??
-              DEFAULT_DEBOUNCE_TIMING.slidingWindowMs,
-            maxWaitMs:
-              debouncePolicy?.maxWaitMs ??
-              this.deps.defaultTiming?.maxWaitMs ??
-              DEFAULT_DEBOUNCE_TIMING.maxWaitMs,
-            startupGraceMs:
-              debouncePolicy?.startupGraceMs ??
-              this.deps.defaultTiming?.startupGraceMs ??
-              DEFAULT_DEBOUNCE_TIMING.startupGraceMs,
-            deliverHandled:
-              deliverHandled ??
-              this.deps.defaultTiming?.deliverHandled ??
-              DEFAULT_DEBOUNCE_TIMING.deliverHandled,
-          },
+          timing: resolvedTiming,
         });
+      } else {
+        window = candidate;
+      }
+    } else {
+      window = DebounceWindow.create({
+        batchId: this.deps.idGenerator.nextId(),
+        source: envelope.source,
+        conversationKey: envelope.conversationKey,
+        targetBotId,
+        webhookRef,
+        nowMs,
+        timing: resolvedTiming,
+      });
+    }
 
     window.enqueue(envelope, {
       nowMs,
@@ -236,7 +276,7 @@ export class IngestEnvelopeUseCase {
       conversationKey: envelope.conversationKey,
       targetBotId,
       webhookRef,
-      status: 'pending',
+      status: windowState.status === 'canceled' ? 'canceled' : 'pending',
       handlingStatus: windowState.handlingStatus,
       windowState,
       firstSeenAt: new Date(windowState.firstSeenAtMs).toISOString(),
@@ -250,6 +290,29 @@ export class IngestEnvelopeUseCase {
 
     await this.deps.outboxRepo.saveBatch(batchRecord);
 
+    if (canceledOldBatch) {
+      try {
+        await this.deps.telemetryRepo.recordEvent({
+          eventId: this.deps.idGenerator.nextId(),
+          batchId: canceledOldBatch.batch.batchId,
+          source: canceledOldBatch.batch.source,
+          conversationKey: canceledOldBatch.batch.conversationKey,
+          targetBotId,
+          eventType: 'canceled',
+          status: 'ok',
+          latencyMs: null,
+          detail: {
+            reason: canceledOldBatch.cancelReason,
+            matchedRuleId: decision.matchedRuleId,
+            itemKey: envelope.itemKey,
+          },
+          createdAt: nowIso,
+        });
+      } catch {
+        // Non-fatal: the new delivery batch is already safely persisted
+      }
+    }
+
     await this.deps.telemetryRepo.recordEvent({
       eventId: this.deps.idGenerator.nextId(),
       batchId: batchRecord.batchId,
@@ -262,6 +325,8 @@ export class IngestEnvelopeUseCase {
       detail: {
         itemKey: envelope.itemKey,
         matchedRuleId: decision.matchedRuleId,
+        targetBotId,
+        webhookRef,
         dueAt: batchRecord.dueAt,
       },
       createdAt: nowIso,

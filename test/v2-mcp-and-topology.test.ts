@@ -623,4 +623,35 @@ describe('Daemon /mcp telemetry, McpDaemonProxyHandler & OrcaTopologyInspector',
       ),
     ).toBe(true);
   });
+
+  it('warns when a routing rule references an unconfigured webhookRef even if targetBotId has another webhook in Vault', async () => {
+    const inspector = new OrcaTopologyInspector({
+      agentMcpConfigPath: join(makeTempDir(), 'missing-mcp.json'),
+      agentPluginsDir: join(makeTempDir(), 'missing-plugins'),
+      getVaultSecretsMetadata: () => [
+        { key: 'webhook.Inbox Router.url', configured: true, maskedValue: 'ht****dc', updatedAt: '2026-12-10T00:00:00Z' },
+      ],
+      getRoutingTable: () => ({
+        version: 1,
+        defaultAction: { type: 'store_only' },
+        rules: [
+          {
+            id: 'r-gchat',
+            name: 'Google Chat Directs',
+            priority: 90,
+            enabled: true,
+            when: { op: 'eq', field: 'source', value: 'google_chat' },
+            action: { type: 'deliver', targetBotId: 'Inbox Router', webhookRef: 'google_chat' },
+          },
+        ],
+      }),
+      execRunner: async () => ({ exitCode: 1, stderr: 'unavailable', stdout: '' }),
+    });
+
+    const snap = await inspector.inspect();
+    const warning = snap.warnings.find((w) => w.code === 'rule_target_missing_vault_webhook');
+    expect(warning).toBeDefined();
+    expect(warning?.entityId).toBe('Inbox Router');
+    expect(warning?.message).toContain('google_chat');
+  });
 });

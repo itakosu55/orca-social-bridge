@@ -92,6 +92,7 @@ import {
   IngestEnvelopeUseCase,
   ManageConfigUseCase,
   PollingScheduler,
+  ReconcileOutboxRoutingUseCase,
   ReplayOutboxBatchUseCase,
   RunScheduledPollUseCase,
   UuidIdGenerator,
@@ -342,6 +343,7 @@ export interface BridgeV2ControlPlane {
   readonly ingestUseCase: IngestEnvelopeUseCase;
   readonly flushOutboxUseCase: FlushDueOutboxUseCase;
   readonly replayOutboxUseCase: ReplayOutboxBatchUseCase;
+  readonly reconcileOutboxRoutingUseCase: ReconcileOutboxRoutingUseCase;
   readonly manageConfigUseCase: ManageConfigUseCase;
   readonly dryRunUseCase: EvaluateRoutingDryRunUseCase;
   issueAuthTicket(ttlMs?: number): { ticket: string; expiresAt: string };
@@ -863,6 +865,13 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   v2ManifestRegistry.register(v2GmailAdapter);
   v2ManifestRegistry.register(v2CleAdapterImpl);
 
+  const v2DefaultTiming = {
+    slidingWindowMs: config.unrepliedDelayMs,
+    maxWaitMs: config.unrepliedMaxWaitMs > 0 ? config.unrepliedMaxWaitMs : 5_400_000,
+    startupGraceMs: config.startupGraceMs,
+    deliverHandled: config.deliverHandled,
+  };
+
   const v2IngestUseCase = new IngestEnvelopeUseCase({
     communicationRepo: v2CommRepo,
     outboxRepo: v2OutboxRepo,
@@ -871,12 +880,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     idGenerator: v2IdGen,
     clock: v2Clock,
     eventBus: v2EventBus,
-    defaultTiming: {
-      slidingWindowMs: config.unrepliedDelayMs,
-      maxWaitMs: config.unrepliedMaxWaitMs > 0 ? config.unrepliedMaxWaitMs : 5_400_000,
-      startupGraceMs: config.startupGraceMs,
-      deliverHandled: config.deliverHandled,
-    },
+    defaultTiming: v2DefaultTiming,
   });
   v2IngestUseCaseRef = v2IngestUseCase;
 
@@ -918,9 +922,20 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     outboxRepo: v2OutboxRepo,
     telemetryRepo: v2TelemetryRepo,
     idGenerator: v2IdGen,
+    configRepo: v2ConfigRepo,
+    defaultTiming: v2DefaultTiming,
     clock: v2Clock,
     eventBus: v2EventBus,
     flushUseCase: v2FlushOutboxUseCase,
+  });
+
+  const v2ReconcileOutboxRoutingUseCase = new ReconcileOutboxRoutingUseCase({
+    outboxRepo: v2OutboxRepo,
+    configRepo: v2ConfigRepo,
+    telemetryRepo: v2TelemetryRepo,
+    idGenerator: v2IdGen,
+    defaultTiming: v2DefaultTiming,
+    clock: v2Clock,
   });
 
   const v2RunScheduledPollUseCase = new RunScheduledPollUseCase({
@@ -1055,6 +1070,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     dryRunUseCase: v2DryRunUseCase,
     flushOutboxUseCase: v2FlushOutboxUseCase,
     replayOutboxUseCase: v2ReplayOutboxUseCase,
+    reconcileOutboxRoutingUseCase: v2ReconcileOutboxRoutingUseCase,
     db: v2Db,
     dbFile: config.dbFile,
     commRepo: v2CommRepo,
@@ -3098,6 +3114,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     ingestUseCase: v2IngestUseCase,
     flushOutboxUseCase: v2FlushOutboxUseCase,
     replayOutboxUseCase: v2ReplayOutboxUseCase,
+    reconcileOutboxRoutingUseCase: v2ReconcileOutboxRoutingUseCase,
     manageConfigUseCase: v2ManageConfigUseCase,
     dryRunUseCase: v2DryRunUseCase,
     issueAuthTicket: (ttlMs) => v2Security.issueOneTimeTicket(ttlMs),

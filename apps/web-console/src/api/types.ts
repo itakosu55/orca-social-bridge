@@ -245,6 +245,7 @@ export interface MaskedWebhookItem {
   maskedSecret: string | null;
   updatedAt: string | null;
   lastTestResult: WebhookTestRecord | null;
+  referencedByBots?: string[];
 }
 
 export interface WebhooksListResponse {

@@ -3,13 +3,108 @@ import type {
   WebhookDeliverResult,
   WebhookSinkPort,
 } from '@orca-social-bridge/application';
-import { sanitizeErrorMessage } from '@orca-social-bridge/application';
+import {
+  describeSafeWebhookTarget,
+  sanitizeErrorMessage,
+} from '@orca-social-bridge/application';
 import type { SafeLogger } from '@orca-social-bridge/core';
 import {
   createStandardWebhookHeaders,
   decodeWebhookSecret,
   extractSecretValuesForRedaction,
 } from '@orca-social-bridge/orca-sink';
+
+const MAX_RESPONSE_SNIPPET_CHARS = 240;
+const SAFE_JSON_ERROR_KEYS = ['error', 'code', 'reason', 'message', 'detail'] as const;
+
+function extractUrlSecretTokens(rawUrl: string): string[] {
+  const tokens = new Set<string>();
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.password && parsed.password.length >= 4) tokens.add(parsed.password);
+    for (const seg of parsed.pathname.split('/').filter(Boolean)) {
+      // Preserve public Orca hook IDs (wh_*) and common route label 'hooks'; redact opaque tokens >= 6 chars
+      if (seg === 'hooks' || /^wh_[A-Za-z0-9_-]+$/.test(seg)) continue;
+      if (seg.length >= 6) tokens.add(seg);
+    }
+    for (const val of parsed.searchParams.values()) {
+      if (val.length >= 4) tokens.add(val);
+    }
+  } catch {
+    // Ignore malformed URL
+  }
+  return [...tokens].sort((a, b) => b.length - a.length);
+}
+
+function redactResponseText(input: string, request: WebhookDeliverRequest): string {
+  let cleaned = input.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+
+  if (request.url) {
+    cleaned = cleaned.split(request.url).join('[REDACTED_URL]');
+    for (const urlToken of extractUrlSecretTokens(request.url)) {
+      cleaned = cleaned.split(urlToken).join('[REDACTED]');
+    }
+  }
+  for (const redacted of extractSecretValuesForRedaction(request.signingSecret)) {
+    if (redacted.length >= 4) {
+      cleaned = cleaned.split(redacted).join('[REDACTED]');
+    }
+  }
+  return sanitizeErrorMessage(cleaned).replace(/\s+/g, ' ').trim();
+}
+
+function sanitizeResponseDetail(rawText: string, request: WebhookDeliverRequest): string | undefined {
+  const trimmed = rawText.trim();
+  if (!trimmed) return undefined;
+
+  let candidate = trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const safeObj: Record<string, string | number | boolean> = {};
+      for (const key of SAFE_JSON_ERROR_KEYS) {
+        const val = obj[key];
+        if (typeof val === 'string') {
+          safeObj[key] = redactResponseText(val, request);
+        } else if (typeof val === 'number' || typeof val === 'boolean') {
+          safeObj[key] = val;
+        }
+      }
+      if (Object.keys(safeObj).length > 0) {
+        candidate = JSON.stringify(safeObj);
+      }
+    }
+  } catch {
+    // Non-JSON response body: fall through to redaction
+  }
+
+  const cleaned = redactResponseText(candidate, request);
+  if (!cleaned) return undefined;
+  if (cleaned.length > MAX_RESPONSE_SNIPPET_CHARS) {
+    return `${cleaned.slice(0, MAX_RESPONSE_SNIPPET_CHARS - 3)}...`;
+  }
+  return cleaned;
+}
+
+async function readSafeErrorResponseDetail(
+  res: Response,
+  request: WebhookDeliverRequest,
+): Promise<string | undefined> {
+  if (typeof res.text !== 'function') {
+    return undefined;
+  }
+  try {
+    const raw = await res.text();
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+      return undefined;
+    }
+    return sanitizeResponseDetail(raw, request);
+  } catch {
+    return undefined;
+  }
+}
 
 export interface MultiBotOrcaWebhookSinkOptions {
   dryRun?: boolean;
@@ -110,19 +205,31 @@ export class MultiBotOrcaWebhookSink implements WebhookSinkPort {
         };
       }
 
+      const responseDetail = await readSafeErrorResponseDetail(res, request);
+      const safeTarget = describeSafeWebhookTarget(parsedUrl.toString());
+      const errorMsg = responseDetail ? `HTTP ${res.status}: ${responseDetail}` : `HTTP ${res.status}`;
+      this.logger?.warn(
+        `v2 Webhook 配送失敗 (ref=${request.webhookRef}, target=${safeTarget}, signed=${Boolean(secretKey)}, ${errorMsg})`,
+      );
       const retryable = res.status === 429 || res.status >= 500;
       return {
         ok: false,
         statusCode: res.status,
-        error: `HTTP ${res.status}`,
+        error: errorMsg,
+        ...(responseDetail ? { responseDetail } : {}),
         retryable,
         latencyMs,
       };
     } catch (err) {
       const latencyMs = Math.max(0, this.nowMsFn() - startMs);
+      const safeErr = sanitizeErrorMessage(err);
+      const safeTarget = describeSafeWebhookTarget(parsedUrl.toString());
+      this.logger?.warn(
+        `v2 Webhook 通信エラー (ref=${request.webhookRef}, target=${safeTarget}, signed=${Boolean(secretKey)}, ${safeErr})`,
+      );
       return {
         ok: false,
-        error: sanitizeErrorMessage(err),
+        error: safeErr,
         retryable: true,
         latencyMs,
       };

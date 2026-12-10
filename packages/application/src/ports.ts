@@ -176,6 +176,7 @@ export interface WebhookDeliverResult {
   ok: boolean;
   statusCode?: number;
   error?: string;
+  responseDetail?: string;
   retryable?: boolean;
   latencyMs?: number;
 }

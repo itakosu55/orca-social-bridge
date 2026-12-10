@@ -484,9 +484,34 @@ export class OrcaTopologyInspector {
 
     // Collect target bots and webhookRef -> targetBotId correlations from Smart Router rules
     const { ruleTargetBots, webhookRefToBot } = extractDeliverTargetsFromRoutingTable(routingTable);
+    const requiredWebhookRefs = new Map<string, { targetBotId: string; ruleName: string }>();
+    for (const rule of routingTable.rules) {
+      if (rule.enabled && rule.action.type === 'deliver' && !requiredWebhookRefs.has(rule.action.webhookRef)) {
+        requiredWebhookRefs.set(rule.action.webhookRef, {
+          targetBotId: rule.action.targetBotId,
+          ruleName: rule.name,
+        });
+      }
+    }
+    if (
+      routingTable.defaultAction.type === 'deliver' &&
+      !requiredWebhookRefs.has(routingTable.defaultAction.webhookRef)
+    ) {
+      requiredWebhookRefs.set(routingTable.defaultAction.webhookRef, {
+        targetBotId: routingTable.defaultAction.targetBotId,
+        ruleName: 'Default Fallback Action',
+      });
+    }
 
     // Collect configured Vault webhooks (`webhook.<ref>.url`), correlated to targetBotId
     const { vaultWebhookBots, vaultSecretBots } = collectVaultWebhookBots(secretMeta, webhookRefToBot);
+    const vaultWebhookRefs = new Set<string>();
+    for (const meta of secretMeta) {
+      const m = /^webhook\.(.+)\.url$/.exec(meta.key);
+      if (m && meta.configured) {
+        vaultWebhookRefs.add(m[1]!);
+      }
+    }
 
     // Resolve explicit opt-in or legacy auto-inheritance from Vault + routing rules
     const optInState = resolveEffectiveWebhookBotOptIn({
@@ -519,14 +544,26 @@ export class OrcaTopologyInspector {
       const clientStats = mcpClients.find((c) => c.botId === botId);
 
       if (isOptedIn) {
-        if (isRuleTarget && !hasVaultUrl) {
+        let emittedMissingRuleRef = false;
+        for (const [webhookRef, info] of requiredWebhookRefs.entries()) {
+          if (info.targetBotId === botId && !vaultWebhookRefs.has(webhookRef)) {
+            emittedMissingRuleRef = true;
+            warnings.push({
+              code: 'rule_target_missing_vault_webhook',
+              severity: 'warning',
+              message: `Routing rule "${info.ruleName}" targets bot "${info.targetBotId}" via webhookRef "${webhookRef}", but no webhook URL is configured in Vault for "${webhookRef}".`,
+              entityId: info.targetBotId,
+            });
+          }
+        }
+        if (!emittedMissingRuleRef && isRuleTarget && !hasVaultUrl) {
           warnings.push({
             code: 'rule_target_missing_vault_webhook',
             severity: 'warning',
             message: `Routing rule targets bot "${botId}", but no webhook URL is configured in Vault.`,
             entityId: botId,
           });
-        } else if (!hasVaultUrl) {
+        } else if (!emittedMissingRuleRef && !hasVaultUrl) {
           warnings.push(
             hasOrcaWebhook
               ? {

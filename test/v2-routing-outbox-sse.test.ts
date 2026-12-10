@@ -902,4 +902,212 @@ describe('Smart Router, Multi-Bot Webhook Sink, Outbox DLQ Replay & SSE /v2/stre
     };
     expect(topo2.webhookOptIn).toEqual({ explicit: true, optInBotIds: [] });
   });
+
+  it('captures sanitized HTTP 401 response detail in audit events, surfaces unconfigured webhookRefs, and reconciles pending batches on PUT /v2/routing/rules', async () => {
+    const dir = makeTempDir();
+    const signingSecret = 'whsec_bXVsdGlib3R0ZXN0c2VjcmV0MTIzNDU2Nzg=';
+    const deliveredTo: Array<{ path: string; targetBotId: string }> = [];
+
+    const mockReceiver = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { targetBotId: string };
+        if (req.url?.includes('/reject-401')) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'invalid_signature',
+              message: `HMAC verification failed for ${signingSecret} and orcawh_secret_token_999`,
+            }),
+          );
+          return;
+        }
+        deliveredTo.push({ path: req.url ?? '', targetBotId: body.targetBotId });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    await new Promise<void>((resolve) => mockReceiver.listen(0, '127.0.0.1', resolve));
+    const receiverPort = (mockReceiver.address() as { port: number }).port;
+    extraServers.push({
+      close: () => new Promise<void>((resolve) => mockReceiver.close(() => resolve())),
+    });
+
+    const handle = createBridgeServer({ config: makeConfig(dir), outboxFlushIntervalMs: 60_000 });
+    handles.push(handle);
+    const { url } = await handle.start();
+    const authHeaders = {
+      'content-type': 'application/json',
+      authorization: 'Bearer route-token-12345',
+    };
+
+    // Configure Inbox Router (returns 401) and GDGoC Osaka (returns 200)
+    const putInbox = await fetch(`${url}/v2/webhooks/Inbox%20Router`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: `http://127.0.0.1:${receiverPort}/hooks/wh_inbox/orcawh_tok_1/reject-401`,
+        signingSecret,
+      }),
+    });
+    expect(putInbox.status).toBe(200);
+    const putGdg = await fetch(`${url}/v2/webhooks/GDGoC%20Osaka`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: `http://127.0.0.1:${receiverPort}/hooks/wh_gdgoc/orcawh_tok_2/ok`,
+        signingSecret,
+      }),
+    });
+    expect(putGdg.status).toBe(200);
+
+    // Save rules where discord -> Inbox Router, and google_chat -> Inbox Router via unconfigured ref "google_chat"
+    const initialPut = await fetch(`${url}/v2/routing/rules`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        routingTable: {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'default' },
+          rules: [
+            {
+              id: 'dc-rule',
+              name: 'Discord Rule',
+              priority: 100,
+              enabled: true,
+              when: { op: 'eq', field: 'source', value: 'discord' },
+              action: {
+                type: 'deliver',
+                targetBotId: 'Inbox Router',
+                webhookRef: 'Inbox Router',
+                debouncePolicy: { slidingWindowMs: 1_800_000, maxWaitMs: 5_400_000 },
+              },
+            },
+            {
+              id: 'gchat-rule',
+              name: 'Google Chat Rule',
+              priority: 90,
+              enabled: true,
+              when: { op: 'eq', field: 'source', value: 'google_chat' },
+              action: {
+                type: 'deliver',
+                targetBotId: 'Inbox Router',
+                webhookRef: 'google_chat',
+                debouncePolicy: { slidingWindowMs: 1_800_000, maxWaitMs: 5_400_000 },
+              },
+            },
+          ],
+        },
+      }),
+    });
+    expect(initialPut.status).toBe(200);
+
+    // GET /v2/webhooks must surface missing "google_chat" ref even though "Inbox Router" exists
+    const webhooksRes = await fetch(`${url}/v2/webhooks`, { headers: authHeaders });
+    const webhooksJson = (await webhooksRes.json()) as {
+      webhooks: Array<{ webhookRef: string; urlConfigured: boolean; referencedByBots?: string[] }>;
+    };
+    const missingGchat = webhooksJson.webhooks.find((w) => w.webhookRef === 'google_chat');
+    expect(missingGchat).toMatchObject({
+      webhookRef: 'google_chat',
+      urlConfigured: false,
+      referencedByBots: ['Inbox Router'],
+    });
+
+    // Enqueue discord (will fail 401) and google_chat (stays pending, then rule changes to GDGoC Osaka)
+    const dcIngest = await handle.v2.ingestUseCase.execute({
+      source: 'discord',
+      itemKey: 'dc-401-msg',
+      conversationKey: 'discord:channel:401',
+      scope: 'direct',
+      containers: [{ kind: 'channel', id: '401' }],
+      sender: { id: 'u1', displayName: 'User', kind: 'human' },
+      tags: [],
+      signals: ['direct_message'],
+      content: { rawText: 'Hi', normalizedText: 'Hi', attachments: [] },
+      traits: {},
+      timestamps: { occurredAt: '2026-12-10T03:00:00.000Z', capturedAt: '2026-12-10T03:00:01.000Z' },
+    });
+    if (dcIngest.status !== 'enqueued') throw new Error('expected enqueued');
+
+    const gchatIngest = await handle.v2.ingestUseCase.execute({
+      source: 'google_chat',
+      itemKey: 'gc-reroute-msg',
+      conversationKey: 'google_chat:space_gdg:thread_1',
+      scope: 'room',
+      containers: [{ kind: 'space', id: 'space_gdg' }],
+      sender: { id: 'u2', displayName: 'Member', kind: 'human' },
+      tags: [],
+      signals: ['direct_mention'],
+      content: { rawText: 'Hello GDG', normalizedText: 'Hello GDG', attachments: [] },
+      traits: {},
+      timestamps: { occurredAt: '2026-12-10T03:01:00.000Z', capturedAt: '2026-12-10T03:01:01.000Z' },
+    });
+    if (gchatIngest.status !== 'enqueued') throw new Error('expected enqueued');
+
+    // Flush Discord batch -> 401 dead_letter with sanitized responseDetail & webhookTarget
+    const flushDc = await fetch(`${url}/v2/outbox/${dcIngest.batchId}/flush`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(flushDc.status).toBe(200);
+
+    const auditRes = await fetch(`${url}/v2/audit-events?source=discord&eventType=dead_lettered`, {
+      headers: authHeaders,
+    });
+    expect(auditRes.status).toBe(200);
+    const auditJson = (await auditRes.json()) as {
+      events: Array<{ detail: Record<string, unknown> }>;
+    };
+    expect(auditJson.events).toHaveLength(1);
+    const detail = auditJson.events[0]?.detail ?? {};
+    expect(detail.statusCode).toBe(401);
+    expect(detail.webhookRef).toBe('Inbox Router');
+    expect(detail.signed).toBe(true);
+    expect(String(detail.webhookTarget)).toContain('/hooks/wh_inbox/[REDACTED]');
+    expect(String(detail.webhookTarget)).not.toContain('orcawh_tok_1');
+    expect(String(detail.responseDetail)).toContain('invalid_signature');
+    expect(String(detail.responseDetail)).not.toContain(signingSecret);
+    expect(String(detail.responseDetail)).not.toContain('orcawh_secret_token_999');
+
+    // Update Google Chat rule to GDGoC Osaka -> pending batch must immediately reroute and deliver to GDGoC Osaka
+    const updateRules = await fetch(`${url}/v2/routing/rules`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        routingTable: {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'default' },
+          rules: [
+            {
+              id: 'gchat-rule',
+              name: 'Google Chat Rule',
+              priority: 90,
+              enabled: true,
+              when: { op: 'eq', field: 'source', value: 'google_chat' },
+              action: {
+                type: 'deliver',
+                targetBotId: 'GDGoC Osaka',
+                webhookRef: 'GDGoC Osaka',
+                debouncePolicy: { slidingWindowMs: 1_800_000, maxWaitMs: 5_400_000 },
+              },
+            },
+          ],
+        },
+      }),
+    });
+    expect(updateRules.status).toBe(200);
+
+    const flushGc = await fetch(`${url}/v2/outbox/${gchatIngest.batchId}/flush`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(flushGc.status).toBe(200);
+    expect((await flushGc.json()).result.deliveredCount).toBe(1);
+    expect(deliveredTo).toHaveLength(1);
+    expect(deliveredTo[0]).toMatchObject({ targetBotId: 'GDGoC Osaka' });
+    expect(deliveredTo[0]?.path).toContain('/hooks/wh_gdgoc/');
+  });
 });

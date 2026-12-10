@@ -50,6 +50,7 @@ export interface DebounceWindowState {
   immediateBypass: boolean;
   flushedByMaxWait: boolean;
   restoredAfterRestart: boolean;
+  startupGraceDueAtMs?: number | null;
   handledAtMs: number | null;
   handlingSignals: string[];
   cancelReason: string | null;
@@ -130,6 +131,7 @@ export class DebounceWindow {
       immediateBypass: timing.slidingWindowMs === 0,
       flushedByMaxWait: maxWaitAtMs !== null && rawDue >= maxWaitAtMs,
       restoredAfterRestart: false,
+      startupGraceDueAtMs: null,
       handledAtMs: null,
       handlingSignals: [],
       cancelReason: null,
@@ -269,6 +271,8 @@ export class DebounceWindow {
     }
     this.state.restoredAfterRestart = true;
     const graceDue = nowMs + this.state.timing.startupGraceMs;
+    const prevGrace = this.state.startupGraceDueAtMs ?? null;
+    this.state.startupGraceDueAtMs = prevGrace !== null ? Math.max(prevGrace, graceDue) : graceDue;
     if (graceDue > this.state.dueAtMs) {
       this.state.dueAtMs = graceDue;
     }
@@ -309,6 +313,72 @@ export class DebounceWindow {
     if (this.state.status === 'open' || this.state.status === 'flushing') {
       this.state.status = 'canceled';
       this.state.cancelReason = reason;
+    }
+  }
+
+  /**
+   * Updates the delivery target and optional timing policy on a batch
+   * when routing rules change or a batch is replayed.
+   */
+  reroute(
+    targetBotId: string,
+    webhookRef: string,
+    timing?: Partial<DebounceTimingConfig>,
+    options?: { nowMs?: number; immediate?: boolean },
+  ): void {
+    const previousGraceFloor =
+      this.state.startupGraceDueAtMs ??
+      (this.state.restoredAfterRestart && this.state.timing.startupGraceMs > 0
+        ? this.state.dueAtMs
+        : null);
+
+    this.state.targetBotId = targetBotId;
+    this.state.webhookRef = webhookRef;
+    if (!timing && options?.immediate !== true) {
+      return;
+    }
+
+    const nextTiming: DebounceTimingConfig = {
+      slidingWindowMs: timing?.slidingWindowMs ?? this.state.timing.slidingWindowMs,
+      maxWaitMs: timing?.maxWaitMs ?? this.state.timing.maxWaitMs,
+      startupGraceMs: timing?.startupGraceMs ?? this.state.timing.startupGraceMs,
+      deliverHandled: timing?.deliverHandled ?? this.state.timing.deliverHandled,
+    };
+    this.state.timing = nextTiming;
+
+    const maxWaitAtMs =
+      nextTiming.maxWaitMs > 0 ? this.state.firstSeenAtMs + nextTiming.maxWaitMs : null;
+    this.state.maxWaitAtMs = maxWaitAtMs;
+
+    if (this.state.status === 'open' && !this.state.immediateBypass) {
+      if (options?.immediate === true || nextTiming.slidingWindowMs === 0) {
+        this.state.immediateBypass = true;
+        this.state.dueAtMs =
+          options?.immediate === true && options.nowMs !== undefined
+            ? Math.min(this.state.dueAtMs, options.nowMs)
+            : this.state.lastSeenAtMs;
+        this.state.flushedByMaxWait = false;
+      } else {
+        const rawDue = this.state.lastSeenAtMs + nextTiming.slidingWindowMs;
+        const capReached = maxWaitAtMs !== null && rawDue >= maxWaitAtMs;
+        const candidateDue = capReached ? maxWaitAtMs : rawDue;
+        if (previousGraceFloor !== null && previousGraceFloor > candidateDue) {
+          this.state.dueAtMs = previousGraceFloor;
+          this.state.flushedByMaxWait = false;
+        } else {
+          this.state.dueAtMs = candidateDue;
+          this.state.flushedByMaxWait = capReached;
+        }
+      }
+    }
+
+    if (
+      !nextTiming.deliverHandled &&
+      (this.state.handlingStatus === 'owner_replied' ||
+        this.state.handlingStatus === 'owner_acknowledged' ||
+        this.state.handlingStatus === 'peer_handled')
+    ) {
+      this.cancel(`handled:${this.state.handlingStatus}`, this.state.handledAtMs ?? this.state.lastSeenAtMs);
     }
   }
 

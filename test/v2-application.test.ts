@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   CounterIdGenerator,
+  describeSafeWebhookTarget,
   EvaluateRoutingDryRunUseCase,
   FlushDueOutboxUseCase,
   InMemoryDomainEventBus,
   IngestEnvelopeUseCase,
   ManageConfigUseCase,
   OptimisticConcurrencyError,
+  ReconcileOutboxRoutingUseCase,
   ReplayOutboxBatchUseCase,
   RunScheduledPollUseCase,
   SecretLeakageError,
@@ -33,6 +35,7 @@ import {
   type CommunicationRepositoryPort,
 } from '@orca-social-bridge/application';
 import {
+  DebounceWindow,
   parseRoutingTable,
   WEBHOOK_BOTS_CONFIG_KEY,
   type CanonicalEnvelope,
@@ -805,5 +808,400 @@ describe('packages/application: ManageConfigUseCase & RunScheduledPollUseCase', 
     });
     expect(replayRes.status).toBe('delivered');
     expect(deliveredCalls).toBe(1);
+  });
+
+  it('records safe webhook diagnostics on failure, re-evaluates routing on replay, and reconciles pending batches on rule updates', async () => {
+    const t0 = Date.parse('2026-12-10T02:00:00.000Z');
+    const clock = new MutableClock(t0);
+    const commRepo = new MemoryCommunicationRepo();
+    const outboxRepo = new MemoryOutboxRepo();
+    const configRepo = new MemoryConfigRepo();
+    const telemetryRepo = new MemoryTelemetryRepo();
+    const secretVault = new MemorySecretVault();
+    const idGen = new CounterIdGenerator('reconcile');
+
+    const initialTable: RoutingTable = {
+      version: 1,
+      defaultAction: { type: 'store_only', reason: 'default' },
+      rules: [
+        {
+          id: 'gchat-old',
+          name: 'GChat Old',
+          priority: 100,
+          enabled: true,
+          when: { op: 'eq', field: 'source', value: 'google_chat' },
+          action: {
+            type: 'deliver',
+            targetBotId: 'Inbox Router',
+            webhookRef: 'google_chat',
+            debouncePolicy: { slidingWindowMs: 1_800_000, maxWaitMs: 5_400_000 },
+          },
+        },
+      ],
+    };
+
+    const manageConfig = new ManageConfigUseCase({ configRepo, clock });
+    await manageConfig.updateConfig({ patch: { 'routing.table': initialTable }, summary: 'init' });
+
+    const ingest = new IngestEnvelopeUseCase({
+      communicationRepo: commRepo,
+      outboxRepo,
+      configRepo,
+      telemetryRepo,
+      idGenerator: idGen,
+      clock,
+    });
+
+    const deliveredRequests: WebhookDeliverRequest[] = [];
+    const sink: WebhookSinkPort = {
+      async deliver(req) {
+        deliveredRequests.push(req);
+        return { ok: true, statusCode: 200, latencyMs: 12 };
+      },
+    };
+    const flush = new FlushDueOutboxUseCase({
+      outboxRepo,
+      communicationRepo: commRepo,
+      configRepo,
+      secretVault,
+      webhookSink: sink,
+      telemetryRepo,
+      idGenerator: idGen,
+      clock,
+      maxAttempts: 3,
+    });
+    const replay = new ReplayOutboxBatchUseCase({
+      outboxRepo,
+      telemetryRepo,
+      idGenerator: idGen,
+      configRepo,
+      clock,
+      flushUseCase: flush,
+    });
+    const reconcile = new ReconcileOutboxRoutingUseCase({
+      outboxRepo,
+      configRepo,
+      telemetryRepo,
+      idGenerator: idGen,
+      clock,
+    });
+
+    // 1. Enqueue Google Chat message while "google_chat" webhookRef is missing -> dead-letters with rich diagnostics
+    const env1 = makeSampleEnvelope('gchat-1');
+    const enq1 = await ingest.execute(env1);
+    expect(enq1.status).toBe('enqueued');
+    if (enq1.status !== 'enqueued') throw new Error('expected enqueued');
+
+    // Enqueue a second conversation to verify pending reconciliation before flush
+    const env2 = makeSampleEnvelope('gchat-2', { conversationKey: 'google_chat:space_2:thread_2' });
+    const enq2 = await ingest.execute(env2);
+    expect(enq2.status).toBe('enqueued');
+    if (enq2.status !== 'enqueued') throw new Error('expected enqueued');
+
+    clock.currentMs += 1_800_001;
+    // Mark batch 2 back into future dueAt so it stays pending while batch 1 flushes & dead-letters
+    const b2 = outboxRepo.getBatchById(enq2.batchId)!;
+    outboxRepo.saveBatch({ ...b2, dueAt: new Date(clock.currentMs + 600_000).toISOString() });
+    secretVault.setSecret('webhook.GDGoC Osaka.url', 'https://hooks.orca.dev/hooks/wh_gdgoc/orcawh_secret_tok');
+    secretVault.setSecret('webhook.GDGoC Osaka.secret', 'whsec_bXVsdGlib3R0ZXN0c2VjcmV0MTIzNDU2Nzg=');
+
+    const flushRes = await flush.execute();
+    expect(flushRes.deadLetteredCount).toBe(1);
+    const dlqEvent = telemetryRepo.listEvents().find((e) => e.eventType === 'dead_lettered');
+    expect(dlqEvent?.detail).toMatchObject({
+      targetBotId: 'Inbox Router',
+      webhookRef: 'google_chat',
+      configuredRefs: ['GDGoC Osaka'],
+    });
+
+    // 2. Update routing rule to GDGoC Osaka & reconcile pending batches + replay DLQ batch
+    const updatedTable: RoutingTable = {
+      ...initialTable,
+      rules: [
+        {
+          ...initialTable.rules[0]!,
+          action: {
+            type: 'deliver',
+            targetBotId: 'GDGoC Osaka',
+            webhookRef: 'GDGoC Osaka',
+            debouncePolicy: { slidingWindowMs: 300_000, maxWaitMs: 600_000 },
+            deliverHandled: false,
+          },
+        },
+      ],
+    };
+    await manageConfig.updateConfig({ patch: { 'routing.table': updatedTable }, summary: 'route to GDGoC Osaka' });
+
+    const recRes = await reconcile.execute();
+    expect(recRes).toEqual({ checkedCount: 1, reroutedCount: 1, canceledCount: 0 });
+    const pendingAfterReconcile = outboxRepo.getBatchById(enq2.batchId)!;
+    expect(pendingAfterReconcile.targetBotId).toBe('GDGoC Osaka');
+    expect(pendingAfterReconcile.webhookRef).toBe('GDGoC Osaka');
+    expect(pendingAfterReconcile.windowState.targetBotId).toBe('GDGoC Osaka');
+    expect(pendingAfterReconcile.windowState.webhookRef).toBe('GDGoC Osaka');
+    // Verify timing updates recompute dueAt / maxWaitAt / deliverHandled
+    expect(pendingAfterReconcile.dueAt).toBe(new Date(t0 + 300_000).toISOString());
+    expect(pendingAfterReconcile.maxWaitAt).toBe(new Date(t0 + 600_000).toISOString());
+    expect(pendingAfterReconcile.windowState.timing.deliverHandled).toBe(false);
+
+    // 2b. Updating policy alone (same targetBotId & webhookRef) also reconciles pending batches
+    const policyOnlyTable: RoutingTable = {
+      ...updatedTable,
+      rules: [
+        {
+          ...updatedTable.rules[0]!,
+          action: {
+            type: 'deliver',
+            targetBotId: 'GDGoC Osaka',
+            webhookRef: 'GDGoC Osaka',
+            debouncePolicy: { slidingWindowMs: 120_000, maxWaitMs: 600_000 },
+            deliverHandled: false,
+          },
+        },
+      ],
+    };
+    await manageConfig.updateConfig({ patch: { 'routing.table': policyOnlyTable }, summary: 'shorten debounce' });
+    const recPolicyRes = await reconcile.execute();
+    expect(recPolicyRes).toEqual({ checkedCount: 1, reroutedCount: 1, canceledCount: 0 });
+    expect(outboxRepo.getBatchById(enq2.batchId)?.dueAt).toBe(new Date(t0 + 120_000).toISOString());
+
+    const replayRes = await replay.execute({ batchId: enq1.batchId, flushImmediately: true });
+    expect(replayRes.status).toBe('delivered');
+    expect(deliveredRequests).toHaveLength(1);
+    expect(deliveredRequests[0]?.webhookRef).toBe('GDGoC Osaka');
+    expect(deliveredRequests[0]?.payload.targetBotId).toBe('GDGoC Osaka');
+
+    const replayedEvent = telemetryRepo.listEvents().find((e) => e.eventType === 'replayed');
+    expect(replayedEvent?.detail).toMatchObject({
+      previousTargetBotId: 'Inbox Router',
+      previousWebhookRef: 'google_chat',
+      targetBotId: 'GDGoC Osaka',
+      webhookRef: 'GDGoC Osaka',
+      rerouted: true,
+    });
+    const deliveredEvent = telemetryRepo.listEvents().find((e) => e.eventType === 'delivered');
+    expect(deliveredEvent?.detail).toMatchObject({
+      webhookRef: 'GDGoC Osaka',
+      webhookTarget: 'https://hooks.orca.dev/hooks/wh_gdgoc/[REDACTED]',
+      signed: true,
+    });
+
+    // 3. Changing rule to store_only cancels pending batch
+    await manageConfig.updateConfig({
+      patch: {
+        'routing.table': {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'paused' },
+          rules: [],
+        },
+      },
+      summary: 'pause routing',
+    });
+    const recCancel = await reconcile.execute();
+    expect(recCancel).toEqual({ checkedCount: 1, reroutedCount: 0, canceledCount: 1 });
+    expect(outboxRepo.getBatchById(enq2.batchId)?.status).toBe('canceled');
+  });
+
+  it('preserves startup grace on reroute, redacts non-Orca /hooks tokens, applies defaultTiming on reconcile/replay, and creates fresh batch when ingest cancels handled batch', async () => {
+    // 1. Safe webhook target formatting only preserves Orca wh_* hook IDs
+    expect(describeSafeWebhookTarget('https://hooks.orca.dev/hooks/wh_gdgoc/orcawh_secret_tok')).toBe(
+      'https://hooks.orca.dev/hooks/wh_gdgoc/[REDACTED]',
+    );
+    expect(describeSafeWebhookTarget('https://example.com/hooks/secret-token-1234')).toBe(
+      'https://example.com/[REDACTED]',
+    );
+
+    // 2. Startup grace floor survives reroute
+    const graceWin = DebounceWindow.create({
+      batchId: 'win-grace',
+      source: 'google_chat',
+      conversationKey: 'google_chat:space_g:thread_g',
+      targetBotId: 'Inbox Router',
+      webhookRef: 'google_chat',
+      nowMs: 0,
+      timing: { slidingWindowMs: 1_000, maxWaitMs: 0, startupGraceMs: 60_000, deliverHandled: true },
+    });
+    graceWin.applyStartupGrace(10_000);
+    expect(graceWin.dueAtMs).toBe(70_000);
+    graceWin.reroute('GDGoC Osaka', 'GDGoC Osaka', {
+      slidingWindowMs: 1_000,
+      maxWaitMs: 0,
+      startupGraceMs: 60_000,
+      deliverHandled: true,
+    });
+    expect(graceWin.dueAtMs).toBe(70_000);
+    expect(graceWin.isDue(10_000)).toBe(false);
+
+    // 3. Reconcile & Replay inherit daemon defaultTiming when rule overrides are removed
+    const t0 = Date.parse('2026-12-10T05:00:00.000Z');
+    const clock = new MutableClock(t0);
+    const commRepo = new MemoryCommunicationRepo();
+    const outboxRepo = new MemoryOutboxRepo();
+    const configRepo = new MemoryConfigRepo();
+    const telemetryRepo = new MemoryTelemetryRepo();
+    const secretVault = new MemorySecretVault();
+    const idGen = new CounterIdGenerator('cr2');
+    const daemonDefaultTiming = {
+      slidingWindowMs: 600_000,
+      maxWaitMs: 1_800_000,
+      startupGraceMs: 60_000,
+      deliverHandled: false,
+    };
+
+    const manageConfig = new ManageConfigUseCase({ configRepo, clock });
+    await manageConfig.updateConfig({
+      patch: {
+        'routing.table': {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'default' },
+          rules: [
+            {
+              id: 'rule-explicit',
+              name: 'Explicit Overrides',
+              priority: 100,
+              enabled: true,
+              when: { op: 'eq', field: 'source', value: 'google_chat' },
+              action: {
+                type: 'deliver',
+                targetBotId: 'GDGoC Osaka',
+                webhookRef: 'GDGoC Osaka',
+                debouncePolicy: { slidingWindowMs: 120_000, maxWaitMs: 300_000 },
+                deliverHandled: true,
+              },
+            },
+          ],
+        },
+      },
+      summary: 'explicit overrides',
+    });
+
+    const ingest = new IngestEnvelopeUseCase({
+      communicationRepo: commRepo,
+      outboxRepo,
+      configRepo,
+      telemetryRepo,
+      idGenerator: idGen,
+      clock,
+      defaultTiming: daemonDefaultTiming,
+    });
+    const reconcile = new ReconcileOutboxRoutingUseCase({
+      outboxRepo,
+      configRepo,
+      telemetryRepo,
+      idGenerator: idGen,
+      defaultTiming: daemonDefaultTiming,
+      clock,
+    });
+
+    const b1Res = await ingest.execute(
+      makeSampleEnvelope('m-explicit-1', { conversationKey: 'google_chat:space_d:thread_1' }),
+    );
+    expect(b1Res.status).toBe('enqueued');
+    if (b1Res.status !== 'enqueued') throw new Error('expected enqueued');
+
+    // Handle the batch via owner message while deliverHandled=true -> remains pending
+    clock.currentMs = t0 + 10_000;
+    await ingest.execute(
+      makeSampleEnvelope('m-owner-1', {
+        conversationKey: 'google_chat:space_d:thread_1',
+        sender: { id: 'owner-1', displayName: 'Owner', kind: 'owner' },
+      }),
+    );
+    expect(outboxRepo.getBatchById(b1Res.batchId)?.status).toBe('pending');
+    expect(outboxRepo.getBatchById(b1Res.batchId)?.handlingStatus).toBe('owner_replied');
+
+    // Remove explicit overrides from rule (now inherits daemonDefaultTiming: slidingWindowMs=600_000, deliverHandled=false)
+    await manageConfig.updateConfig({
+      patch: {
+        'routing.table': {
+          version: 1,
+          defaultAction: { type: 'store_only', reason: 'default' },
+          rules: [
+            {
+              id: 'rule-explicit',
+              name: 'Use Daemon Defaults',
+              priority: 100,
+              enabled: true,
+              when: { op: 'eq', field: 'source', value: 'google_chat' },
+              action: {
+                type: 'deliver',
+                targetBotId: 'GDGoC Osaka',
+                webhookRef: 'GDGoC Osaka',
+              },
+            },
+          ],
+        },
+      },
+      summary: 'remove explicit overrides',
+    });
+
+    // When a new external message arrives before ReconcileOutboxRoutingUseCase runs,
+    // reroute cancels the handled old batch and creates a fresh pending batch for the new message.
+    clock.currentMs = t0 + 20_000;
+    const b2Res = await ingest.execute(
+      makeSampleEnvelope('m-followup-after-rule-change', {
+        conversationKey: 'google_chat:space_d:thread_1',
+      }),
+    );
+    expect(b2Res.status).toBe('enqueued');
+    if (b2Res.status !== 'enqueued') throw new Error('expected enqueued');
+    expect(b2Res.batchId).not.toBe(b1Res.batchId);
+    expect(outboxRepo.getBatchById(b1Res.batchId)?.status).toBe('canceled');
+    const freshBatch = outboxRepo.getBatchById(b2Res.batchId)!;
+    expect(freshBatch.status).toBe('pending');
+    expect(freshBatch.windowState.envelopes.map((e) => e.itemKey)).toContain('m-followup-after-rule-change');
+    expect(freshBatch.windowState.timing.slidingWindowMs).toBe(600_000);
+    expect(freshBatch.windowState.timing.deliverHandled).toBe(false);
+
+    // Also test ReconcileOutboxRoutingUseCase resetting explicit overrides on another pending unreplied batch
+    const b3Res = await ingest.execute(
+      makeSampleEnvelope('m-explicit-2', { conversationKey: 'google_chat:space_d:thread_2' }),
+    );
+    expect(b3Res.status).toBe('enqueued');
+    if (b3Res.status !== 'enqueued') throw new Error('expected enqueued');
+    // Manually seed explicit timing on thread_2 batch to simulate pre-change rule state
+    const existingB3 = outboxRepo.getBatchById(b3Res.batchId)!;
+    outboxRepo.saveBatch({
+      ...existingB3,
+      windowState: {
+        ...existingB3.windowState,
+        timing: {
+          slidingWindowMs: 120_000,
+          maxWaitMs: 300_000,
+          startupGraceMs: 60_000,
+          deliverHandled: true,
+        },
+      },
+    });
+    const recDefaultRes = await reconcile.execute();
+    expect(recDefaultRes.reroutedCount).toBe(1);
+    const updatedB3 = outboxRepo.getBatchById(b3Res.batchId)!;
+    expect(updatedB3.windowState.timing.slidingWindowMs).toBe(600_000);
+    expect(updatedB3.windowState.timing.maxWaitMs).toBe(1_800_000);
+    expect(updatedB3.windowState.timing.deliverHandled).toBe(false);
+
+    // Replay also inherits daemonDefaultTiming when rule omits timing overrides
+    const flush = new FlushDueOutboxUseCase({
+      outboxRepo,
+      communicationRepo: commRepo,
+      configRepo,
+      secretVault,
+      webhookSink: { async deliver() { return { ok: true, statusCode: 200, latencyMs: 1 }; } },
+      telemetryRepo,
+      idGenerator: idGen,
+      clock,
+    });
+    const replay = new ReplayOutboxBatchUseCase({
+      outboxRepo,
+      telemetryRepo,
+      idGenerator: idGen,
+      configRepo,
+      defaultTiming: daemonDefaultTiming,
+      clock,
+      flushUseCase: flush,
+    });
+    const replayRes = await replay.execute({ batchId: b1Res.batchId, flushImmediately: false });
+    expect(replayRes.status).toBe('pending');
+    expect(outboxRepo.getBatchById(b1Res.batchId)?.windowState.timing).toEqual(daemonDefaultTiming);
   });
 });

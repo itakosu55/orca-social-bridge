@@ -1111,4 +1111,109 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
       expect(screen.getByTestId('webhook-bot-card-Alpha Bot')).toBeInTheDocument();
     });
   });
+
+  it('preserves commas in RuleNodeEditor "in" inputs, converts values on operator change, and exposes rule diagnostics + webhookRef controls', async () => {
+    const state: MockControlPlaneState = { authenticated: true, calls: [] };
+    const baseFetch = createFetchMock(state);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const u = new URL(rawUrl, 'http://localhost:48731');
+        if (u.pathname === '/v2/routing/rules' && init?.method === 'PUT') {
+          const parsedBody = init.body ? (JSON.parse(String(init.body)) as { routingTable?: unknown }) : {};
+          await baseFetch(input, init);
+          return new Response(
+            JSON.stringify({ ok: true, revisionId: 6, routingTable: parsedBody.routingTable }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.pathname === '/v2/routing/rules' && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              revisionId: 5,
+              routingTable: {
+                version: 1,
+                defaultAction: { type: 'store_only', reason: 'default' },
+                rules: [
+                  {
+                    id: 'legacy-gchat',
+                    name: 'Google Chat Directs',
+                    priority: 40,
+                    enabled: true,
+                    when: {
+                      op: 'all',
+                      rules: [{ op: 'eq', field: 'source', value: 'google_chat' }],
+                    },
+                    action: {
+                      type: 'deliver',
+                      targetBotId: 'inbox-router',
+                      webhookRef: 'google_chat',
+                    },
+                  },
+                  {
+                    id: 'gdg-gchat',
+                    name: 'Google Chat (GDG)',
+                    priority: 30,
+                    enabled: true,
+                    when: {
+                      op: 'all',
+                      rules: [
+                        { op: 'eq', field: 'source', value: 'google_chat' },
+                        { op: 'in', field: 'containers.id', value: ['AAAAFxuU5bE'] },
+                        { op: 'eq', field: 'signals', value: 'direct_message, direct_mention' },
+                      ],
+                    },
+                    action: {
+                      type: 'deliver',
+                      targetBotId: 'community-bot',
+                      webhookRef: 'community-bot',
+                    },
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /2\. スマートルーティング/ })).toBeInTheDocument();
+    });
+    switchRadixTab(/2\. スマートルーティング/);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('Google Chat (GDG)')).toBeInTheDocument();
+    });
+
+    // Shows missing webhookRef warning for "google_chat", comma warning, and shadowing warning
+    expect(screen.getByText(/配列 \(in\) に変換/)).toBeInTheDocument();
+    expect(screen.getByText(/優先度の高いルール「Google Chat Directs \(P40\)」が先に一致/)).toBeInTheDocument();
+    expect(screen.getAllByLabelText('Webhook Ref').length).toBeGreaterThanOrEqual(2);
+
+    // Click 1-click "配列 (in) に変換" and verify comma-separated typing works without losing trailing comma
+    fireEvent.click(screen.getByRole('button', { name: '配列 (in) に変換' }));
+    const valueInputs = screen.getAllByLabelText('Predicate value') as HTMLInputElement[];
+    const signalsInput = valueInputs.find((el) => el.value.includes('direct_message'));
+    expect(signalsInput).toBeDefined();
+    fireEvent.change(signalsInput!, { target: { value: 'direct_message, direct_mention, ' } });
+    expect(signalsInput!.value).toBe('direct_message, direct_mention, ');
+
+    // Save rules and confirm normalized array was persisted
+    fireEvent.click(screen.getByRole('button', { name: /変更を保存/ }));
+    await waitFor(() => {
+      expect(state.calls.some((c) => c.path === '/v2/routing/rules' && c.method === 'PUT')).toBe(true);
+    });
+    const saveCall = state.calls.find((c) => c.path === '/v2/routing/rules' && c.method === 'PUT');
+    const savedRules = ((saveCall?.body as { routingTable: { rules: Array<{ id: string; when: { rules: Array<{ field: string; op: string; value: unknown }> } }> } }).routingTable.rules);
+    const gdgRule = savedRules.find((r) => r.id === 'gdg-gchat');
+    const sigPred = gdgRule?.when.rules.find((p) => p.field === 'signals');
+    expect(sigPred?.op).toBe('in');
+    expect(sigPred?.value).toEqual(['direct_message', 'direct_mention']);
+  });
 });

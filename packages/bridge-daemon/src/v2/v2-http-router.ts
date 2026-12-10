@@ -26,6 +26,7 @@ import {
   type InMemoryDomainEventBus,
   type ManageConfigUseCase,
   type OutboxBatchStatus,
+  type ReconcileOutboxRoutingUseCase,
   type ReplayOutboxBatchUseCase,
 } from '@orca-social-bridge/application';
 import {
@@ -74,6 +75,7 @@ export interface V2HttpContext {
   dryRunUseCase: EvaluateRoutingDryRunUseCase;
   flushOutboxUseCase: FlushDueOutboxUseCase;
   replayOutboxUseCase: ReplayOutboxBatchUseCase;
+  reconcileOutboxRoutingUseCase?: ReconcileOutboxRoutingUseCase;
   db?: DatabaseSync;
   dbFile?: string | null;
   commRepo?: UnifiedSqliteCommunicationRepository;
@@ -637,11 +639,12 @@ export class V2HttpRouter {
           patch: { 'routing.table': parsedTable },
           summary,
         });
-        this.ctx.topologyInspector.invalidateCache();
+        const reconcileError = await this.finalizeCommittedConfigUpdate();
         sendJson(res, 200, {
           ok: true,
           revisionId: revision.revisionId,
           routingTable: parsedTable,
+          ...(reconcileError ? { reconcileError } : {}),
         });
       } catch (err) {
         this.sendConfigError(res, err);
@@ -1110,8 +1113,12 @@ export class V2HttpRouter {
               ? obj.summary.trim()
               : 'Updated configuration',
         });
-        this.ctx.topologyInspector.invalidateCache();
-        sendJson(res, 200, { ok: true, revision });
+        const reconcileError = await this.finalizeCommittedConfigUpdate();
+        sendJson(res, 200, {
+          ok: true,
+          revision,
+          ...(reconcileError ? { reconcileError } : {}),
+        });
       } catch (err) {
         this.sendConfigError(res, err);
       }
@@ -1148,8 +1155,12 @@ export class V2HttpRouter {
             typeof obj.expectedRevision === 'number' ? obj.expectedRevision : undefined,
           summary: typeof obj.summary === 'string' ? obj.summary : undefined,
         });
-        this.ctx.topologyInspector.invalidateCache();
-        sendJson(res, 200, { ok: true, revision });
+        const reconcileError = await this.finalizeCommittedConfigUpdate();
+        sendJson(res, 200, {
+          ok: true,
+          revision,
+          ...(reconcileError ? { reconcileError } : {}),
+        });
       } catch (err) {
         this.sendConfigError(res, err);
       }
@@ -1180,8 +1191,12 @@ export class V2HttpRouter {
             typeof obj.expectedRevision === 'number' ? obj.expectedRevision : undefined,
           summary: typeof obj.summary === 'string' ? obj.summary : undefined,
         });
-        this.ctx.topologyInspector.invalidateCache();
-        sendJson(res, 200, { ok: true, revision });
+        const reconcileError = await this.finalizeCommittedConfigUpdate();
+        sendJson(res, 200, {
+          ok: true,
+          revision,
+          ...(reconcileError ? { reconcileError } : {}),
+        });
       } catch (err) {
         this.sendConfigError(res, err);
       }
@@ -1453,6 +1468,29 @@ export class V2HttpRouter {
     sendJson(res, 200, rpcResponse);
   }
 
+  private async finalizeCommittedConfigUpdate(): Promise<string | null> {
+    this.ctx.topologyInspector.invalidateCache();
+    if (!this.ctx.reconcileOutboxRoutingUseCase) return null;
+    try {
+      const reconciled = await this.ctx.reconcileOutboxRoutingUseCase.execute();
+      if (reconciled.reroutedCount > 0 || reconciled.canceledCount > 0) {
+        this.ctx.sseHub.broadcast('outbox', {
+          action: 'routing_reconciled',
+          reroutedCount: reconciled.reroutedCount,
+          canceledCount: reconciled.canceledCount,
+        });
+      }
+      return null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'outbox_reconciliation_failed';
+      this.ctx.sseHub.broadcast('outbox', {
+        action: 'routing_reconcile_failed',
+        error: message,
+      });
+      return message;
+    }
+  }
+
   private async buildMaskedWebhooksList(): Promise<{
     webhooks: Array<{
       botId: string;
@@ -1464,10 +1502,12 @@ export class V2HttpRouter {
       maskedSecret: string | null;
       updatedAt: string | null;
       lastTestResult: WebhookTestRecord | null;
+      referencedByBots?: string[];
     }>;
     optIn: {
       explicit: boolean;
       optInBotIds: string[];
+      error?: string;
     };
   }> {
     const metadata = this.ctx.secretVault.listMetadata();
@@ -1519,6 +1559,8 @@ export class V2HttpRouter {
       }
     }
 
+    // Surface every webhookRef referenced in routing rules (including missing non-bot refs such as "google_chat")
+    const referencedByBotsMap = new Map<string, Set<string>>();
     const snap = await this.ctx.manageConfig.getSnapshot();
     let ruleTargetBots = new Set<string>();
     let webhookRefToBot = new Map<string, string>();
@@ -1531,20 +1573,27 @@ export class V2HttpRouter {
         webhookRefToBot = extracted.webhookRefToBot;
 
         const addRuleTarget = (targetBotId: string, webhookRef: string) => {
-          if (byBot.has(webhookRef)) return;
+          let botSet = referencedByBotsMap.get(webhookRef);
+          if (!botSet) {
+            botSet = new Set<string>();
+            referencedByBotsMap.set(webhookRef, botSet);
+          }
+          botSet.add(targetBotId);
           if (!webhookRefToBot.has(webhookRef)) {
             webhookRefToBot.set(webhookRef, targetBotId);
           }
-          byBot.set(webhookRef, {
-            urlConfigured: false,
-            maskedUrl: null,
-            secretConfigured: false,
-            maskedSecret: null,
-            updatedAt: null,
-          });
+          if (!byBot.has(webhookRef)) {
+            byBot.set(webhookRef, {
+              urlConfigured: false,
+              maskedUrl: null,
+              secretConfigured: false,
+              maskedSecret: null,
+              updatedAt: null,
+            });
+          }
         };
         for (const r of table.rules) {
-          if (r.action.type === 'deliver') {
+          if (r.enabled && r.action.type === 'deliver') {
             addRuleTarget(r.action.targetBotId, r.action.webhookRef);
           }
         }
@@ -1591,12 +1640,14 @@ export class V2HttpRouter {
     const webhooks = [...byBot.entries()]
       .map(([ref, entry]) => {
         const resolvedBotId = webhookRefToBot.get(ref) ?? ref;
+        const refs = referencedByBotsMap.get(ref);
         return {
           botId: resolvedBotId,
           webhookRef: ref,
           optedIn: invalidOptInConfig ? false : optInState.optInSet.has(resolvedBotId),
           ...entry,
           lastTestResult: this.webhookTests.get(ref) ?? this.webhookTests.get(resolvedBotId) ?? null,
+          ...(refs && refs.size > 0 ? { referencedByBots: [...refs].sort() } : {}),
         };
       })
       .sort((a, b) => a.botId.localeCompare(b.botId) || a.webhookRef.localeCompare(b.webhookRef));

@@ -339,9 +339,49 @@ export function RuleNodeEditor({
   }
 
   // Leaf predicate
-  const leaf = node as RuleLeafPredicate;
+  return (
+    <RuleLeafPredicateEditor
+      leaf={node as RuleLeafPredicate}
+      manifests={manifests}
+      observed={observed}
+      onChange={onChange}
+      onRemove={onRemove}
+    />
+  );
+}
+
+interface RuleLeafPredicateEditorProps {
+  leaf: RuleLeafPredicate;
+  manifests: SourceManifest[];
+  observed?: ObservedEntitiesPayload;
+  onChange: (next: RuleNode) => void;
+  onRemove?: () => void;
+}
+
+function RuleLeafPredicateEditor({
+  leaf,
+  manifests,
+  observed,
+  onChange,
+  onRemove,
+}: RuleLeafPredicateEditorProps) {
+  const fieldCatalog = React.useMemo(() => buildFieldCatalog(manifests), [manifests]);
+  const datalistId = React.useId();
   const descriptor = fieldCatalog.find((d) => d.field === leaf.field);
   const candidates = getCandidateValuesForField(leaf.field, manifests, observed);
+  const valueType = descriptor?.valueType ?? 'string';
+
+  const formattedValue = formatRuleValueToInput(leaf.value);
+  const [rawInput, setRawInput] = React.useState(formattedValue);
+
+  React.useEffect(() => {
+    const parsedCurrent = parseInputToRuleValue(rawInput, leaf.op, valueType);
+    if (JSON.stringify(parsedCurrent) !== JSON.stringify(leaf.value)) {
+      setRawInput(formattedValue);
+    }
+    // Only re-sync from external prop updates when leaf.value / leaf.op / valueType change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [formattedValue, leaf.op, valueType]);
 
   return (
     <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-stretch sm:items-center gap-2 sm:gap-1.5 rounded-md border border-border bg-card p-2.5 sm:p-2">
@@ -351,7 +391,15 @@ export function RuleNodeEditor({
         value={leaf.field}
         onChange={(e) => {
           const nextField = e.target.value as RuleFieldPath;
-          onChange({ ...leaf, field: nextField });
+          const nextDescriptor = fieldCatalog.find((d) => d.field === nextField);
+          const nextValueType = nextDescriptor?.valueType ?? 'string';
+          onChange({
+            ...leaf,
+            field: nextField,
+            ...(leaf.op !== 'exists'
+              ? { value: parseInputToRuleValue(rawInput, leaf.op, nextValueType) }
+              : {}),
+          });
         }}
       >
         {!descriptor && <option value={leaf.field}>{leaf.field}</option>}
@@ -371,7 +419,8 @@ export function RuleNodeEditor({
           if (nextOp === 'exists') {
             onChange({ op: 'exists', field: leaf.field, value: true });
           } else {
-            onChange({ ...leaf, op: nextOp });
+            const nextValue = parseInputToRuleValue(rawInput, nextOp, valueType);
+            onChange({ ...leaf, op: nextOp, value: nextValue });
           }
         }}
       >
@@ -403,15 +452,13 @@ export function RuleNodeEditor({
                 ? 'comma-separated values'
                 : 'value'
             }
-            value={formatRuleValueToInput(leaf.value)}
+            value={rawInput}
             onChange={(e) => {
+              const nextRaw = e.target.value;
+              setRawInput(nextRaw);
               onChange({
                 ...leaf,
-                value: parseInputToRuleValue(
-                  e.target.value,
-                  leaf.op,
-                  descriptor?.valueType ?? 'string',
-                ),
+                value: parseInputToRuleValue(nextRaw, leaf.op, valueType),
               });
             }}
           />
