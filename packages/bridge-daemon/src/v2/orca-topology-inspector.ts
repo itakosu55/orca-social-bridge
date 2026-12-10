@@ -3,7 +3,13 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { PollerRuntimeState, SecretMetadata } from '@orca-social-bridge/application';
-import type { RoutingTable } from '@orca-social-bridge/domain';
+import {
+  collectVaultWebhookBots,
+  extractDeliverTargetsFromRoutingTable,
+  resolveEffectiveWebhookBotOptIn,
+  type RoutingTable,
+  type WebhookBotOptInConfig,
+} from '@orca-social-bridge/domain';
 import type { ExtensionLiveStatus } from '../adapters/extension-heartbeat.js';
 import type { McpClientTelemetryRecord } from './mcp-registry.js';
 
@@ -111,12 +117,18 @@ export interface TopologyEdge {
   label?: string;
 }
 
+export interface TopologyWebhookOptInSummary {
+  explicit: boolean;
+  optInBotIds: string[];
+}
+
 export interface OrcaTopologySnapshot {
   inspectedAt: string;
   cached: boolean;
   nodes: TopologyNode[];
   edges: TopologyEdge[];
   warnings: TopologyWarning[];
+  webhookOptIn: TopologyWebhookOptInSummary;
   extension: ExtensionLiveStatus | null;
   pollers: PollerRuntimeState[];
   mcpClients: McpClientTelemetryRecord[];
@@ -144,6 +156,7 @@ export interface OrcaTopologyInspectorOptions {
   getExtensionStatus?: () => ExtensionLiveStatus;
   getPollersStatus?: () => Promise<PollerRuntimeState[]> | PollerRuntimeState[];
   getRoutingTable?: () => Promise<RoutingTable> | RoutingTable;
+  getWebhookBotOptIn?: () => Promise<WebhookBotOptInConfig | null> | WebhookBotOptInConfig | null;
   getVaultSecretsMetadata?: () => Promise<SecretMetadata[]> | SecretMetadata[];
   getMcpClients?: () => McpClientTelemetryRecord[];
 }
@@ -461,6 +474,7 @@ export class OrcaTopologyInspector {
       defaultAction: { type: 'store_only' as const },
       rules: [],
     };
+    const storedOptIn = (await this.options.getWebhookBotOptIn?.()) ?? null;
     const secretMeta = (await this.options.getVaultSecretsMetadata?.()) ?? [];
     const mcpClients = this.options.getMcpClients?.() ?? [];
 
@@ -469,74 +483,132 @@ export class OrcaTopologyInspector {
     const extension = this.options.getExtensionStatus?.() ?? null;
 
     // Collect target bots and webhookRef -> targetBotId correlations from Smart Router rules
-    const ruleTargetBots = new Set<string>();
-    const webhookRefToBot = new Map<string, string>();
-    for (const rule of routingTable.rules) {
-      if (rule.enabled && rule.action.type === 'deliver') {
-        ruleTargetBots.add(rule.action.targetBotId);
-        if (!webhookRefToBot.has(rule.action.webhookRef)) {
-          webhookRefToBot.set(rule.action.webhookRef, rule.action.targetBotId);
-        }
-      }
-    }
-    if (routingTable.defaultAction.type === 'deliver') {
-      ruleTargetBots.add(routingTable.defaultAction.targetBotId);
-      if (!webhookRefToBot.has(routingTable.defaultAction.webhookRef)) {
-        webhookRefToBot.set(routingTable.defaultAction.webhookRef, routingTable.defaultAction.targetBotId);
-      }
-    }
+    const { ruleTargetBots, webhookRefToBot } = extractDeliverTargetsFromRoutingTable(routingTable);
 
     // Collect configured Vault webhooks (`webhook.<ref>.url`), correlated to targetBotId
-    const vaultWebhookBots = new Set<string>();
-    for (const meta of secretMeta) {
-      const m = /^webhook\.([^.]+)\.url$/.exec(meta.key);
-      if (m && meta.configured) {
-        const ref = m[1]!;
-        vaultWebhookBots.add(webhookRefToBot.get(ref) ?? ref);
-      }
-    }
+    const { vaultWebhookBots, vaultSecretBots } = collectVaultWebhookBots(secretMeta, webhookRefToBot);
 
-    // Drift detection
-    for (const botId of vaultWebhookBots) {
+    // Resolve explicit opt-in or legacy auto-inheritance from Vault + routing rules
+    const optInState = resolveEffectiveWebhookBotOptIn({
+      storedConfig: storedOptIn,
+      vaultWebhookBots,
+      ruleTargetBots,
+    });
+
+    // Build unified bot set before drift evaluation
+    const allBots = new Set<string>([
+      ...orca.bots.map((b) => b.name),
+      ...optInState.optInBotIds,
+      ...vaultWebhookBots,
+      ...ruleTargetBots,
+      ...orca.automations
+        .filter((a) => Boolean(a.bot) && a.triggerType === 'webhook')
+        .map((a) => a.bot!),
+      ...mcpClients.map((c) => c.botId).filter((b) => b !== 'unknown'),
+    ]);
+
+    // Drift detection (opt-in aware)
+    for (const botId of allBots) {
+      const isOptedIn = optInState.optInSet.has(botId);
+      const hasVaultUrl = vaultWebhookBots.has(botId);
+      const isRuleTarget = ruleTargetBots.has(botId);
+      const orcaHooks = Object.hasOwn(orca.webhooksByBot, botId) ? orca.webhooksByBot[botId]! : [];
       const botAutomations = orca.automations.filter((a) => a.bot === botId);
-      if (orca.available && botAutomations.length > 0 && botAutomations.every((a) => !a.enabled)) {
-        warnings.push({
-          code: 'webhook_target_automation_disabled',
-          severity: 'warning',
-          message: `Daemon has a webhook configured for bot "${botId}", but its Orca automation(s) are disabled.`,
-          entityId: botId,
-        });
-      }
-    }
+      const botWebhookAutomations = botAutomations.filter((a) => a.triggerType === 'webhook');
+      const hasOrcaWebhook = orcaHooks.length > 0 || botWebhookAutomations.length > 0;
+      const clientStats = mcpClients.find((c) => c.botId === botId);
 
-    for (const botId of ruleTargetBots) {
-      if (!vaultWebhookBots.has(botId)) {
-        warnings.push({
-          code: 'rule_target_missing_vault_webhook',
-          severity: 'warning',
-          message: `Routing rule targets bot "${botId}", but no webhook URL is configured in Vault.`,
-          entityId: botId,
-        });
-      }
-    }
+      if (isOptedIn) {
+        if (isRuleTarget && !hasVaultUrl) {
+          warnings.push({
+            code: 'rule_target_missing_vault_webhook',
+            severity: 'warning',
+            message: `Routing rule targets bot "${botId}", but no webhook URL is configured in Vault.`,
+            entityId: botId,
+          });
+        } else if (!hasVaultUrl) {
+          warnings.push(
+            hasOrcaWebhook
+              ? {
+                  code: 'opted_in_bot_missing_vault_webhook',
+                  severity: 'warning',
+                  message: `Opted-in bot "${botId}" has an Orca webhook, but no webhook URL is configured in Daemon Vault.`,
+                  entityId: botId,
+                }
+              : {
+                  code: 'opted_in_bot_missing_webhook',
+                  severity: 'warning',
+                  message: `Opted-in bot "${botId}" has no webhook configured in Daemon Vault or Orca.`,
+                  entityId: botId,
+                },
+          );
+        }
 
-    for (const bot of orca.bots) {
-      const orcaHooks = orca.webhooksByBot[bot.name] ?? [];
-      if (!vaultWebhookBots.has(bot.name) && orcaHooks.length === 0) {
-        warnings.push({
-          code: 'bot_missing_webhook',
-          severity: 'info',
-          message: `Orca bot "${bot.name}" has no webhook configured in Daemon Vault or Orca.`,
-          entityId: bot.name,
-        });
+        if (orca.available && hasVaultUrl) {
+          if (!hasOrcaWebhook) {
+            warnings.push({
+              code: 'vault_webhook_missing_orca_automation',
+              severity: 'warning',
+              message: `Daemon has a webhook configured for opted-in bot "${botId}", but no webhook automation was found in Orca.`,
+              entityId: botId,
+            });
+          } else if (
+            (botWebhookAutomations.length > 0 && botWebhookAutomations.every((a) => !a.enabled)) ||
+            (botWebhookAutomations.length === 0 && orcaHooks.length > 0 && orcaHooks.every((h) => h.enabled === false))
+          ) {
+            warnings.push({
+              code: 'webhook_target_automation_disabled',
+              severity: 'warning',
+              message: `Daemon has a webhook configured for bot "${botId}", but its Orca automation(s) are disabled.`,
+              entityId: botId,
+            });
+          }
+        }
+      } else {
+        if (isRuleTarget) {
+          warnings.push({
+            code: 'rule_target_not_opted_in',
+            severity: 'error',
+            message: `Routing rule targets bot "${botId}", which is not opted in for Webhook delivery.`,
+            entityId: botId,
+          });
+          if (!hasVaultUrl) {
+            warnings.push({
+              code: 'rule_target_missing_vault_webhook',
+              severity: 'warning',
+              message: `Routing rule targets bot "${botId}", but no webhook URL is configured in Vault.`,
+              entityId: botId,
+            });
+          }
+        }
+
+        if (hasOrcaWebhook) {
+          warnings.push({
+            code: 'orca_webhook_bot_not_opted_in',
+            severity: 'warning',
+            message: hasVaultUrl
+              ? `Bot "${botId}" has a webhook in Orca and Daemon Vault, but Webhook opt-in is disabled.`
+              : `Bot "${botId}" has an Orca webhook automation, but is not opted in on Daemon (opt-in candidate).`,
+            entityId: botId,
+          });
+        } else if (hasVaultUrl) {
+          warnings.push({
+            code: 'vault_webhook_bot_opted_out',
+            severity: 'info',
+            message: `Bot "${botId}" has a webhook URL stored in Daemon Vault, but Webhook opt-in is OFF.`,
+            entityId: botId,
+          });
+        }
       }
-      const toolsInfo = orca.toolsByBot[bot.name];
-      if (toolsInfo && toolsInfo.problems.length > 0) {
+
+      const isRelevantToBridge = isOptedIn || hasOrcaWebhook || isRuleTarget || Boolean(clientStats);
+      const toolsInfo = Object.hasOwn(orca.toolsByBot, botId) ? orca.toolsByBot[botId] : undefined;
+      if (isRelevantToBridge && toolsInfo && toolsInfo.problems.length > 0) {
         warnings.push({
           code: 'bot_mcp_tool_problem',
           severity: 'warning',
-          message: `Bot "${bot.name}" reported MCP tool problem(s): ${toolsInfo.problems.join('; ')}`,
-          entityId: bot.name,
+          message: `Bot "${botId}" reported MCP tool problem(s): ${toolsInfo.problems.join('; ')}`,
+          entityId: botId,
         });
       }
     }
@@ -607,32 +679,65 @@ export class OrcaTopologyInspector {
     }
 
     // Bots
-    const allBots = new Set<string>([
-      ...orca.bots.map((b) => b.name),
-      ...vaultWebhookBots,
-      ...ruleTargetBots,
-      ...mcpClients.map((c) => c.botId).filter((b) => b !== 'unknown'),
-    ]);
-
-    for (const botId of allBots) {
+    for (const botId of [...allBots].sort((a, b) => a.localeCompare(b))) {
       const orcaBot = orca.bots.find((b) => b.name === botId);
       const clientStats = mcpClients.find((c) => c.botId === botId);
+      const isOptedIn = optInState.optInSet.has(botId);
+      const hasVaultUrl = vaultWebhookBots.has(botId);
+      const hasVaultSecret = vaultSecretBots.has(botId);
+      const isRuleTarget = ruleTargetBots.has(botId);
+      const orcaHooks = Object.hasOwn(orca.webhooksByBot, botId) ? orca.webhooksByBot[botId]! : [];
+      const botWebhookAutomations = orca.automations.filter(
+        (a) => a.bot === botId && a.triggerType === 'webhook',
+      );
+      const hasOrcaWebhook = orcaHooks.length > 0 || botWebhookAutomations.length > 0;
+      const hasEnabledOrcaWebhook =
+        orcaHooks.some((h) => h.enabled !== false) || botWebhookAutomations.some((a) => a.enabled);
+      const visibleByDefault = isOptedIn || hasOrcaWebhook || isRuleTarget;
+      const category = isOptedIn
+        ? 'opted_in'
+        : hasOrcaWebhook
+          ? 'orca_webhook_candidate'
+          : isRuleTarget
+            ? 'rule_referenced'
+            : hasVaultUrl
+              ? 'vault_remnant_off'
+              : 'unrelated';
+
       addNode({
         id: `bot:${botId}`,
         kind: 'bot',
         label: botId,
-        status: orcaBot?.status ?? (vaultWebhookBots.has(botId) ? 'configured' : 'referenced'),
+        status:
+          orcaBot?.status ??
+          (isOptedIn
+            ? hasVaultUrl
+              ? 'configured'
+              : 'opted_in'
+            : isRuleTarget
+              ? 'misconfigured'
+              : hasVaultUrl
+                ? 'opted_out'
+                : 'referenced'),
         meta: {
-          vaultWebhookConfigured: vaultWebhookBots.has(botId),
+          optedIn: isOptedIn,
+          optInExplicit: optInState.explicit,
+          vaultWebhookConfigured: hasVaultUrl,
+          vaultSecretConfigured: hasVaultSecret,
           orcaManaged: Boolean(orcaBot),
+          orcaWebhookDetected: hasOrcaWebhook,
+          orcaWebhookEnabled: hasEnabledOrcaWebhook,
+          ruleReferenced: isRuleTarget,
+          visibleByDefault,
+          category,
           mcpTotalCalls: clientStats?.totalCalls ?? 0,
         },
       });
 
-      if (ruleTargetBots.has(botId)) {
+      if (isRuleTarget) {
         edges.push({ from: 'router:smart', to: `bot:${botId}`, kind: 'routes_to' });
       }
-      if (vaultWebhookBots.has(botId)) {
+      if (isOptedIn && hasVaultUrl) {
         edges.push({ from: 'router:smart', to: `bot:${botId}`, kind: 'delivers_webhook' });
       }
       if (clientStats) {
@@ -667,6 +772,10 @@ export class OrcaTopologyInspector {
       nodes,
       edges,
       warnings,
+      webhookOptIn: {
+        explicit: optInState.explicit,
+        optInBotIds: optInState.optInBotIds,
+      },
       extension,
       pollers,
       mcpClients,

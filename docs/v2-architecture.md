@@ -213,7 +213,8 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
 | `/v2/routing/rules` | `GET` | — | `{ ok: true, revisionId, routingTable }` |
 | `/v2/routing/rules` | `PUT` | `{ routingTable, expectedRevision?, summary? }` | `{ ok: true, revisionId, routingTable }` (`409` on revision conflict) |
 | `/v2/routing/dry-run` | `POST` | `{ envelope? \| (source, itemKey), routingTable?, recentContextLimit?, maxDigestChars? }` | `{ ok: true, envelope, decision, matchedRule, targetBotId, debouncePolicy, evaluationTrace, previewPayload }` |
-| `/v2/webhooks` | `GET` | — | `{ ok: true, webhooks: [{ botId, webhookRef, urlConfigured, maskedUrl, secretConfigured, maskedSecret, updatedAt, lastTestResult }] }` |
+| `/v2/webhooks` | `GET` | — | `{ ok: true, webhooks: [{ botId, webhookRef, optedIn, urlConfigured, maskedUrl, secretConfigured, maskedSecret, updatedAt, lastTestResult }], optIn: { explicit, optInBotIds } }` |
+| `/v2/webhooks/:botId/opt-in` | `PUT` | `{ optedIn: boolean, expectedRevision? }` | Updates `orca.webhook_bots` opt-in list in revisioned SQLite config (`ManageConfigUseCase`) |
 | `/v2/webhooks/:botId` | `PUT` | `{ url?, signingSecret? }` | Updates `FileSecretVault` (`0600`), returns masked metadata only |
 | `/v2/webhooks/:botId/test` | `POST` | — | Sends signed Standard Webhooks test ping; returns `{ botId, ok, statusCode, latencyMs, testedAt, error? }` |
 | `/v2/outbox` | `GET` | `?status=...&limit=100` | `{ ok: true, batches, counts: { pending, delivering, delivered, dead_letter, canceled } }` |
@@ -241,7 +242,7 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
 | `/v2/metrics` | `GET` | `?hours=24&pipeline=...&metric=...` | `{ ok: true, hours, fromBucketHour, toBucketHour, metrics }` |
 | `/v2/audit-events` | `GET` | `?source=...&targetBotId=...&eventType=...&limit=100` | `{ ok: true, count, events }` |
 | `/v2/mcp/clients` | `GET` | — | `{ ok: true, clients: McpClientTelemetryRecord[] }` |
-| `/v2/topology` | `GET` | `?refresh=1` | `{ ok: true, inspectedAt, cached, nodes, edges, warnings, extension, pollers, mcpClients, orca, agent }` |
+| `/v2/topology` | `GET` | `?refresh=1` | `{ ok: true, inspectedAt, cached, nodes, edges, warnings, webhookOptIn, extension, pollers, mcpClients, orca, agent }` |
 | `/v2/stream` | `GET` | SSE (`text/event-stream`) | Typed SSE events: `topology`, `outbox`, `poller`, `extension`, `metrics`, `config` + `: heartbeat` |
 
 ### 7.4 Daemon-Hosted `/mcp` Endpoint & Thin CLI Proxy
@@ -268,12 +269,12 @@ All `/v2/*`, `/v1/extension/heartbeat`, and `/mcp` endpoints enforce the **Local
 Once authenticated, `apps/web-console` opens `EventSource('/v2/stream', { withCredentials: true })` and automatically invalidates `@tanstack/react-query` caches on `topology`, `outbox`, `poller`, `extension`, `metrics`, and `config` events:
 
 1. **Topology & Live Connection Status (`トポロジ & 接続状況`)**:
-   - Interactive `@xyflow/react` graph covering Sources (Discord Extension 4-stage heartbeat, Google Chat poller, Gmail poller with `source.sync_requested` trigger edge to CLE, CLE 30-day MFA countdown), Daemon Core (`Smart Router & Outbox`, `Daemon /mcp & SQLite`), Orca Bots (with configuration drift indicators), and AI Agent MCP paths (distinguishing Orca-managed `/mcp` telemetry vs Direct MCP vs Built-in CLI/Skills).
-   - Right-side `Sheet` inspector drawer + Pending Outbox / Debounce queue table with 1-click **Flush Now** and **Cancel**.
+   - Interactive `@xyflow/react` graph (and mobile-default Card List View) covering Sources (Discord Extension 4-stage heartbeat, Google Chat poller, Gmail poller with `source.sync_requested` trigger edge to CLE, CLE 30-day MFA countdown), Daemon Core (`Smart Router & Outbox`, `Daemon /mcp & SQLite`), Opted-in / Candidate / Rule-referenced Orca Bots (hiding unrelated non-opted-in bots by default behind a **"対象外 Bot も表示"** toggle, with opt-in-aware Drift Diagnostics), and AI Agent MCP paths.
+   - Responsive `Sheet` inspector drawer (with 1-click opt-in action for candidate/excluded bots) + Pending Outbox / Debounce queue table with 1-click **Flush Now** and **Cancel**.
 2. **Smart Routing & Webhook Management (`スマートルーティング & Webhook 管理`)**:
-   - Recursive `RuleSpecification` AST builder dynamically generated from `GET /v2/manifests` (`SourceManifest` fields, `traitDefinitions`, and `observedEntities`) with priority reordering and raw AST JSON tab.
+   - Recursive `RuleSpecification` AST builder dynamically generated from `GET /v2/manifests` (`SourceManifest` fields, `traitDefinitions`, and `observedEntities`) with priority reordering, raw AST JSON tab, and warnings when targeting non-opted-in bots.
    - Dry-Run Routing Simulator (`POST /v2/routing/dry-run`) with sample envelope picker (`GET /v2/messages/recent`), step-by-step `RuleTraceNode` evaluation tree, Thin Trigger YAML preview, and character budget meter (`3,600` safe target vs `4,096` hard limit).
-   - Per-Bot Write-Only Webhook Vault editor & 1-click signed ping (`POST /v2/webhooks/:botId/test`).
+   - Per-Bot Webhook Opt-in (`orca.webhook_bots` in revisioned SQLite config, auto-inheriting legacy Vault/routing targets on first upgrade while preserving explicit empty selections), Write-Only Webhook Vault editor, and 1-click signed ping (`POST /v2/webhooks/:botId/test`).
 3. **Unified Settings & Auth Lifecycle (`設定・認証一元管理`)**:
    - `react-hook-form` + `zod` forms for source polling intervals, debounce timings, and filter settings (`PUT /v2/config`), per-source SQLite FTS5 retention policies (`full` / `windowed` / `metadata_only`) with manual FTS5 optimize & WAL checkpoint (`POST /v2/storage/maintenance`).
    - Write-Only Secret Vault rotation (`PUT /v2/secrets/:key`), Google Chat / Gmail OAuth re-authorization (`POST /v2/auth/google/:service/reauth`), concurrency-locked headed CLE MFA browser launcher (`POST /v2/auth/cle/launch`), Safe JSON Export/Import, and 1-click Revision Rollback.

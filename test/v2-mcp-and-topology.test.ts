@@ -289,12 +289,13 @@ describe('Daemon /mcp telemetry, McpDaemonProxyHandler & OrcaTopologyInspector',
     expect(snap1.orca.available).toBe(true);
     expect(snap1.orca.bots.map((b) => b.name)).toEqual(['inbox-router', 'academic-bot']);
 
-    // Drift warnings detected
+    // Drift warnings detected (academic-bot is unrelated -> zero warnings for it)
     const warningCodes = snap1.warnings.map((w) => w.code);
     expect(warningCodes).toContain('webhook_target_automation_disabled');
     expect(warningCodes).toContain('rule_target_missing_vault_webhook');
-    expect(warningCodes).toContain('bot_missing_webhook');
-    expect(warningCodes).toContain('bot_mcp_tool_problem');
+    expect(warningCodes).not.toContain('bot_missing_webhook');
+    expect(snap1.warnings.some((w) => w.entityId === 'academic-bot')).toBe(false);
+    expect(snap1.nodes.find((n) => n.id === 'bot:academic-bot')?.meta.visibleByDefault).toBe(false);
 
     // Secret redaction on mcp_config.json
     const serialized = JSON.stringify(snap1);
@@ -429,5 +430,197 @@ describe('Daemon /mcp telemetry, McpDaemonProxyHandler & OrcaTopologyInspector',
     expect(snap.orca.webhooksByBot['Router Bot']?.[0]?.id).toBe('wh_12345');
     expect(snap.warnings.filter((w) => w.code === 'rule_target_missing_vault_webhook')).toHaveLength(0);
     expect(snap.nodes.some((n) => n.id === 'bot:default')).toBe(false);
+  });
+
+  it('enforces opt-in Drift Diagnostics rules (2-A) and topology visibility metadata across all bot categories', async () => {
+    const dir = makeTempDir();
+    const inspector = new OrcaTopologyInspector({
+      agentMcpConfigPath: join(dir, 'missing.json'),
+      agentPluginsDir: join(dir, 'missing-plugins'),
+      getWebhookBotOptIn: () => ({
+        version: 1,
+        optInBotIds: ['Alpha Bot', 'Ops Bot'],
+      }),
+      getVaultSecretsMetadata: () => [
+        { key: 'webhook.Alpha Bot.url', configured: true, maskedValue: 'ht****ab', updatedAt: '2026-12-09T00:00:00Z' },
+        { key: 'webhook.Dormant Bot.url', configured: true, maskedValue: 'ht****cd', updatedAt: '2026-12-09T00:00:00Z' },
+      ],
+      getRoutingTable: () => ({
+        version: 1,
+        defaultAction: { type: 'deliver', targetBotId: 'Rule Misconfig Bot', webhookRef: 'Rule Misconfig Bot' },
+        rules: [
+          {
+            id: 'r-alpha',
+            name: 'Route Alpha',
+            priority: 100,
+            enabled: true,
+            when: { op: 'eq', field: 'source', value: 'discord' },
+            action: { type: 'deliver', targetBotId: 'Alpha Bot', webhookRef: 'Alpha Bot' },
+          },
+        ],
+      }),
+      execRunner: async (_file, args) => {
+        const joined = args.join(' ');
+        if (joined.startsWith('bot list')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify([
+              { name: 'Alpha Bot', status: 'active' },
+              { name: 'Ops Bot', status: 'active' },
+              { name: 'Candidate Bot', status: 'active' },
+              { name: 'Unrelated Bot', status: 'active' },
+              { name: 'Dormant Bot', status: 'active' },
+            ]),
+          };
+        }
+        if (joined.startsWith('automations list')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify([
+              { id: 'a-alpha', bot: 'Alpha Bot', enabled: true, triggerType: 'webhook' },
+              { id: 'a-cand', bot: 'Candidate Bot', enabled: true, triggerType: 'webhook' },
+            ]),
+          };
+        }
+        if (joined.startsWith('webhooks list --bot Alpha Bot')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify([{ id: 'wh-alpha', name: 'Alpha Hook', enabled: true }]),
+          };
+        }
+        if (joined.startsWith('webhooks list --bot Candidate Bot')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify([{ id: 'wh-cand', name: 'Candidate Hook', enabled: true }]),
+          };
+        }
+        if (joined.startsWith('webhooks list')) {
+          return { exitCode: 0, stderr: '', stdout: JSON.stringify([]) };
+        }
+        if (joined.startsWith('bot tools --bot Alpha Bot')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({ own: ['orca-social-bridge'], inherited: [], problems: ['stale mcp url'] }),
+          };
+        }
+        if (joined.startsWith('bot tools')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify({ own: [], inherited: [], problems: [] }),
+          };
+        }
+        return { exitCode: 1, stderr: 'unknown', stdout: '' };
+      },
+    });
+
+    const snap = await inspector.inspect();
+    expect(snap.webhookOptIn).toEqual({
+      explicit: true,
+      optInBotIds: ['Alpha Bot', 'Ops Bot'],
+    });
+
+    // 1. Alpha Bot: opted-in, Vault + Orca configured, has MCP tool problem
+    const alphaNode = snap.nodes.find((n) => n.id === 'bot:Alpha Bot');
+    expect(alphaNode?.meta).toMatchObject({
+      optedIn: true,
+      visibleByDefault: true,
+      category: 'opted_in',
+    });
+    expect(snap.warnings.some((w) => w.entityId === 'Alpha Bot' && w.code === 'bot_mcp_tool_problem')).toBe(true);
+    expect(snap.edges.some((e) => e.to === 'bot:Alpha Bot' && e.kind === 'delivers_webhook')).toBe(true);
+
+    // 2. Ops Bot: opted-in, missing Vault & Orca webhook
+    expect(
+      snap.warnings.some((w) => w.entityId === 'Ops Bot' && w.code === 'opted_in_bot_missing_webhook'),
+    ).toBe(true);
+    expect(snap.nodes.find((n) => n.id === 'bot:Ops Bot')?.meta.visibleByDefault).toBe(true);
+
+    // 3. Candidate Bot: unopted, Orca webhook detected -> warning + visible by default
+    expect(
+      snap.warnings.some(
+        (w) => w.entityId === 'Candidate Bot' && w.code === 'orca_webhook_bot_not_opted_in',
+      ),
+    ).toBe(true);
+    expect(snap.nodes.find((n) => n.id === 'bot:Candidate Bot')?.meta).toMatchObject({
+      optedIn: false,
+      orcaWebhookDetected: true,
+      visibleByDefault: true,
+      category: 'orca_webhook_candidate',
+    });
+
+    // 4. Unrelated Bot: unopted, no Orca webhook, no rule, no Vault -> ZERO warnings & hidden by default
+    expect(snap.warnings.some((w) => w.entityId === 'Unrelated Bot')).toBe(false);
+    expect(snap.nodes.find((n) => n.id === 'bot:Unrelated Bot')?.meta).toMatchObject({
+      optedIn: false,
+      orcaWebhookDetected: false,
+      ruleReferenced: false,
+      visibleByDefault: false,
+      category: 'unrelated',
+    });
+
+    // 5. Rule Misconfig Bot: unopted, targeted by defaultAction -> error + visible by default
+    expect(
+      snap.warnings.some(
+        (w) =>
+          w.entityId === 'Rule Misconfig Bot' &&
+          w.code === 'rule_target_not_opted_in' &&
+          w.severity === 'error',
+      ),
+    ).toBe(true);
+    expect(snap.nodes.find((n) => n.id === 'bot:Rule Misconfig Bot')?.meta.visibleByDefault).toBe(true);
+
+    // 6. Dormant Bot: Vault URL remnant, opted-out, no Orca webhook, no rule -> info notice, no delivers_webhook edge
+    expect(
+      snap.warnings.some(
+        (w) => w.entityId === 'Dormant Bot' && w.code === 'vault_webhook_bot_opted_out',
+      ),
+    ).toBe(true);
+    expect(snap.edges.some((e) => e.to === 'bot:Dormant Bot' && e.kind === 'delivers_webhook')).toBe(false);
+    expect(snap.nodes.find((n) => n.id === 'bot:Dormant Bot')?.meta).toMatchObject({
+      optedIn: false,
+      vaultWebhookConfigured: true,
+      visibleByDefault: false,
+      category: 'vault_remnant_off',
+    });
+
+    // 7. Cron-only automation + Vault URL still warns missing webhook automation; prototype key 'constructor' is safe
+    const cronInspector = new OrcaTopologyInspector({
+      agentMcpConfigPath: join(dir, 'missing.json'),
+      agentPluginsDir: join(dir, 'missing-plugins'),
+      getWebhookBotOptIn: () => ({ version: 1, optInBotIds: ['Cron Bot', 'constructor'] }),
+      getVaultSecretsMetadata: () => [
+        { key: 'webhook.Cron Bot.url', configured: true, maskedValue: 'ht****cr', updatedAt: '2026-12-09T00:00:00Z' },
+      ],
+      execRunner: async (_file, args) => {
+        const joined = args.join(' ');
+        if (joined.startsWith('bot list')) {
+          return { exitCode: 0, stderr: '', stdout: JSON.stringify([{ name: 'Cron Bot', status: 'active' }]) };
+        }
+        if (joined.startsWith('automations list')) {
+          return {
+            exitCode: 0,
+            stderr: '',
+            stdout: JSON.stringify([{ id: 'cron-1', bot: 'Cron Bot', enabled: true, triggerType: 'cron' }]),
+          };
+        }
+        if (joined.startsWith('webhooks list')) return { exitCode: 0, stderr: '', stdout: '[]' };
+        if (joined.startsWith('bot tools')) {
+          return { exitCode: 0, stderr: '', stdout: JSON.stringify({ own: [], inherited: [], problems: [] }) };
+        }
+        return { exitCode: 1, stderr: '', stdout: '' };
+      },
+    });
+    const cronSnap = await cronInspector.inspect();
+    expect(
+      cronSnap.warnings.some(
+        (w) => w.entityId === 'Cron Bot' && w.code === 'vault_webhook_missing_orca_automation',
+      ),
+    ).toBe(true);
   });
 });

@@ -108,6 +108,31 @@ describe('Phase 3 Headless Browser Smoke E2E (Playwright + Ephemeral Daemon)', (
       config: makeConfig(dir),
       webConsoleDistDir: distDir,
       outboxFlushIntervalMs: 60_000,
+      topologyInspectorOptions: {
+        execRunner: async (_file, args) => {
+          const joined = args.join(' ');
+          if (joined.startsWith('bot list')) {
+            return {
+              exitCode: 0,
+              stderr: '',
+              stdout: JSON.stringify([
+                { name: 'community-bot', status: 'active' },
+                { name: 'Unrelated Bot', status: 'active' },
+              ]),
+            };
+          }
+          if (joined.startsWith('automations list')) {
+            return { exitCode: 0, stderr: '', stdout: JSON.stringify([]) };
+          }
+          if (joined.startsWith('webhooks list')) {
+            return { exitCode: 0, stderr: '', stdout: JSON.stringify([]) };
+          }
+          if (joined.startsWith('bot tools')) {
+            return { exitCode: 0, stderr: '', stdout: JSON.stringify({ own: [], inherited: [], problems: [] }) };
+          }
+          return { exitCode: 1, stderr: '', stdout: '' };
+        },
+      },
     });
     handles.push(handle);
     await seedE2eDaemon(handle);
@@ -193,6 +218,31 @@ describe('Phase 3 Headless Browser Smoke E2E (Playwright + Ephemeral Daemon)', (
       config: makeConfig(dir),
       webConsoleDistDir: distDir,
       outboxFlushIntervalMs: 60_000,
+      topologyInspectorOptions: {
+        execRunner: async (_file, args) => {
+          const joined = args.join(' ');
+          if (joined.startsWith('bot list')) {
+            return {
+              exitCode: 0,
+              stderr: '',
+              stdout: JSON.stringify([
+                { name: 'community-bot', status: 'active' },
+                { name: 'Unrelated Bot', status: 'active' },
+              ]),
+            };
+          }
+          if (joined.startsWith('automations list')) {
+            return { exitCode: 0, stderr: '', stdout: JSON.stringify([]) };
+          }
+          if (joined.startsWith('webhooks list')) {
+            return { exitCode: 0, stderr: '', stdout: JSON.stringify([]) };
+          }
+          if (joined.startsWith('bot tools')) {
+            return { exitCode: 0, stderr: '', stdout: JSON.stringify({ own: [], inherited: [], problems: [] }) };
+          }
+          return { exitCode: 1, stderr: '', stdout: '' };
+        },
+      },
     });
     handles.push(handle);
     await seedE2eDaemon(handle);
@@ -251,10 +301,13 @@ describe('Phase 3 Headless Browser Smoke E2E (Playwright + Ephemeral Daemon)', (
       // Mobile bottom tab bar visible
       await page.getByTestId('mobile-bottom-nav').waitFor({ state: 'visible', timeout: 5_000 });
 
-      // 2. Screen 1 (Topology): Card List View active by default on mobile
+      // 2. Screen 1 (Topology): Card List View active by default on mobile; unrelated bot hidden until toggled
       await page.getByTestId('topology-card-list').waitFor({ state: 'visible', timeout: 5_000 });
       expect(await page.getByTestId('topology-graph-view').count()).toBe(0);
       await page.getByText('gmail:thread:e2e-t1').waitFor({ timeout: 5_000 });
+      expect(await page.getByTestId('topology-card-bot:Unrelated Bot').count()).toBe(0);
+      await page.getByTestId('toggle-excluded-bots').click();
+      await page.getByTestId('topology-card-bot:Unrelated Bot').waitFor({ state: 'visible', timeout: 5_000 });
       await assertNoHorizontalOverflow(page);
 
       // Tap a topology card -> opens bottom sheet -> close it

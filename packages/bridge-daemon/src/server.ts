@@ -101,9 +101,12 @@ import {
 import {
   DebounceWindow,
   parseRoutingTable,
+  parseWebhookBotOptInConfig,
+  WEBHOOK_BOTS_CONFIG_KEY,
   type CanonicalEnvelope,
 } from '@orca-social-bridge/domain';
 import {
+  ensureWebhookBotOptInMigrated,
   FileSecretVault,
   LEGACY_MIGRATION_NAME,
   LegacyConfigMigrator,
@@ -901,6 +904,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const v2FlushOutboxUseCase = new FlushDueOutboxUseCase({
     outboxRepo: v2OutboxRepo,
     communicationRepo: v2CommRepo,
+    configRepo: v2ConfigRepo,
     secretVault: v2SecretVault,
     webhookSink: v2WebhookSink,
     telemetryRepo: v2TelemetryRepo,
@@ -1012,8 +1016,17 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     getRoutingTable: async () => {
       const stored = v2ConfigRepo.getEntry<unknown>('routing.table');
       return stored
-        ? (stored as ReturnType<typeof import('@orca-social-bridge/domain').parseRoutingTable>)
+        ? parseRoutingTable(stored)
         : { version: 1, defaultAction: { type: 'store_only', reason: 'default' }, rules: [] };
+    },
+    getWebhookBotOptIn: () => {
+      const stored = v2ConfigRepo.getEntry<unknown>(WEBHOOK_BOTS_CONFIG_KEY);
+      if (stored === null || stored === undefined) return null;
+      try {
+        return parseWebhookBotOptInConfig(stored);
+      } catch {
+        return null;
+      }
     },
     getVaultSecretsMetadata: () => v2SecretVault.listMetadata(),
     getMcpClients: () => v2McpRegistry.listClients(),
@@ -3151,6 +3164,16 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         if (config.bridgeToken && !v2SecretVault.getSecret('bridge.token')) {
           v2SecretVault.setSecret('bridge.token', config.bridgeToken, new Date(v2NowMs()).toISOString());
         }
+      }
+      const optInMig = ensureWebhookBotOptInMigrated({
+        db: v2Db,
+        secretVault: v2SecretVault,
+        nowMs: v2NowMs,
+      });
+      if (optInMig.applied) {
+        logger.info(
+          `v2 Webhook 対象 Bot オプトインを引き継ぎました (bots=${optInMig.optInBotIds.join(', ') || 'none'})`,
+        );
       }
       attachmentManager.start();
       tracker.start();

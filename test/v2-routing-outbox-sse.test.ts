@@ -700,4 +700,206 @@ describe('Smart Router, Multi-Bot Webhook Sink, Outbox DLQ Replay & SSE /v2/stre
     expect(deliveredBatches.filter((b) => b.digest.includes('GChat round 1'))).toHaveLength(1);
     expect(deliveredBatches.filter((b) => b.digest.includes('GChat round 2'))).toHaveLength(1);
   });
+
+  it('auto-inherits webhook opt-in on upgrade, toggles via PUT /v2/webhooks/:botId/opt-in, and persists explicit empty array across restarts', async () => {
+    const dir = makeTempDir();
+    const dbFile = join(dir, 'bridge.sqlite');
+    const secretsFile = join(dir, 'secrets.json');
+    const authHeaders = {
+      'content-type': 'application/json',
+      authorization: 'Bearer optin-http-token-123',
+    };
+
+    const makeCfg = () =>
+      loadBridgeConfig(
+        {
+          PORT: '0',
+          BRIDGE_TOKEN: 'optin-http-token-123',
+          DRY_RUN: 'true',
+          DB_FILE: dbFile,
+          SECRETS_FILE: secretsFile,
+        },
+        { envFile: '__nonexistent__.env', cwd: dir },
+      );
+
+    const mockExecRunner = async (_file: string, args: readonly string[]) => {
+      const joined = args.join(' ');
+      if (joined.startsWith('bot list')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify([
+            { name: 'Alpha Bot', status: 'active' },
+            { name: 'Candidate Bot', status: 'active' },
+            { name: 'Unrelated Bot', status: 'active' },
+          ]),
+        };
+      }
+      if (joined.startsWith('automations list')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify([
+            { id: 'auto-alpha', bot: 'Alpha Bot', enabled: true, triggerType: 'webhook' },
+            { id: 'auto-cand', bot: 'Candidate Bot', enabled: true, triggerType: 'webhook' },
+          ]),
+        };
+      }
+      if (joined.startsWith('webhooks list --bot Alpha Bot')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify([{ id: 'wh-alpha', name: 'Alpha Hook', enabled: true }]),
+        };
+      }
+      if (joined.startsWith('webhooks list --bot Candidate Bot')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify([{ id: 'wh-cand', name: 'Candidate Hook', enabled: true }]),
+        };
+      }
+      if (joined.startsWith('webhooks list')) {
+        return { exitCode: 0, stderr: '', stdout: JSON.stringify([]) };
+      }
+      if (joined.startsWith('bot tools')) {
+        return {
+          exitCode: 0,
+          stderr: '',
+          stdout: JSON.stringify({ own: [], inherited: [], problems: [] }),
+        };
+      }
+      return { exitCode: 1, stderr: '', stdout: '' };
+    };
+
+    // Seed pre-upgrade state (routing.table + Vault webhook, without orca.webhook_bots)
+    const preHandle = createBridgeServer({
+      config: makeCfg(),
+      outboxFlushIntervalMs: 60_000,
+      topologyInspectorOptions: { execRunner: mockExecRunner },
+    });
+    preHandle.v2.secretVault.setSecret('webhook.Alpha Bot.url', 'https://127.0.0.1:49901/hooks/wh_alpha');
+    await preHandle.v2.manageConfigUseCase.updateConfig({
+      patch: {
+        'routing.table': {
+          version: 1,
+          defaultAction: { type: 'store_only' },
+          rules: [
+            {
+              id: 'r-alpha',
+              name: 'Alpha Rule',
+              priority: 100,
+              enabled: true,
+              when: { op: 'eq', field: 'source', value: 'discord' },
+              action: { type: 'deliver', targetBotId: 'Alpha Bot', webhookRef: 'Alpha Bot' },
+            },
+          ],
+        },
+      },
+      summary: 'Pre-upgrade routing',
+    });
+
+    handles.push(preHandle);
+    const { url } = await preHandle.start();
+
+    // Auto-inherited Alpha Bot on start()
+    const topo1 = (await (await fetch(`${url}/v2/topology`, { headers: authHeaders })).json()) as {
+      webhookOptIn: { explicit: boolean; optInBotIds: string[] };
+      warnings: Array<{ code: string; entityId?: string }>;
+    };
+    expect(topo1.webhookOptIn).toEqual({ explicit: true, optInBotIds: ['Alpha Bot'] });
+    expect(topo1.warnings.some((w) => w.entityId === 'Unrelated Bot')).toBe(false);
+    expect(
+      topo1.warnings.some(
+        (w) => w.entityId === 'Candidate Bot' && w.code === 'orca_webhook_bot_not_opted_in',
+      ),
+    ).toBe(true);
+
+    // Toggle Candidate Bot ON via PUT /v2/webhooks/:botId/opt-in
+    const optOnRes = await fetch(`${url}/v2/webhooks/${encodeURIComponent('Candidate Bot')}/opt-in`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ optedIn: true }),
+    });
+    expect(optOnRes.status).toBe(200);
+    expect(await optOnRes.json()).toMatchObject({
+      ok: true,
+      botId: 'Candidate Bot',
+      optedIn: true,
+      webhookOptIn: { explicit: true, optInBotIds: ['Alpha Bot', 'Candidate Bot'] },
+    });
+
+    // Toggle Alpha Bot OFF (Vault URL stays, optedIn becomes false)
+    const optOffAlpha = await fetch(`${url}/v2/webhooks/${encodeURIComponent('Alpha Bot')}/opt-in`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ optedIn: false }),
+    });
+    expect(optOffAlpha.status).toBe(200);
+
+    const whListJson = (await (await fetch(`${url}/v2/webhooks`, { headers: authHeaders })).json()) as {
+      webhooks: Array<{ botId: string; optedIn: boolean; urlConfigured: boolean }>;
+      optIn: { explicit: boolean; optInBotIds: string[] };
+    };
+    expect(whListJson.optIn).toEqual({ explicit: true, optInBotIds: ['Candidate Bot'] });
+    expect(whListJson.webhooks.find((w) => w.botId === 'Alpha Bot')).toMatchObject({
+      optedIn: false,
+      urlConfigured: true,
+    });
+    expect(whListJson.webhooks.find((w) => w.botId === 'Candidate Bot')).toMatchObject({
+      optedIn: true,
+      urlConfigured: false,
+    });
+
+    // Boundary validation checks on PUT /v2/webhooks/:botId/opt-in
+    const badEncode = await fetch(`${url}/v2/webhooks/%ZZ/opt-in`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ optedIn: true }),
+    });
+    expect(badEncode.status).toBe(400);
+
+    const badRev = await fetch(`${url}/v2/webhooks/${encodeURIComponent('Alpha Bot')}/opt-in`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ optedIn: true, expectedRevision: '1' }),
+    });
+    expect(badRev.status).toBe(400);
+
+    const nonAsciiOptIn = await fetch(`${url}/v2/webhooks/${encodeURIComponent('運用 Bot')}/opt-in`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ optedIn: true }),
+    });
+    expect(nonAsciiOptIn.status).toBe(200);
+    await fetch(`${url}/v2/webhooks/${encodeURIComponent('運用 Bot')}/opt-in`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ optedIn: false }),
+    });
+
+    // Toggle Candidate Bot OFF as well -> explicit empty []
+    await fetch(`${url}/v2/webhooks/${encodeURIComponent('Candidate Bot')}/opt-in`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ optedIn: false }),
+    });
+
+    await preHandle.stop();
+    handles.pop();
+
+    // Restart daemon -> explicit empty [] is preserved (NOT re-inherited!)
+    const postHandle = createBridgeServer({
+      config: makeCfg(),
+      outboxFlushIntervalMs: 60_000,
+      topologyInspectorOptions: { execRunner: mockExecRunner },
+    });
+    handles.push(postHandle);
+    const { url: url2 } = await postHandle.start();
+
+    const topo2 = (await (await fetch(`${url2}/v2/topology`, { headers: authHeaders })).json()) as {
+      webhookOptIn: { explicit: boolean; optInBotIds: string[] };
+    };
+    expect(topo2.webhookOptIn).toEqual({ explicit: true, optInBotIds: [] });
+  });
 });

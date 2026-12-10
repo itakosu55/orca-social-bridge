@@ -1,4 +1,8 @@
-import { parseRoutingTable } from '@orca-social-bridge/domain';
+import {
+  parseRoutingTable,
+  parseWebhookBotOptInConfig,
+  WEBHOOK_BOTS_CONFIG_KEY,
+} from '@orca-social-bridge/domain';
 import type {
   ClockPort,
   ConfigRepositoryPort,
@@ -85,6 +89,9 @@ function stripSecretsForExport(value: unknown): unknown {
 function validateKnownConfigEntries(entries: Record<string, unknown>): void {
   if (entries['routing.table'] !== undefined) {
     parseRoutingTable(entries['routing.table']);
+  }
+  if (entries[WEBHOOK_BOTS_CONFIG_KEY] !== undefined) {
+    parseWebhookBotOptInConfig(entries[WEBHOOK_BOTS_CONFIG_KEY]);
   }
 }
 

@@ -104,6 +104,11 @@ export interface McpClientTelemetryRecord {
   >;
 }
 
+export interface TopologyWebhookOptInSummary {
+  explicit: boolean;
+  optInBotIds: string[];
+}
+
 export interface TopologyResponse {
   ok: boolean;
   inspectedAt: string;
@@ -127,6 +132,7 @@ export interface TopologyResponse {
     message: string;
     entityId?: string;
   }>;
+  webhookOptIn?: TopologyWebhookOptInSummary;
   extension: ExtensionLiveStatus | null;
   pollers: PollerRuntimeState[];
   mcpClients: McpClientTelemetryRecord[];
@@ -232,12 +238,19 @@ export interface WebhookTestRecord {
 export interface MaskedWebhookItem {
   botId: string;
   webhookRef: string;
+  optedIn?: boolean;
   urlConfigured: boolean;
   maskedUrl: string | null;
   secretConfigured: boolean;
   maskedSecret: string | null;
   updatedAt: string | null;
   lastTestResult: WebhookTestRecord | null;
+}
+
+export interface WebhooksListResponse {
+  ok: boolean;
+  webhooks: MaskedWebhookItem[];
+  optIn?: TopologyWebhookOptInSummary;
 }
 
 export interface ConfigSnapshotResponse {

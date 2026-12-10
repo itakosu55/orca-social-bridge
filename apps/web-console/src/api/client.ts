@@ -24,6 +24,8 @@ import type {
   StoragePolicyItem,
   StorageStats,
   TopologyResponse,
+  TopologyWebhookOptInSummary,
+  WebhooksListResponse,
   WebhookTestRecord,
 } from './types';
 
@@ -207,7 +209,21 @@ export const api = {
     );
   },
 
-  getWebhooks: () => apiFetch<{ ok: boolean; webhooks: MaskedWebhookItem[] }>('/v2/webhooks'),
+  getWebhooks: () => apiFetch<WebhooksListResponse>('/v2/webhooks'),
+  setWebhookBotOptIn: (botId: string, optedIn: boolean, expectedRevision?: number) =>
+    apiFetch<{
+      ok: boolean;
+      botId: string;
+      optedIn: boolean;
+      revisionId: number;
+      webhookOptIn: TopologyWebhookOptInSummary;
+    }>(`/v2/webhooks/${encodeURIComponent(botId)}/opt-in`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        optedIn,
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      }),
+    }),
   updateWebhook: (botId: string, payload: { url?: string; signingSecret?: string }) =>
     apiFetch<{ ok: boolean; botId: string; webhook: MaskedWebhookItem | null }>(
       `/v2/webhooks/${encodeURIComponent(botId)}`,

@@ -1,14 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildThinTriggerPayload,
+  collectVaultWebhookBots,
   DebounceWindow,
   deriveConversationThread,
   evaluateRoutingTable,
   evaluateRule,
   extractBestEnvelopeText,
+  extractDeliverTargetsFromRoutingTable,
   parseCanonicalEnvelope,
   parseRoutingTable,
   parseSourceManifest,
+  parseWebhookBotOptInConfig,
+  resolveEffectiveWebhookBotOptIn,
   type CanonicalEnvelope,
   type RoutingTable,
 } from '@orca-social-bridge/domain';
@@ -486,5 +490,98 @@ describe('packages/domain: ThinTriggerDigest formatter', () => {
       recentContext,
     });
     expect(tight.digest.length).toBeLessThanOrEqual(512);
+  });
+});
+
+describe('packages/domain: WebhookBotOptInConfig & Legacy Auto-Inheritance', () => {
+  it('validates, deduplicates, and preserves explicit empty optInBotIds', () => {
+    expect(
+      parseWebhookBotOptInConfig({
+        version: 1,
+        optInBotIds: [' Alpha Bot ', 'Ops Bot', '運用 Bot', 'Alpha Bot'],
+      }),
+    ).toEqual({
+      version: 1,
+      optInBotIds: ['Alpha Bot', 'Ops Bot', '運用 Bot'],
+    });
+
+    const { vaultWebhookBots: dottedVault } = collectVaultWebhookBots([
+      { key: 'webhook.team.ops.url', configured: true },
+      { key: 'webhook.team.ops.secret', configured: true },
+    ]);
+    expect([...dottedVault]).toEqual(['team.ops']);
+
+    expect(parseWebhookBotOptInConfig({ version: 1, optInBotIds: [] })).toEqual({
+      version: 1,
+      optInBotIds: [],
+    });
+
+    expect(() => parseWebhookBotOptInConfig({ version: 2, optInBotIds: [] })).toThrow();
+    expect(() => parseWebhookBotOptInConfig({ version: 1, optInBotIds: [''] })).toThrow();
+  });
+
+  it('auto-inherits Vault and routing rule targets only when unset, never when explicitly empty', () => {
+    const routingTable = parseRoutingTable({
+      version: 1,
+      defaultAction: { type: 'deliver', targetBotId: 'Ops Bot', webhookRef: 'ops' },
+      rules: [
+        {
+          id: 'r1',
+          name: 'Rule 1',
+          priority: 10,
+          enabled: true,
+          when: { op: 'eq', field: 'source', value: 'discord' },
+          action: { type: 'deliver', targetBotId: 'Alpha Bot', webhookRef: 'default' },
+        },
+        {
+          id: 'r2',
+          name: 'Disabled Rule',
+          priority: 5,
+          enabled: false,
+          when: { op: 'eq', field: 'source', value: 'gmail' },
+          action: { type: 'deliver', targetBotId: 'Disabled Target', webhookRef: 'disabled_ref' },
+        },
+      ],
+    });
+
+    const { ruleTargetBots, webhookRefToBot } = extractDeliverTargetsFromRoutingTable(routingTable);
+    expect([...ruleTargetBots].sort()).toEqual(['Alpha Bot', 'Ops Bot']);
+    expect(webhookRefToBot.get('default')).toBe('Alpha Bot');
+
+    const { vaultWebhookBots } = collectVaultWebhookBots(
+      [
+        { key: 'webhook.default.url', configured: true },
+        { key: 'webhook.Dormant Bot.url', configured: true },
+      ],
+      webhookRefToBot,
+    );
+    expect([...vaultWebhookBots].sort()).toEqual(['Alpha Bot', 'Dormant Bot']);
+
+    // Unset -> auto-inherits Vault + active rule/defaultAction bots
+    const inherited = resolveEffectiveWebhookBotOptIn({
+      storedConfig: null,
+      vaultWebhookBots,
+      ruleTargetBots,
+    });
+    expect(inherited.explicit).toBe(false);
+    expect(inherited.optInBotIds).toEqual(['Alpha Bot', 'Dormant Bot', 'Ops Bot']);
+
+    // Explicit empty array -> strictly respected (NOT confused with unset)
+    const explicitEmpty = resolveEffectiveWebhookBotOptIn({
+      storedConfig: { version: 1, optInBotIds: [] },
+      vaultWebhookBots,
+      ruleTargetBots,
+    });
+    expect(explicitEmpty.explicit).toBe(true);
+    expect(explicitEmpty.optInBotIds).toEqual([]);
+
+    // Explicit non-empty list -> strictly respected
+    const explicitSubset = resolveEffectiveWebhookBotOptIn({
+      storedConfig: { version: 1, optInBotIds: ['Ops Bot'] },
+      vaultWebhookBots,
+      ruleTargetBots,
+    });
+    expect(explicitSubset.explicit).toBe(true);
+    expect(explicitSubset.optInBotIds).toEqual(['Ops Bot']);
   });
 });

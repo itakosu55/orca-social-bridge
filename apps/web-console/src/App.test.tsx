@@ -867,4 +867,248 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
     expect(screen.getByText('Connection Status')).toBeInTheDocument();
     expect(screen.getByText('degraded')).toBeInTheDocument();
   });
+
+  it('filters unrelated bots by default on Screen 1, toggles excluded bots neutrally, and manages opt-in & rule warnings on Screen 2 (desktop & mobile)', async () => {
+    const optInIds = new Set<string>(['Alpha Bot']);
+    const baseFetch = createFetchMock({ authenticated: true, calls: [] });
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+
+    const customFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(rawUrl, 'http://localhost:48731');
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const parsedBody =
+        typeof init?.body === 'string' && init.body.length > 0 ? JSON.parse(init.body) : undefined;
+      calls.push({ method, path: u.pathname, body: parsedBody });
+
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        });
+
+      const optInMatch = /^\/v2\/webhooks\/([^/]+)\/opt-in$/.exec(u.pathname);
+      if (optInMatch && method === 'PUT') {
+        const botId = decodeURIComponent(optInMatch[1]!);
+        if (parsedBody?.optedIn) optInIds.add(botId);
+        else optInIds.delete(botId);
+        return json({
+          ok: true,
+          botId,
+          optedIn: Boolean(parsedBody?.optedIn),
+          revisionId: 10,
+          webhookOptIn: { explicit: true, optInBotIds: [...optInIds].sort() },
+        });
+      }
+
+      if (u.pathname === '/v2/webhooks' && method === 'GET') {
+        return json({
+          ok: true,
+          optIn: { explicit: true, optInBotIds: [...optInIds].sort() },
+          webhooks: [
+            {
+              botId: 'Alpha Bot',
+              webhookRef: 'Alpha Bot',
+              optedIn: optInIds.has('Alpha Bot'),
+              urlConfigured: true,
+              maskedUrl: 'ht****ab',
+              secretConfigured: true,
+              maskedSecret: 'whsec_****1234',
+              updatedAt: '2026-12-09T08:00:00.000Z',
+              lastTestResult: null,
+            },
+            {
+              botId: 'Dormant Bot',
+              webhookRef: 'Dormant Bot',
+              optedIn: optInIds.has('Dormant Bot'),
+              urlConfigured: true,
+              maskedUrl: 'ht****cd',
+              secretConfigured: false,
+              maskedSecret: null,
+              updatedAt: '2026-12-09T07:00:00.000Z',
+              lastTestResult: null,
+            },
+          ],
+        });
+      }
+
+      if (u.pathname === '/v2/routing/rules' && method === 'GET') {
+        return json({
+          ok: true,
+          revisionId: 5,
+          routingTable: {
+            version: 1,
+            defaultAction: { type: 'store_only', reason: 'default' },
+            rules: [
+              {
+                id: 'rule-warn',
+                name: 'Unopted Target Rule',
+                priority: 100,
+                enabled: true,
+                when: { op: 'eq', field: 'source', value: 'discord' },
+                action: {
+                  type: 'deliver',
+                  targetBotId: 'Unrelated Bot',
+                  webhookRef: 'Unrelated Bot',
+                  debouncePolicy: { slidingWindowMs: 1800000, maxWaitMs: 5400000 },
+                },
+              },
+            ],
+          },
+        });
+      }
+
+      if (u.pathname === '/v2/topology') {
+        const origRes = await baseFetch(input, init);
+        const origJson = (await origRes.json()) as Record<string, unknown>;
+        return json({
+          ...origJson,
+          webhookOptIn: { explicit: true, optInBotIds: [...optInIds].sort() },
+          nodes: [
+            { id: 'router:smart', kind: 'router', label: 'Smart Router', status: 'active', meta: { rulesCount: 1 } },
+            {
+              id: 'bot:Alpha Bot',
+              kind: 'bot',
+              label: 'Alpha Bot',
+              status: 'active',
+              meta: { optedIn: optInIds.has('Alpha Bot'), orcaWebhookDetected: true, ruleReferenced: false, visibleByDefault: true },
+            },
+            {
+              id: 'bot:Candidate Bot',
+              kind: 'bot',
+              label: 'Candidate Bot',
+              status: 'active',
+              meta: { optedIn: optInIds.has('Candidate Bot'), orcaWebhookDetected: true, ruleReferenced: false, visibleByDefault: true },
+            },
+            {
+              id: 'bot:Unrelated Bot',
+              kind: 'bot',
+              label: 'Unrelated Bot',
+              status: 'active',
+              meta: { optedIn: optInIds.has('Unrelated Bot'), orcaWebhookDetected: false, ruleReferenced: false, visibleByDefault: optInIds.has('Unrelated Bot') },
+            },
+            {
+              id: 'bot:Dormant Bot',
+              kind: 'bot',
+              label: 'Dormant Bot',
+              status: 'opted_out',
+              meta: { optedIn: optInIds.has('Dormant Bot'), vaultWebhookConfigured: true, orcaWebhookDetected: false, ruleReferenced: false, visibleByDefault: optInIds.has('Dormant Bot') },
+            },
+          ],
+          warnings: optInIds.has('Candidate Bot')
+            ? []
+            : [{ code: 'orca_webhook_bot_not_opted_in', severity: 'warning', message: 'Candidate Bot has Orca webhook', entityId: 'Candidate Bot' }],
+          orca: {
+            available: true,
+            bots: [
+              { name: 'Alpha Bot', status: 'active' },
+              { name: 'Candidate Bot', status: 'active' },
+              { name: 'Unrelated Bot', status: 'active' },
+            ],
+            automations: [
+              { id: 'auto-cand', bot: 'Candidate Bot', enabled: true, triggerType: 'webhook' },
+            ],
+            webhooksByBot: {
+              'Alpha Bot': [{ id: 'wh-a', bot: 'Alpha Bot', enabled: true }],
+              'Candidate Bot': [{ id: 'wh-c', bot: 'Candidate Bot', enabled: true }],
+            },
+            toolsByBot: {},
+          },
+          mcpClients: [],
+        });
+      }
+
+      return baseFetch(input, init);
+    });
+
+    vi.stubGlobal('fetch', customFetch);
+    render(<App />);
+
+    // Desktop Screen 1: Alpha Bot and Candidate Bot shown; Unrelated Bot & Dormant Bot hidden by default
+    await waitFor(() => {
+      expect(screen.getByText('Alpha Bot')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Candidate Bot')).toBeInTheDocument();
+    expect(screen.queryByText('Unrelated Bot')).not.toBeInTheDocument();
+    expect(screen.queryByText('Dormant Bot')).not.toBeInTheDocument();
+    expect(screen.getByTestId('toggle-excluded-bots')).toBeInTheDocument();
+
+    // Toggle "対象外 Bot も表示" ON -> Unrelated Bot & Dormant Bot appear neutrally
+    fireEvent.click(screen.getByTestId('toggle-excluded-bots'));
+    await waitFor(() => {
+      expect(screen.getByText('Unrelated Bot')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Dormant Bot')).toBeInTheDocument();
+    expect(screen.getAllByText('Webhook 対象外').length).toBeGreaterThanOrEqual(1);
+
+    // Switch to Screen 2: check opt-in management UI & rule warning
+    switchRadixTab(/2\. スマートルーティング/);
+    await waitFor(() => {
+      expect(screen.getByTestId('rule-unopted-warning-rule-warn')).toBeInTheDocument();
+    });
+    expect(screen.getByText('Orca で Webhook 検出（オプトイン候補）')).toBeInTheDocument();
+    expect(screen.getByText('Vault 残存 (OFF)')).toBeInTheDocument();
+    expect(screen.getByTestId('webhook-optin-switch-Alpha Bot')).toHaveAttribute('data-state', 'checked');
+    expect(screen.getByTestId('webhook-optin-switch-Candidate Bot')).toHaveAttribute('data-state', 'unchecked');
+
+    // Toggle Candidate Bot opt-in ON from Screen 2
+    fireEvent.click(screen.getByTestId('webhook-optin-switch-Candidate Bot'));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'PUT' &&
+            c.path === '/v2/webhooks/Candidate%20Bot/opt-in' &&
+            (c.body as { optedIn?: boolean } | undefined)?.optedIn === true,
+        ),
+      ).toBe(true);
+    });
+
+    cleanup();
+    window.history.replaceState({}, '', '/');
+
+    // Mobile viewport check: Card List View default, toggle reveals excluded card, Detail Sheet 1-click opt-in
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('max-width: 767px'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('topology-card-list')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('topology-card-bot:Unrelated Bot')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('toggle-excluded-bots'));
+    await waitFor(() => {
+      expect(screen.getByTestId('topology-card-bot:Unrelated Bot')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('topology-card-bot:Unrelated Bot'));
+    await waitFor(() => {
+      expect(screen.getByTestId('sheet-opt-in-bot-btn')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId('sheet-opt-in-bot-btn'));
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) =>
+            c.method === 'PUT' &&
+            c.path === '/v2/webhooks/Unrelated%20Bot/opt-in' &&
+            (c.body as { optedIn?: boolean } | undefined)?.optedIn === true,
+        ),
+      ).toBe(true);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close drawer' }));
+    fireEvent.click(screen.getByTestId('mobile-nav-routing'));
+    await waitFor(() => {
+      expect(screen.getByTestId('webhook-bot-card-Alpha Bot')).toBeInTheDocument();
+    });
+  });
 });

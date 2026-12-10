@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { SqliteHistoryStore } from '@orca-social-bridge/core';
 import { ManageConfigUseCase } from '@orca-social-bridge/application';
 import {
+  ensureWebhookBotOptInMigrated,
   FileSecretVault,
   LegacyConfigMigrator,
   migrateV2ControlPlaneSchema,
@@ -18,7 +19,7 @@ import {
   SqliteStoragePolicyRepository,
   SqliteTelemetryRepository,
 } from '@orca-social-bridge/infra-sqlite';
-import type { CanonicalEnvelope } from '@orca-social-bridge/domain';
+import { WEBHOOK_BOTS_CONFIG_KEY, type CanonicalEnvelope } from '@orca-social-bridge/domain';
 
 const tempDirs: string[] = [];
 
@@ -399,6 +400,67 @@ describe('packages/infra-sqlite: Schema coexistence, metrics, maintenance, and F
     expect(table?.rules).toHaveLength(4);
     expect(table?.rules.find((r) => r.action.webhookRef === 'cle')?.action.targetBotId).toBe('Course Bot');
     expect(table?.rules.find((r) => r.action.webhookRef === 'gmail')?.action.targetBotId).toBe('Router Alpha');
+    expect(configRepo.getEntry(WEBHOOK_BOTS_CONFIG_KEY)).toEqual({
+      version: 1,
+      optInBotIds: ['Course Bot', 'Router Alpha'],
+    });
+
+    db.close();
+  });
+
+  it('auto-inherits orca.webhook_bots idempotently for pre-existing v2 SQLite databases without overwriting explicit empty configs', async () => {
+    const dir = createTempDir();
+    const db = openControlPlaneDatabase(join(dir, 'bridge.sqlite'));
+    const vault = new FileSecretVault(join(dir, 'secrets.json'));
+    const configRepo = new SqliteConfigRepository(db);
+    const manage = new ManageConfigUseCase({ configRepo });
+
+    vault.setSecret('webhook.default.url', 'https://127.0.0.1:48001/hooks/wh_1');
+    vault.setSecret('webhook.Ops Bot.url', 'https://127.0.0.1:48001/hooks/wh_2');
+    await manage.updateConfig({
+      expectedRevision: 0,
+      patch: {
+        'routing.table': {
+          version: 1,
+          defaultAction: { type: 'store_only' },
+          rules: [
+            {
+              id: 'r1',
+              name: 'Discord Rule',
+              priority: 10,
+              enabled: true,
+              when: { op: 'eq', field: 'source', value: 'discord' },
+              action: { type: 'deliver', targetBotId: 'Alpha Bot', webhookRef: 'default' },
+            },
+          ],
+        },
+      },
+      summary: 'Pre-existing v2 routing without opt-in key',
+    });
+
+    // First migration run auto-inherits Alpha Bot (mapped from default) and Ops Bot (Vault)
+    const first = ensureWebhookBotOptInMigrated({ db, secretVault: vault });
+    expect(first).toEqual({ applied: true, optInBotIds: ['Alpha Bot', 'Ops Bot'] });
+    expect(configRepo.getEntry(WEBHOOK_BOTS_CONFIG_KEY)).toEqual({
+      version: 1,
+      optInBotIds: ['Alpha Bot', 'Ops Bot'],
+    });
+
+    // User explicitly opts out all bots -> empty array saved
+    const snap = configRepo.getSnapshot();
+    await manage.updateConfig({
+      expectedRevision: snap.revisionId,
+      patch: { [WEBHOOK_BOTS_CONFIG_KEY]: { version: 1, optInBotIds: [] } },
+      summary: 'Explicitly disable all webhook bots',
+    });
+
+    // Subsequent startup migration is strictly idempotent and preserves explicit empty array
+    const second = ensureWebhookBotOptInMigrated({ db, secretVault: vault });
+    expect(second.applied).toBe(false);
+    expect(configRepo.getEntry(WEBHOOK_BOTS_CONFIG_KEY)).toEqual({
+      version: 1,
+      optInBotIds: [],
+    });
 
     db.close();
   });

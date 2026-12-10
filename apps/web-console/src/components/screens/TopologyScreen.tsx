@@ -21,6 +21,7 @@ import {
   LayoutGrid,
   Network,
   Play,
+  PlusCircle,
   RefreshCw,
   Send,
   Server,
@@ -45,6 +46,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { Switch } from '@/components/ui/switch';
 import { useToast } from '@/components/ui/toast';
 import { useIsMobile } from '@/lib/use-mobile';
 import {
@@ -79,6 +81,7 @@ interface FlowCardNodeData extends Record<string, unknown> {
   badgeVariant: 'ok' | 'warn' | 'err' | 'info' | 'default';
   metaLines: string[];
   driftCount?: number;
+  muted?: boolean;
   iconKind: 'source' | 'router' | 'bot' | 'mcp' | 'skill' | 'db';
   selection: DetailSelection;
   onSelect: (sel: DetailSelection) => void;
@@ -120,7 +123,11 @@ function FlowCardNode({ data }: NodeProps<Node<FlowCardNodeData>>) {
       }}
       className={cn(
         'w-[238px] rounded-lg border bg-card p-2.5 text-left shadow-xs transition-colors hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer',
-        data.driftCount && data.driftCount > 0 ? 'border-amber-500/60' : 'border-border',
+        data.muted
+          ? 'border-border/80 bg-muted/30 opacity-85'
+          : data.driftCount && data.driftCount > 0
+            ? 'border-amber-500/60'
+            : 'border-border',
       )}
     >
       <Handle type="target" position={Position.Left} className="!h-2 !w-2 !bg-border" />
@@ -234,6 +241,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
   const queryClient = useQueryClient();
   const isMobile = useIsMobile();
   const [selected, setSelected] = React.useState<DetailSelection | null>(null);
+  const [showExcludedBots, setShowExcludedBots] = React.useState(false);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
   const [viewMode, setViewMode] = React.useState<TopologyViewMode>(() => {
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
@@ -359,11 +367,52 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     },
   });
 
+  const optInBotMutation = useMutation({
+    mutationFn: (params: { botId: string; optedIn: boolean }) =>
+      api.setWebhookBotOptIn(params.botId, params.optedIn),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['topology'] });
+      void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+      void queryClient.invalidateQueries({ queryKey: ['config'] });
+      void queryClient.invalidateQueries({ queryKey: ['config-revisions'] });
+      pushToast({
+        title: `${res.botId} を Webhook ${res.optedIn ? '対象 (ON)' : '対象外 (OFF)'} に設定しました`,
+        tone: 'success',
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'オプトイン設定の更新に失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
   const topology = topologyQuery.data;
   const pollers = topology?.pollers ?? [];
   const pollerMap = React.useMemo(() => new Map(pollers.map((p) => [p.source, p])), [pollers]);
   const webhooks = webhooksQuery.data?.webhooks ?? [];
-  const webhookByBot = React.useMemo(() => new Map(webhooks.map((w) => [w.botId, w])), [webhooks]);
+  const webhooksByBot = React.useMemo(() => {
+    const map = new Map<string, typeof webhooks>();
+    for (const w of webhooks) {
+      const list = map.get(w.botId) ?? [];
+      list.push(w);
+      map.set(w.botId, list);
+    }
+    return map;
+  }, [webhooks]);
+  const webhookByBot = React.useMemo(() => {
+    const map = new Map<string, (typeof webhooks)[number]>();
+    for (const [botId, list] of webhooksByBot.entries()) {
+      const preferred =
+        list.find((w) => w.urlConfigured && w.secretConfigured) ??
+        list.find((w) => w.urlConfigured) ??
+        list[0];
+      if (preferred) map.set(botId, preferred);
+    }
+    return map;
+  }, [webhooksByBot]);
   const mcpByBot = React.useMemo(
     () => new Map<string, McpClientTelemetryRecord>((topology?.mcpClients ?? []).map((c) => [c.botId, c])),
     [topology?.mcpClients],
@@ -427,8 +476,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       ? clePoller.healthDetail.syncRequestedCount
       : 0;
 
-  // Collect all bots from topology nodes + webhooks
-  const botIds = React.useMemo(() => {
+  // Collect and classify all bots from topology nodes + Orca + Vault webhooks + opt-in list
+  const botInfos = React.useMemo(() => {
     const set = new Set<string>();
     for (const n of topology?.nodes ?? []) {
       if (n.kind === 'bot') set.add(n.label);
@@ -439,11 +488,82 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     for (const w of webhooks) {
       set.add(w.botId);
     }
+    for (const id of topology?.webhookOptIn?.optInBotIds ?? []) {
+      set.add(id);
+    }
     for (const c of topology?.mcpClients ?? []) {
       if (c.botId !== 'unknown') set.add(c.botId);
     }
-    return [...set].sort();
-  }, [topology, webhooks]);
+
+    const nodeByBot = new Map(
+      (topology?.nodes ?? [])
+        .filter((n) => n.kind === 'bot')
+        .map((n) => [n.label, n]),
+    );
+    const edgeRuleBots = new Set(
+      (topology?.edges ?? [])
+        .filter((e) => e.kind === 'routes_to' && e.to.startsWith('bot:'))
+        .map((e) => e.to.slice('bot:'.length)),
+    );
+
+    return [...set].sort().map((botId) => {
+      const node = nodeByBot.get(botId);
+      const meta = node?.meta ?? {};
+      const wh = webhookByBot.get(botId);
+      const orcaBot = topology?.orca.bots.find((b) => b.name === botId);
+      const client = mcpByBot.get(botId);
+
+      const orcaWebhookDetected =
+        typeof meta.orcaWebhookDetected === 'boolean'
+          ? meta.orcaWebhookDetected
+          : (topology?.orca.webhooksByBot[botId]?.length ?? 0) > 0 ||
+            (topology?.orca.automations ?? []).some(
+              (a) => a.bot === botId && a.triggerType === 'webhook',
+            );
+
+      const ruleReferenced =
+        typeof meta.ruleReferenced === 'boolean' ? meta.ruleReferenced : edgeRuleBots.has(botId);
+
+      const optedIn =
+        typeof meta.optedIn === 'boolean'
+          ? meta.optedIn
+          : topology?.webhookOptIn
+            ? topology.webhookOptIn.optInBotIds.includes(botId)
+            : typeof wh?.optedIn === 'boolean'
+              ? wh.optedIn
+              : Boolean(wh?.urlConfigured || ruleReferenced);
+
+      const visibleByDefault =
+        typeof meta.visibleByDefault === 'boolean'
+          ? meta.visibleByDefault
+          : optedIn || orcaWebhookDetected || ruleReferenced;
+
+      return {
+        botId,
+        wh,
+        orcaBot,
+        client,
+        optedIn,
+        orcaWebhookDetected,
+        ruleReferenced,
+        visibleByDefault,
+        excluded: !visibleByDefault,
+      };
+    });
+  }, [topology, webhooks, webhookByBot, mcpByBot]);
+
+  const botInfoById = React.useMemo(
+    () => new Map(botInfos.map((b) => [b.botId, b])),
+    [botInfos],
+  );
+  const excludedBotCount = React.useMemo(
+    () => botInfos.filter((b) => b.excluded).length,
+    [botInfos],
+  );
+  const visibleBotInfos = React.useMemo(
+    () => botInfos.filter((b) => !b.excluded || showExcludedBots),
+    [botInfos, showExcludedBots],
+  );
 
   const { flowNodes, flowEdges, cardSections } = React.useMemo(() => {
     const nodes: Node<FlowCardNodeData>[] = [];
@@ -632,33 +752,62 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       daemonItems,
     );
 
-    // Column 3: Webhooks & Orca Bots
-    const botList = botIds.length > 0 ? botIds : ['inbox-router'];
-    botList.forEach((botId, idx) => {
-      const wh = webhookByBot.get(botId);
-      const client = mcpByBot.get(botId);
-      const botWarnings = (topology?.warnings ?? []).filter((w) => w.entityId === botId);
+    // Column 3: Webhooks & Orca Bots (filtered by opt-in visibility unless toggled)
+    visibleBotInfos.forEach((info, idx) => {
+      const { botId, wh, client, orcaBot, optedIn, orcaWebhookDetected, ruleReferenced, excluded } =
+        info;
+      const botWarnings = excluded
+        ? []
+        : (topology?.warnings ?? []).filter((w) => w.entityId === botId);
       const configured = Boolean(wh?.urlConfigured && wh?.secretConfigured);
-      const orcaBot = topology?.orca.bots.find((b) => b.name === botId);
       const y = 30 + idx * 140;
+
+      let badgeText = 'Webhook 対象外';
+      let badgeVariant: FlowCardNodeData['badgeVariant'] = 'default';
+      let subtitle = orcaBot ? `Orca Bot (${orcaBot.status ?? 'active'})` : 'Webhook Target';
+      let metaLines = [
+        wh?.lastTestResult
+          ? `Test: ${wh.lastTestResult.ok ? 'OK' : 'ERR'} (${wh.lastTestResult.latencyMs ?? 0}ms)`
+          : 'Test: not run',
+        client ? `MCP: ${client.totalCalls} calls (${client.avgLatencyMs}ms)` : 'MCP: 0 calls',
+      ];
+
+      if (excluded) {
+        badgeText = 'Webhook 対象外';
+        badgeVariant = 'default';
+        subtitle = orcaBot
+          ? 'Orca Bot (対象外)'
+          : wh?.urlConfigured
+            ? 'Vault 残存 (対象外)'
+            : 'Webhook 対象外';
+        metaLines = [
+          'Social Bridge 連携対象外',
+          client ? `MCP: ${client.totalCalls} calls` : 'Webhook 配信なし',
+        ];
+      } else if (!optedIn && orcaWebhookDetected) {
+        badgeText = 'オプトイン候補';
+        badgeVariant = 'info';
+        subtitle = 'Orca Webhook 検出済 · 未オプトイン';
+      } else if (!optedIn && ruleReferenced) {
+        badgeText = '未オプトイン (参照中)';
+        badgeVariant = 'err';
+        subtitle = orcaBot ? 'Orca Bot (未オプトイン)' : 'ルーティング宛先 (対象外)';
+      } else if (optedIn) {
+        badgeText = configured ? 'Signed WH' : wh?.urlConfigured ? 'No whsec_' : 'Opted-in · 未設定';
+        badgeVariant = configured ? 'ok' : 'warn';
+      }
 
       addNode(
         `bot:${botId}`,
         { x: 640, y },
         {
           title: botId,
-          subtitle: orcaBot ? `Orca Bot (${orcaBot.status ?? 'active'})` : 'Webhook Target',
-          badgeText: configured ? 'Signed WH' : wh?.urlConfigured ? 'No whsec_' : 'Unconfigured',
-          badgeVariant: configured ? 'ok' : wh?.urlConfigured ? 'warn' : 'default',
-          metaLines: [
-            wh?.lastTestResult
-              ? `Test: ${wh.lastTestResult.ok ? 'OK' : 'ERR'} (${wh.lastTestResult.latencyMs ?? 0}ms)`
-              : 'Test: not run',
-            client
-              ? `MCP: ${client.totalCalls} calls (${client.avgLatencyMs}ms)`
-              : 'MCP: 0 calls',
-          ],
+          subtitle,
+          badgeText,
+          badgeVariant,
+          metaLines,
           driftCount: botWarnings.length,
+          muted: excluded,
           iconKind: 'bot',
           selection: { kind: 'bot', botId },
           onSelect: setSelected,
@@ -666,15 +815,24 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         botItems,
       );
 
-      edges.push({
-        id: `e-router-bot-${botId}`,
-        source: 'router:smart',
-        target: `bot:${botId}`,
-        label: configured ? 'webhook' : 'route',
-        markerEnd: { type: MarkerType.ArrowClosed },
-      });
+      if (!excluded) {
+        edges.push({
+          id: `e-router-bot-${botId}`,
+          source: 'router:smart',
+          target: `bot:${botId}`,
+          label: optedIn ? (configured ? 'webhook' : 'opted-in') : orcaWebhookDetected ? 'candidate' : 'blocked',
+          ...(!optedIn
+            ? {
+                style: ruleReferenced
+                  ? { stroke: '#dc2626', strokeDasharray: '4 3' }
+                  : { strokeDasharray: '4 3' },
+              }
+            : {}),
+          markerEnd: { type: MarkerType.ArrowClosed },
+        });
+      }
 
-      if (client || orcaBot) {
+      if (client || (!excluded && orcaBot)) {
         edges.push({
           id: `e-bot-mcp-${botId}`,
           source: `bot:${botId}`,
@@ -708,16 +866,6 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
         },
         mcpSkillItems,
       );
-      if (botList[0]) {
-        edges.push({
-          id: `e-agent-direct-${srv.name}`,
-          source: `bot:${botList[0]}`,
-          target: `direct-mcp:${srv.name}`,
-          label: 'direct MCP',
-          style: { strokeDasharray: '5 4' },
-          markerEnd: { type: MarkerType.ArrowClosed },
-        });
-      }
     });
 
     const skillsCount = topology?.agent.skills.length ?? 0;
@@ -765,9 +913,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     deliveredTotal,
     mcpCallsTotal,
     avgMcpMs,
-    botIds,
-    webhookByBot,
-    mcpByBot,
+    visibleBotInfos,
+    showExcludedBots,
   ]);
 
   const renderDetailSheetContent = (sel: DetailSelection, topo: TopologyResponse | undefined) => {
@@ -897,22 +1044,73 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     }
 
     if (sel.kind === 'bot') {
-      const wh = webhookByBot.get(sel.botId);
-      const client = mcpByBot.get(sel.botId);
+      const info = botInfoById.get(sel.botId);
+      const botWebhooks = webhooksByBot.get(sel.botId) ?? [];
+      const wh = info?.wh ?? webhookByBot.get(sel.botId);
+      const testableWebhooks = botWebhooks.filter((item) => item.urlConfigured);
+      const client = info?.client ?? mcpByBot.get(sel.botId);
+      const optedIn = info?.optedIn ?? false;
+      const orcaWebhookDetected = info?.orcaWebhookDetected ?? false;
+      const ruleReferenced = info?.ruleReferenced ?? false;
+      const excluded = info?.excluded ?? !optedIn;
       const botWarnings = (topo?.warnings ?? []).filter((w) => w.entityId === sel.botId);
       const toolsInfo = topo?.orca.toolsByBot[sel.botId];
       return (
         <div className="space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">Webhook 連携状態</span>
+            <Badge
+              variant={
+                optedIn
+                  ? 'ok'
+                  : orcaWebhookDetected
+                    ? 'info'
+                    : ruleReferenced
+                      ? 'err'
+                      : 'default'
+              }
+            >
+              {optedIn
+                ? 'オプトイン済み'
+                : orcaWebhookDetected
+                  ? 'オプトイン候補 (Orca Webhook 検出)'
+                  : ruleReferenced
+                    ? '未オプトイン (ルール参照あり)'
+                    : wh?.urlConfigured
+                      ? 'Vault 残存 (対象外)'
+                      : 'Webhook 対象外'}
+            </Badge>
+          </div>
+          {!optedIn && (
+            <div className="rounded-md border border-border bg-muted/40 p-2.5 space-y-1.5 text-[11px] text-muted-foreground">
+              <p>
+                {orcaWebhookDetected
+                  ? 'Orca 側に Webhook Automation が検出されていますが、Daemon 側で未オプトインのため連携は無効です。'
+                  : ruleReferenced
+                    ? 'ルーティングルールで宛先に指定されていますが、現在未オプトインのため配信がブロックされています。オプトインを ON にしてください。'
+                    : wh?.urlConfigured
+                      ? 'Daemon Vault に Webhook URL が保存されていますが、現在オプトイン OFF のため配信は停止しています。'
+                      : 'この Bot は Social Bridge の Webhook 連携対象外（未オプトイン）です。既定トポロジやドリフト警告の対象から除外されています。'}
+              </p>
+            </div>
+          )}
+          <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Webhook Vault</span>
-            <Badge variant={wh?.urlConfigured && wh?.secretConfigured ? 'ok' : 'warn'}>
+            <Badge variant={wh?.urlConfigured && wh?.secretConfigured ? 'ok' : optedIn ? 'warn' : 'default'}>
               {wh?.urlConfigured ? (wh.secretConfigured ? 'Configured + Signed' : 'Missing whsec_') : 'Not Configured'}
             </Badge>
           </div>
-          {wh?.maskedUrl && (
-            <div className="font-mono text-[11px] bg-muted rounded px-2 py-1 break-all">{wh.maskedUrl}</div>
-          )}
-          {botWarnings.length > 0 && (
+          {botWebhooks
+            .filter((item) => Boolean(item.maskedUrl))
+            .map((item) => (
+              <div key={item.webhookRef} className="font-mono text-[11px] bg-muted rounded px-2 py-1 break-all">
+                {botWebhooks.length > 1 && (
+                  <span className="text-muted-foreground mr-1.5">[{item.webhookRef}]</span>
+                )}
+                {item.maskedUrl}
+              </div>
+            ))}
+          {!excluded && botWarnings.length > 0 && (
             <div className="space-y-1">
               <div className="font-semibold text-amber-600 dark:text-amber-300">Drift Warnings</div>
               {botWarnings.map((w, i) => (
@@ -946,16 +1144,29 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
             </div>
           )}
           <div className="flex flex-wrap gap-2 pt-2">
-            {wh?.urlConfigured && (
+            {!optedIn && (
               <Button
                 size="sm"
-                onClick={() => testWebhookMutation.mutate(sel.botId)}
-                disabled={testWebhookMutation.isPending}
+                data-testid="sheet-opt-in-bot-btn"
+                onClick={() => optInBotMutation.mutate({ botId: sel.botId, optedIn: true })}
+                disabled={optInBotMutation.isPending}
               >
-                <Send className="h-3 w-3" />
-                Test Webhook
+                <PlusCircle className="h-3.5 w-3.5" />
+                Webhook 対象にオプトイン (ON)
               </Button>
             )}
+            {optedIn &&
+              testableWebhooks.map((item) => (
+                <Button
+                  key={item.webhookRef}
+                  size="sm"
+                  onClick={() => testWebhookMutation.mutate(item.webhookRef)}
+                  disabled={testWebhookMutation.isPending}
+                >
+                  <Send className="h-3 w-3" />
+                  {testableWebhooks.length > 1 ? `Test (${item.webhookRef})` : 'Test Webhook'}
+                </Button>
+              ))}
             <Button size="sm" variant="outline" onClick={() => onNavigateTab('routing')}>
               ルーティング・Webhook設定へ
             </Button>
@@ -1148,7 +1359,26 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
                 : 'ノードをクリックすると詳細ドロワーに診断・即時アクションを表示します。'}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <label
+              htmlFor="toggle-excluded-bots"
+              className="inline-flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 md:py-1 text-xs cursor-pointer select-none"
+            >
+              <Switch
+                id="toggle-excluded-bots"
+                data-testid="toggle-excluded-bots"
+                aria-label="対象外 Bot も表示"
+                checked={showExcludedBots}
+                onCheckedChange={setShowExcludedBots}
+              />
+              <span className="whitespace-nowrap">
+                対象外 Bot も表示
+                <span className="ml-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  ({excludedBotCount})
+                </span>
+              </span>
+            </label>
+
             <div
               role="group"
               aria-label="トポロジ表示モード"
@@ -1206,6 +1436,38 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {section.title}
                   </div>
+                  {section.items.length === 0 ? (
+                    topologyQuery.isPending || webhooksQuery.isPending ? (
+                      <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
+                        トポロジ情報を読み込み中...
+                      </div>
+                    ) : topologyQuery.isError || webhooksQuery.isError ? (
+                      <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-300">
+                        トポロジ情報の取得に失敗しました。再読み込みしてください。
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          表示対象の Webhook Bot はありません
+                          {excludedBotCount > 0 && `（対象外 Bot ${excludedBotCount} 件を非表示中）`}。
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {excludedBotCount > 0 && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setShowExcludedBots(true)}
+                            >
+                              対象外 Bot を表示
+                            </Button>
+                          )}
+                          <Button size="sm" variant="outline" onClick={() => onNavigateTab('routing')}>
+                            画面2でオプトイン設定
+                          </Button>
+                        </div>
+                      </div>
+                    )
+                  ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                     {section.items.map(({ id, data }) => (
                       <button
@@ -1215,7 +1477,11 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
                         onClick={() => data.onSelect(data.selection)}
                         className={cn(
                           'w-full rounded-lg border bg-card p-3 text-left shadow-xs transition-colors hover:border-primary active:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer',
-                          data.driftCount && data.driftCount > 0 ? 'border-amber-500/60' : 'border-border',
+                          data.muted
+                            ? 'border-border/80 bg-muted/30 opacity-85'
+                            : data.driftCount && data.driftCount > 0
+                              ? 'border-amber-500/60'
+                              : 'border-border',
                         )}
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -1249,6 +1515,7 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
                       </button>
                     ))}
                   </div>
+                  )}
                 </div>
               ))}
             </div>

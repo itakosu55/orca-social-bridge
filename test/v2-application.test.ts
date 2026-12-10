@@ -32,7 +32,14 @@ import {
   type WebhookSinkPort,
   type CommunicationRepositoryPort,
 } from '@orca-social-bridge/application';
-import type { CanonicalEnvelope, RoutingTable, SourceType, ThinTriggerContextItem } from '@orca-social-bridge/domain';
+import {
+  parseRoutingTable,
+  WEBHOOK_BOTS_CONFIG_KEY,
+  type CanonicalEnvelope,
+  type RoutingTable,
+  type SourceType,
+  type ThinTriggerContextItem,
+} from '@orca-social-bridge/domain';
 
 class MutableClock implements ClockPort {
   constructor(public currentMs: number) {}
@@ -367,6 +374,7 @@ describe('packages/application: Ingest, DryRun, Outbox Flush/Retry/DLQ/Replay', 
     const flush = new FlushDueOutboxUseCase({
       outboxRepo,
       communicationRepo: commRepo,
+      configRepo,
       secretVault,
       webhookSink,
       telemetryRepo,
@@ -663,5 +671,139 @@ describe('packages/application: ManageConfigUseCase & RunScheduledPollUseCase', 
     });
     expect(failedEvents).toEqual(['google_chat:1']);
     expect(cursors.get('google_chat')?.consecutiveFailures).toBe(1);
+  });
+
+  it('validates/exports/rolls back orca.webhook_bots and blocks outbox delivery to opted-out bots even with Vault remnant URLs', async () => {
+    const clock = new MutableClock(Date.parse('2026-12-09T07:00:00.000Z'));
+    const ids = new CounterIdGenerator('opt');
+    const commRepo = new MemoryCommunicationRepo();
+    const outboxRepo = new MemoryOutboxRepo();
+    const configRepo = new MemoryConfigRepo();
+    const telemetryRepo = new MemoryTelemetryRepo();
+    const manage = new ManageConfigUseCase({ configRepo, clock });
+
+    // Invalid opt-in config is rejected by Zod validation
+    await expect(
+      manage.updateConfig({
+        patch: { [WEBHOOK_BOTS_CONFIG_KEY]: { version: 99, optInBotIds: [] } },
+        summary: 'Invalid version',
+      }),
+    ).rejects.toThrow();
+
+    // Revision 1: Opt in Alpha Bot
+    const routingTable = parseRoutingTable({
+      version: 1,
+      defaultAction: { type: 'store_only' },
+      rules: [
+        {
+          id: 'r-alpha',
+          name: 'Route Alpha',
+          priority: 100,
+          enabled: true,
+          when: { op: 'eq', field: 'source', value: 'discord' },
+          action: {
+            type: 'deliver',
+            targetBotId: 'Alpha Bot',
+            webhookRef: 'Alpha Bot',
+            debouncePolicy: { slidingWindowMs: 0, maxWaitMs: 0, immediate: true },
+          },
+        },
+      ],
+    });
+    await manage.updateConfig({
+      expectedRevision: 0,
+      patch: {
+        'routing.table': routingTable,
+        [WEBHOOK_BOTS_CONFIG_KEY]: { version: 1, optInBotIds: ['Alpha Bot'] },
+      },
+      summary: 'Enable Alpha Bot',
+    });
+
+    // Safe JSON Export includes orca.webhook_bots
+    const exported = await manage.exportSafeJson();
+    expect(exported.entries[WEBHOOK_BOTS_CONFIG_KEY]).toEqual({
+      version: 1,
+      optInBotIds: ['Alpha Bot'],
+    });
+
+    // Revision 2: Opt out Alpha Bot (explicit empty array), while Vault still retains its URL
+    await manage.updateConfig({
+      expectedRevision: 1,
+      patch: {
+        [WEBHOOK_BOTS_CONFIG_KEY]: { version: 1, optInBotIds: [] },
+      },
+      summary: 'Opt out Alpha Bot',
+    });
+
+    const ingest = new IngestEnvelopeUseCase({
+      communicationRepo: commRepo,
+      outboxRepo,
+      configRepo,
+      telemetryRepo,
+      idGenerator: ids,
+      clock,
+    });
+    const enq = await ingest.execute(
+      makeSampleEnvelope('m-optout-1', {
+        source: 'discord',
+        conversationKey: 'discord:channel:ch-optout-1',
+        content: { rawText: 'Opt-out guard check', normalizedText: 'Opt-out guard check', attachments: [] },
+      }),
+    );
+    expect(enq.status).toBe('enqueued');
+
+    let deliveredCalls = 0;
+    const secretVault: SecretVaultPort = {
+      getSecret: () => null,
+      setSecret: () => ({ key: '', configured: false, maskedValue: null, updatedAt: null }),
+      deleteSecret: () => false,
+      listMetadata: () => [{ key: 'webhook.Alpha Bot.url', configured: true, maskedValue: 'ht****1', updatedAt: null }],
+      resolveWebhookTarget: () => ({
+        url: 'https://127.0.0.1:49999/hooks/wh_remnant',
+        signingSecret: 'whsec_testsecret1234',
+      }),
+    };
+    const webhookSink: WebhookSinkPort = {
+      async deliver() {
+        deliveredCalls += 1;
+        return { ok: true, statusCode: 200, latencyMs: 10 };
+      },
+    };
+    const flush = new FlushDueOutboxUseCase({
+      outboxRepo,
+      communicationRepo: commRepo,
+      configRepo,
+      secretVault,
+      webhookSink,
+      telemetryRepo,
+      idGenerator: ids,
+      clock,
+    });
+
+    // Delivery is blocked cleanly (dead_lettered without calling webhookSink)
+    const blocked = await flush.execute();
+    expect(blocked.deadLetteredCount).toBe(1);
+    expect(deliveredCalls).toBe(0);
+    expect(blocked.outcomes[0]?.error).toContain('not opted in');
+
+    // Rollback to Rev 1 restores Alpha Bot opt-in -> replay succeeds!
+    const rolled = await manage.rollbackToRevision({ targetRevisionId: 1 });
+    expect(rolled.snapshot[WEBHOOK_BOTS_CONFIG_KEY]).toEqual({
+      version: 1,
+      optInBotIds: ['Alpha Bot'],
+    });
+    const replay = new ReplayOutboxBatchUseCase({
+      outboxRepo,
+      telemetryRepo,
+      idGenerator: ids,
+      clock,
+      flushUseCase: flush,
+    });
+    const replayRes = await replay.execute({
+      batchId: enq.status === 'enqueued' ? enq.batchId : '',
+      flushImmediately: true,
+    });
+    expect(replayRes.status).toBe('delivered');
+    expect(deliveredCalls).toBe(1);
   });
 });

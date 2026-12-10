@@ -1,9 +1,15 @@
 import { existsSync, readFileSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  collectVaultWebhookBots,
   DebounceWindow,
+  extractDeliverTargetsFromRoutingTable,
+  parseRoutingTable,
+  resolveEffectiveWebhookBotOptIn,
+  WEBHOOK_BOTS_CONFIG_KEY,
   type CanonicalEnvelope,
   type EnvelopeScope,
+  type RuleNode,
   type RoutingRule,
   type RoutingTable,
 } from '@orca-social-bridge/domain';
@@ -15,6 +21,7 @@ import {
 import { FileSecretVault, webhookSigningSecretKey, webhookUrlSecretKey } from './file-secret-vault.js';
 
 export const LEGACY_MIGRATION_NAME = 'legacy_v1_import';
+export const WEBHOOK_BOT_OPT_IN_MIGRATION_NAME = 'webhook_bot_opt_in_v1';
 
 export interface LegacyConfigPaths {
   envFile?: string;
@@ -74,6 +81,40 @@ function readJsonIfExists(filePath?: string): unknown | null {
   return JSON.parse(raw);
 }
 
+function extractSourceMatchFromRuleNode(node: RuleNode): string | null {
+  if (node.op === 'all' || node.op === 'any') {
+    for (const child of node.rules) {
+      const found = extractSourceMatchFromRuleNode(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (node.op === 'not') {
+    return null;
+  }
+  if (node.field === 'source' && node.op === 'eq' && typeof node.value === 'string') {
+    return node.value;
+  }
+  return null;
+}
+
+function buildTargetBySourceMap(table: RoutingTable | null): Map<string, { targetBotId: string; webhookRef: string }> {
+  const targetBySource = new Map<string, { targetBotId: string; webhookRef: string }>();
+  if (!table) return targetBySource;
+  const ordered = [...table.rules].sort((a, b) => b.priority - a.priority);
+  for (const rule of ordered) {
+    if (!rule.enabled || rule.action.type !== 'deliver') continue;
+    const source = extractSourceMatchFromRuleNode(rule.when);
+    if (source && !targetBySource.has(source)) {
+      targetBySource.set(source, {
+        targetBotId: rule.action.targetBotId,
+        webhookRef: rule.action.webhookRef,
+      });
+    }
+  }
+  return targetBySource;
+}
+
 function mapLegacyScope(scope: unknown): EnvelopeScope {
   if (scope === 'dm') return 'direct';
   if (scope === 'group') return 'group_direct';
@@ -81,7 +122,11 @@ function mapLegacyScope(scope: unknown): EnvelopeScope {
   return 'room';
 }
 
-function convertLegacyPendingGroup(raw: Record<string, unknown>, nowMs: number): DebounceWindow | null {
+function convertLegacyPendingGroup(
+  raw: Record<string, unknown>,
+  nowMs: number,
+  target: { targetBotId: string; webhookRef: string } = { targetBotId: 'default', webhookRef: 'default' },
+): DebounceWindow | null {
   if (typeof raw.conversationKey !== 'string' || !Array.isArray(raw.messages) || raw.messages.length === 0) {
     return null;
   }
@@ -93,8 +138,8 @@ function convertLegacyPendingGroup(raw: Record<string, unknown>, nowMs: number):
     batchId,
     source,
     conversationKey: raw.conversationKey,
-    targetBotId: 'default',
-    webhookRef: 'default',
+    targetBotId: target.targetBotId,
+    webhookRef: target.webhookRef,
     nowMs,
     timing: {
       slidingWindowMs: delayMs,
@@ -419,6 +464,36 @@ export class LegacyConfigMigrator {
       }
     }
 
+    let parsedRoutingTable: RoutingTable | null = null;
+    if (nextEntries['routing.table']) {
+      try {
+        parsedRoutingTable = parseRoutingTable(nextEntries['routing.table']);
+      } catch {
+        parsedRoutingTable = null;
+      }
+    }
+
+    if (!nextEntries[WEBHOOK_BOTS_CONFIG_KEY]) {
+      let ruleTargetBots = new Set<string>();
+      let webhookRefToBot = new Map<string, string>();
+      if (parsedRoutingTable) {
+        const extracted = extractDeliverTargetsFromRoutingTable(parsedRoutingTable);
+        ruleTargetBots = extracted.ruleTargetBots;
+        webhookRefToBot = extracted.webhookRefToBot;
+      }
+      const { vaultWebhookBots } = collectVaultWebhookBots(
+        this.deps.secretVault.listMetadata(),
+        webhookRefToBot,
+      );
+      if (vaultWebhookBots.size > 0 || ruleTargetBots.size > 0) {
+        const effective = resolveEffectiveWebhookBotOptIn({ vaultWebhookBots, ruleTargetBots });
+        nextEntries[WEBHOOK_BOTS_CONFIG_KEY] = {
+          version: 1,
+          optInBotIds: effective.optInBotIds,
+        };
+      }
+    }
+
     const importedConfigKeys = Object.keys(nextEntries);
     const revision = configRepo.commitSnapshot({
       expectedRevision: currentSnapshot.revisionId,
@@ -458,12 +533,23 @@ export class LegacyConfigMigrator {
 
     // 4. Pending batches from pending.json
     let importedPendingBatches = 0;
+    const targetBySource = buildTargetBySourceMap(parsedRoutingTable);
+    const defaultFallbackTarget =
+      parsedRoutingTable?.defaultAction.type === 'deliver'
+        ? {
+            targetBotId: parsedRoutingTable.defaultAction.targetBotId,
+            webhookRef: parsedRoutingTable.defaultAction.webhookRef,
+          }
+        : { targetBotId: 'default', webhookRef: 'default' };
     const pendingObj = readJsonIfExists(this.deps.paths.pendingFile) as
       | { pending?: Array<Record<string, unknown>> }
       | null;
     if (pendingObj && Array.isArray(pendingObj.pending)) {
       for (const rawGroup of pendingObj.pending) {
-        const window = convertLegacyPendingGroup(rawGroup, nowMs);
+        const groupSource =
+          typeof rawGroup.source === 'string' && rawGroup.source.length > 0 ? rawGroup.source : 'discord';
+        const resolvedTarget = targetBySource.get(groupSource) ?? defaultFallbackTarget;
+        const window = convertLegacyPendingGroup(rawGroup, nowMs, resolvedTarget);
         if (!window) continue;
         const state = window.snapshot();
         if (!outboxRepo.getBatchById(state.batchId)) {
@@ -515,4 +601,99 @@ export class LegacyConfigMigrator {
       importedPendingBatches,
     };
   }
+}
+
+/**
+ * Idempotent one-shot migration for existing v2 databases that predate `orca.webhook_bots`.
+ * Inherits bots from existing Daemon Secret Vault webhook URLs and routing rules.
+ */
+export function ensureWebhookBotOptInMigrated(deps: {
+  db: DatabaseSync;
+  secretVault: FileSecretVault;
+  nowMs?: () => number;
+}): { applied: boolean; optInBotIds: string[] } {
+  const existing = deps.db
+    .prepare('SELECT name FROM v2_migrations WHERE name = ?')
+    .get(WEBHOOK_BOT_OPT_IN_MIGRATION_NAME) as { name: string } | undefined;
+  if (existing) {
+    return { applied: false, optInBotIds: [] };
+  }
+
+  const configRepo = new SqliteConfigRepository(deps.db);
+  const snap = configRepo.getSnapshot();
+  const nowIso = new Date(deps.nowMs ? deps.nowMs() : Date.now()).toISOString();
+
+  if (snap.entries[WEBHOOK_BOTS_CONFIG_KEY] !== undefined) {
+    deps.db
+      .prepare('INSERT OR IGNORE INTO v2_migrations (name, applied_at, detail_json) VALUES (?, ?, ?)')
+      .run(WEBHOOK_BOT_OPT_IN_MIGRATION_NAME, nowIso, JSON.stringify({ alreadyExplicit: true }));
+    return { applied: false, optInBotIds: [] };
+  }
+
+  let parsedTable: RoutingTable | null = null;
+  let ruleTargetBots = new Set<string>();
+  let webhookRefToBot = new Map<string, string>();
+  const rawTable = snap.entries['routing.table'];
+  if (rawTable !== undefined) {
+    try {
+      parsedTable = parseRoutingTable(rawTable);
+      const extracted = extractDeliverTargetsFromRoutingTable(parsedTable);
+      ruleTargetBots = extracted.ruleTargetBots;
+      webhookRefToBot = extracted.webhookRefToBot;
+    } catch {
+      parsedTable = null;
+    }
+  }
+
+  // Normalize any legacy migrated pending batches still pointing to `default`/`default`
+  const mappedDefaultBot = webhookRefToBot.get('default');
+  if (mappedDefaultBot && mappedDefaultBot !== 'default') {
+    const outboxRepo = new SqliteOutboxRepository(deps.db);
+    const pendingBatches = outboxRepo.listBatchesByStatus('pending', 500);
+    for (const batch of pendingBatches) {
+      if (batch.targetBotId === 'default' && batch.webhookRef === 'default') {
+        const nextWindowState = {
+          ...batch.windowState,
+          targetBotId: mappedDefaultBot,
+        };
+        outboxRepo.saveBatch({
+          ...batch,
+          targetBotId: mappedDefaultBot,
+          windowState: nextWindowState,
+          updatedAt: nowIso,
+        });
+      }
+    }
+  }
+
+  const { vaultWebhookBots } = collectVaultWebhookBots(
+    deps.secretVault.listMetadata(),
+    webhookRefToBot,
+  );
+  if (vaultWebhookBots.size === 0 && ruleTargetBots.size === 0 && rawTable === undefined) {
+    return { applied: false, optInBotIds: [] };
+  }
+
+  const effective = resolveEffectiveWebhookBotOptIn({ vaultWebhookBots, ruleTargetBots });
+  const nextEntries: Record<string, unknown> = {
+    ...structuredClone(snap.entries),
+    [WEBHOOK_BOTS_CONFIG_KEY]: {
+      version: 1,
+      optInBotIds: effective.optInBotIds,
+    },
+  };
+  const revision = configRepo.commitSnapshot({
+    expectedRevision: snap.revisionId,
+    entries: nextEntries,
+    summary: 'Auto-inherit opted-in webhook bots from Vault and routing rules',
+    changedAt: nowIso,
+  });
+  deps.db
+    .prepare('INSERT OR IGNORE INTO v2_migrations (name, applied_at, detail_json) VALUES (?, ?, ?)')
+    .run(
+      WEBHOOK_BOT_OPT_IN_MIGRATION_NAME,
+      nowIso,
+      JSON.stringify({ revisionId: revision.revisionId, optInBotIds: effective.optInBotIds }),
+    );
+  return { applied: true, optInBotIds: effective.optInBotIds };
 }

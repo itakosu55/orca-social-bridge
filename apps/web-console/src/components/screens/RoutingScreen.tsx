@@ -250,29 +250,88 @@ export function RoutingScreen() {
     },
   });
 
+  const optInBotMutation = useMutation({
+    mutationFn: (params: { botId: string; optedIn: boolean }) =>
+      api.setWebhookBotOptIn(params.botId, params.optedIn),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+      void queryClient.invalidateQueries({ queryKey: ['topology'] });
+      void queryClient.invalidateQueries({ queryKey: ['config'] });
+      void queryClient.invalidateQueries({ queryKey: ['config-revisions'] });
+      pushToast({
+        title: `${res.botId} を Webhook ${res.optedIn ? '対象 (ON)' : '対象外 (OFF)'} に設定しました`,
+        tone: 'success',
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'オプトイン設定エラー',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
   const manifests = manifestsQuery.data?.manifests ?? [];
   const observed = manifestsQuery.data?.observedEntities;
   const webhooks = webhooksQuery.data?.webhooks ?? [];
 
-  const availableBots = React.useMemo(() => {
-    const set = new Set<string>(['inbox-router', 'community-bot', 'academic-bot']);
+  const optInBotSet = React.useMemo(() => {
+    const topoIds = topologyQuery.data?.webhookOptIn?.optInBotIds;
+    if (topoIds) return new Set(topoIds);
+    const whIds = webhooksQuery.data?.optIn?.optInBotIds;
+    if (whIds) return new Set(whIds);
+    const explicitFlags = webhooks.filter((w) => typeof w.optedIn === 'boolean');
+    if (explicitFlags.length > 0) {
+      return new Set(explicitFlags.filter((w) => w.optedIn).map((w) => w.botId));
+    }
+    return new Set(webhooks.filter((w) => w.urlConfigured).map((w) => w.botId));
+  }, [topologyQuery.data?.webhookOptIn, webhooksQuery.data?.optIn, webhooks]);
+
+  const ruleTargetBotSet = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const r of draftTable.rules) {
+      if (r.enabled && r.action.type === 'deliver') set.add(r.action.targetBotId);
+    }
+    if (draftTable.defaultAction.type === 'deliver') {
+      set.add(draftTable.defaultAction.targetBotId);
+    }
+    return set;
+  }, [draftTable]);
+
+  const optedInBotsList = React.useMemo(() => [...optInBotSet].sort(), [optInBotSet]);
+
+  const otherAvailableBots = React.useMemo(() => {
+    const set = new Set<string>();
     for (const w of webhooks) set.add(w.botId);
     for (const b of topologyQuery.data?.orca.bots ?? []) set.add(b.name);
     for (const r of draftTable.rules) {
       if (r.action.type === 'deliver') set.add(r.action.targetBotId);
     }
-    return [...set].sort();
-  }, [webhooks, topologyQuery.data, draftTable.rules]);
+    if (draftTable.defaultAction.type === 'deliver') {
+      set.add(draftTable.defaultAction.targetBotId);
+    }
+    if (optedInBotsList.length === 0 && set.size === 0) {
+      set.add('inbox-router');
+    }
+    return [...set].filter((id) => !optInBotSet.has(id)).sort();
+  }, [webhooks, topologyQuery.data, draftTable, optedInBotsList.length, optInBotSet]);
 
-  // Merge bots discovered from Orca Inspector + Vault webhooks
+  const availableBots = React.useMemo(
+    () => [...optedInBotsList, ...otherAvailableBots],
+    [optedInBotsList, otherAvailableBots],
+  );
+
+  // Merge bots discovered from Orca Inspector + Vault webhooks + opt-in + rules
   const mergedWebhooks = React.useMemo(() => {
     const map = new Map<string, MaskedWebhookItem>();
     for (const w of webhooks) map.set(w.botId, w);
-    for (const b of topologyQuery.data?.orca.bots ?? []) {
-      if (!map.has(b.name)) {
-        map.set(b.name, {
-          botId: b.name,
-          webhookRef: b.name,
+    const ensureBot = (botId: string) => {
+      if (!map.has(botId)) {
+        map.set(botId, {
+          botId,
+          webhookRef: botId,
+          optedIn: optInBotSet.has(botId),
           urlConfigured: false,
           maskedUrl: null,
           secretConfigured: false,
@@ -281,9 +340,44 @@ export function RoutingScreen() {
           lastTestResult: null,
         });
       }
-    }
-    return [...map.values()].sort((a, b) => a.botId.localeCompare(b.botId));
-  }, [webhooks, topologyQuery.data]);
+    };
+    for (const b of topologyQuery.data?.orca.bots ?? []) ensureBot(b.name);
+    for (const id of optInBotSet) ensureBot(id);
+    for (const id of ruleTargetBotSet) ensureBot(id);
+
+    return [...map.values()]
+      .sort((a, b) => a.botId.localeCompare(b.botId))
+      .map((w) => {
+        const optedIn = optInBotSet.has(w.botId);
+        const orcaBot = topologyQuery.data?.orca.bots.find((b) => b.name === w.botId);
+        const orcaWebhookDetected =
+          (topologyQuery.data?.orca.webhooksByBot[w.botId]?.length ?? 0) > 0 ||
+          (topologyQuery.data?.orca.automations ?? []).some(
+            (a) => a.bot === w.botId && a.triggerType === 'webhook',
+          );
+        const ruleReferenced = ruleTargetBotSet.has(w.botId);
+        const vaultConfigured = w.urlConfigured || w.secretConfigured;
+        const excluded = !optedIn && !orcaWebhookDetected && !vaultConfigured && !ruleReferenced;
+        return {
+          ...w,
+          optedIn,
+          orcaBot,
+          orcaWebhookDetected,
+          ruleReferenced,
+          vaultConfigured,
+          excluded,
+        };
+      });
+  }, [webhooks, topologyQuery.data, optInBotSet, ruleTargetBotSet]);
+
+  const primaryBotWebhooks = React.useMemo(
+    () => mergedWebhooks.filter((w) => !w.excluded),
+    [mergedWebhooks],
+  );
+  const excludedBotWebhooks = React.useMemo(
+    () => mergedWebhooks.filter((w) => w.excluded),
+    [mergedWebhooks],
+  );
 
   const addRule = () => {
     const firstSource = manifests[0]?.source ?? 'discord';
@@ -500,7 +594,7 @@ export function RoutingScreen() {
                         <>
                           <NativeSelect
                             aria-label="Target Bot"
-                            className="w-full sm:w-44 h-10 md:h-7 text-base md:text-[11px]"
+                            className="w-full sm:w-48 h-10 md:h-7 text-base md:text-[11px]"
                             value={rule.action.targetBotId}
                             onChange={(e) => {
                               const botId = e.target.value;
@@ -522,13 +616,28 @@ export function RoutingScreen() {
                             }}
                           >
                             {!availableBots.includes(rule.action.targetBotId) && (
-                              <option value={rule.action.targetBotId}>{rule.action.targetBotId}</option>
-                            )}
-                            {availableBots.map((b) => (
-                              <option key={b} value={b}>
-                                {b}
+                              <option value={rule.action.targetBotId}>
+                                {rule.action.targetBotId} (未オプトイン)
                               </option>
-                            ))}
+                            )}
+                            {optedInBotsList.length > 0 && (
+                              <optgroup label="オプトイン済み Bot">
+                                {optedInBotsList.map((b) => (
+                                  <option key={b} value={b}>
+                                    {b}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            {otherAvailableBots.length > 0 && (
+                              <optgroup label="未オプトイン (対象外) Bot">
+                                {otherAvailableBots.map((b) => (
+                                  <option key={b} value={b}>
+                                    {b} (未オプトイン)
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
                           </NativeSelect>
 
                           <label className="inline-flex items-center gap-1.5 text-xs sm:text-[11px] text-muted-foreground">
@@ -589,6 +698,31 @@ export function RoutingScreen() {
                         </>
                       )}
                     </div>
+                    {rule.enabled && rule.action.type === 'deliver' && !optInBotSet.has(rule.action.targetBotId) && (
+                      <div
+                        data-testid={`rule-unopted-warning-${rule.id}`}
+                        className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          宛先 Bot「{rule.action.targetBotId}」は Webhook 未オプトイン（対象外）のため、このままでは配送されません。
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            optInBotMutation.mutate({
+                              botId: rule.action.type === 'deliver' ? rule.action.targetBotId : '',
+                              optedIn: true,
+                            })
+                          }
+                          disabled={optInBotMutation.isPending}
+                        >
+                          オプトイン ON にする
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 ))
               )}
@@ -634,7 +768,7 @@ export function RoutingScreen() {
                   {draftTable.defaultAction.type === 'deliver' && (
                     <NativeSelect
                       aria-label="Default fallback target bot"
-                      className="w-full sm:w-44 h-10 md:h-7 text-base md:text-[11px]"
+                      className="w-full sm:w-48 h-10 md:h-7 text-base md:text-[11px]"
                       value={draftTable.defaultAction.targetBotId}
                       onChange={(e) => {
                         const bot = e.target.value;
@@ -647,11 +781,29 @@ export function RoutingScreen() {
                         }));
                       }}
                     >
-                      {availableBots.map((b) => (
-                        <option key={b} value={b}>
-                          {b}
+                      {!availableBots.includes(draftTable.defaultAction.targetBotId) && (
+                        <option value={draftTable.defaultAction.targetBotId}>
+                          {draftTable.defaultAction.targetBotId} (未オプトイン)
                         </option>
-                      ))}
+                      )}
+                      {optedInBotsList.length > 0 && (
+                        <optgroup label="オプトイン済み Bot">
+                          {optedInBotsList.map((b) => (
+                            <option key={b} value={b}>
+                              {b}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {otherAvailableBots.length > 0 && (
+                        <optgroup label="未オプトイン (対象外) Bot">
+                          {otherAvailableBots.map((b) => (
+                            <option key={b} value={b}>
+                              {b} (未オプトイン)
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                     </NativeSelect>
                   )}
                 </div>
@@ -659,6 +811,35 @@ export function RoutingScreen() {
                   一致するルールがない場合に適用されます
                 </span>
               </div>
+              {draftTable.defaultAction.type === 'deliver' &&
+                !optInBotSet.has(draftTable.defaultAction.targetBotId) && (
+                  <div
+                    data-testid="default-action-unopted-warning"
+                    className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      デフォルト宛先 Bot「{draftTable.defaultAction.targetBotId}」は Webhook 未オプトイン（対象外）です。
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        optInBotMutation.mutate({
+                          botId:
+                            draftTable.defaultAction.type === 'deliver'
+                              ? draftTable.defaultAction.targetBotId
+                              : '',
+                          optedIn: true,
+                        })
+                      }
+                      disabled={optInBotMutation.isPending}
+                    >
+                      オプトイン ON にする
+                    </Button>
+                  </div>
+                )}
             </TabsContent>
 
             <TabsContent value="json" className="space-y-2">
@@ -863,7 +1044,7 @@ export function RoutingScreen() {
         </CardContent>
       </Card>
 
-      {/* Per-Bot Webhook Manager & Signed Test Ping */}
+      {/* Per-Bot Webhook Manager & Opt-In */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -871,21 +1052,56 @@ export function RoutingScreen() {
             Per-Bot Webhook Manager & Standard Webhooks (Write-Only Vault)
           </CardTitle>
           <CardDescription>
-            Webhook URL と <code className="font-mono">whsec_...</code> 署名シークレットは <code className="font-mono">0600</code> Vault に保存され、サーバからはマスク値のみ返却されます。
+            Webhook 連携対象にする Orca Bot をオプトインで選択します。オプトイン済み Bot の Webhook URL と <code className="font-mono">whsec_...</code> 署名シークレットは <code className="font-mono">0600</code> Vault に保存され、サーバからはマスク値のみ返却されます。
           </CardDescription>
         </CardHeader>
-        <CardContent>
-          {isMobile ? (
+        <CardContent className="space-y-4">
+          {primaryBotWebhooks.length === 0 ? (
+            <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+              オプトイン済みの Bot がありません。下の「Webhook 対象外の Orca Bot」から対象にする Bot を ON にしてください。
+            </div>
+          ) : isMobile ? (
             <div className="space-y-2.5">
-              {mergedWebhooks.map((w) => {
+              {primaryBotWebhooks.map((w) => {
                 const driftWarnings = (topologyQuery.data?.warnings ?? []).filter(
                   (warn) => warn.entityId === w.botId,
                 );
                 return (
-                  <div key={w.botId} className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs">
+                  <div
+                    key={w.botId}
+                    data-testid={`webhook-bot-card-${w.botId}`}
+                    className="rounded-lg border border-border bg-background/60 p-3 space-y-2 text-xs"
+                  >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold truncate">{w.botId}</span>
-                      {driftWarnings.length > 0 ? (
+                      <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
+                        <span className="font-semibold truncate">{w.botId}</span>
+                        {!w.optedIn && w.orcaWebhookDetected && (
+                          <Badge variant="info">Orca で Webhook 検出（オプトイン候補）</Badge>
+                        )}
+                        {!w.optedIn && w.urlConfigured && (
+                          <Badge variant="warn">Vault 残存（オプトイン OFF）</Badge>
+                        )}
+                        {!w.optedIn && w.ruleReferenced && (
+                          <Badge variant="err">ルール参照中（未オプトイン）</Badge>
+                        )}
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 shrink-0 cursor-pointer">
+                        <span className="text-[11px] text-muted-foreground">対象</span>
+                        <Switch
+                          data-testid={`webhook-optin-switch-${w.botId}`}
+                          aria-label={`Webhook 対象オプトイン: ${w.botId}`}
+                          checked={w.optedIn}
+                          disabled={optInBotMutation.isPending}
+                          onCheckedChange={(checked) =>
+                            optInBotMutation.mutate({ botId: w.botId, optedIn: checked })
+                          }
+                        />
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!w.optedIn ? (
+                        <Badge variant="default">オプトイン OFF</Badge>
+                      ) : driftWarnings.length > 0 ? (
                         <Badge variant="warn">
                           <AlertTriangle className="h-3 w-3" />
                           {driftWarnings.length} drift
@@ -896,17 +1112,19 @@ export function RoutingScreen() {
                         <Badge variant="default">Incomplete</Badge>
                       )}
                     </div>
-                    <div className="space-y-1 text-[11px] font-mono">
-                      <div className="break-all">
-                        <span className="text-muted-foreground font-sans">URL: </span>
-                        {w.urlConfigured ? (w.maskedUrl ?? 'Configured') : 'Not set'}
+                    {(w.optedIn || w.vaultConfigured) && (
+                      <div className="space-y-1 text-[11px] font-mono">
+                        <div className="break-all">
+                          <span className="text-muted-foreground font-sans">URL: </span>
+                          {w.urlConfigured ? (w.maskedUrl ?? 'Configured') : 'Not set'}
+                        </div>
+                        <div className="break-all">
+                          <span className="text-muted-foreground font-sans">Secret: </span>
+                          {w.secretConfigured ? (w.maskedSecret ?? 'whsec_****') : 'Not set'}
+                        </div>
                       </div>
-                      <div className="break-all">
-                        <span className="text-muted-foreground font-sans">Secret: </span>
-                        {w.secretConfigured ? (w.maskedSecret ?? 'whsec_****') : 'Not set'}
-                      </div>
-                    </div>
-                    {w.lastTestResult && (
+                    )}
+                    {w.optedIn && w.lastTestResult && (
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <Badge variant={w.lastTestResult.ok ? 'ok' : 'err'}>
                           {w.lastTestResult.ok ? 'OK' : 'FAIL'} · HTTP {w.lastTestResult.statusCode ?? '—'} (
@@ -917,126 +1135,224 @@ export function RoutingScreen() {
                         </span>
                       </div>
                     )}
-                    <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                      <Button
-                        size="default"
-                        variant="outline"
-                        className="flex-1"
-                        onClick={() => {
-                          setEditingBotId(w.botId);
-                          setWebhookUrlInput('');
-                          setWebhookSecretInput('');
-                        }}
-                      >
-                        URL / Secret 設定
-                      </Button>
-                      <Button
-                        size="default"
-                        className="flex-1"
-                        disabled={!w.urlConfigured || testWebhookMutation.isPending}
-                        onClick={() => testWebhookMutation.mutate(w.botId)}
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                        署名付き疎通テスト
-                      </Button>
-                    </div>
+                    {w.optedIn ? (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                        <Button
+                          size="default"
+                          variant="outline"
+                          className="flex-1"
+                          onClick={() => {
+                            setEditingBotId(w.webhookRef);
+                            setWebhookUrlInput('');
+                            setWebhookSecretInput('');
+                          }}
+                        >
+                          URL / Secret 設定
+                        </Button>
+                        <Button
+                          size="default"
+                          className="flex-1"
+                          disabled={!w.urlConfigured || testWebhookMutation.isPending}
+                          onClick={() => testWebhookMutation.mutate(w.webhookRef)}
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          署名付き疎通テスト
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="pt-1">
+                        <Button
+                          size="default"
+                          variant="outline"
+                          className="w-full"
+                          disabled={optInBotMutation.isPending}
+                          onClick={() => optInBotMutation.mutate({ botId: w.botId, optedIn: true })}
+                        >
+                          1クリックでオプトイン ON にする
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
-                  <th className="px-3 py-2 font-semibold">Bot ID</th>
-                  <th className="px-3 py-2 font-semibold">Orca Drift</th>
-                  <th className="px-3 py-2 font-semibold">Webhook URL (Masked)</th>
-                  <th className="px-3 py-2 font-semibold">Signing Secret</th>
-                  <th className="px-3 py-2 font-semibold">Last Test</th>
-                  <th className="px-3 py-2 font-semibold text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {mergedWebhooks.map((w) => {
-                  const driftWarnings = (topologyQuery.data?.warnings ?? []).filter(
-                    (warn) => warn.entityId === w.botId,
-                  );
-                  return (
-                    <tr key={w.botId} className="border-b border-border/70 hover:bg-muted/30">
-                      <td className="px-3 py-2 font-semibold">{w.botId}</td>
-                      <td className="px-3 py-2">
-                        {driftWarnings.length > 0 ? (
-                          <Badge variant="warn" title={driftWarnings.map((d) => d.message).join('\n')}>
-                            <AlertTriangle className="h-3 w-3" />
-                            {driftWarnings.length} drift
-                          </Badge>
-                        ) : w.urlConfigured && w.secretConfigured ? (
-                          <Badge variant="ok">Synced</Badge>
-                        ) : (
-                          <Badge variant="default">Incomplete</Badge>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[11px]">
-                        {w.urlConfigured ? (
-                          <span className="rounded bg-muted px-1.5 py-0.5">{w.maskedUrl ?? 'Configured'}</span>
-                        ) : (
-                          <span className="text-muted-foreground">Not set</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[11px]">
-                        {w.secretConfigured ? (
-                          <span className="rounded bg-muted px-1.5 py-0.5">
-                            {w.maskedSecret ?? 'whsec_****'}
-                          </span>
-                        ) : (
-                          <span className="text-muted-foreground">Not set</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 text-[11px] tabular-nums">
-                        {w.lastTestResult ? (
-                          <div className="space-y-0.5">
-                            <Badge variant={w.lastTestResult.ok ? 'ok' : 'err'}>
-                              {w.lastTestResult.ok ? 'OK' : 'FAIL'} · HTTP {w.lastTestResult.statusCode ?? '—'} (
-                              {w.lastTestResult.latencyMs ?? 0}ms)
-                            </Badge>
-                            <div className="text-[10px] text-muted-foreground">
-                              {formatDateTimeLocal(w.lastTestResult.testedAt)}
-                            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border text-left text-[11px] text-muted-foreground bg-muted/40">
+                    <th className="px-3 py-2 font-semibold">Webhook 対象</th>
+                    <th className="px-3 py-2 font-semibold">Bot ID</th>
+                    <th className="px-3 py-2 font-semibold">状態 / Orca Drift</th>
+                    <th className="px-3 py-2 font-semibold">Webhook URL (Masked)</th>
+                    <th className="px-3 py-2 font-semibold">Signing Secret</th>
+                    <th className="px-3 py-2 font-semibold">Last Test</th>
+                    <th className="px-3 py-2 font-semibold text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {primaryBotWebhooks.map((w) => {
+                    const driftWarnings = (topologyQuery.data?.warnings ?? []).filter(
+                      (warn) => warn.entityId === w.botId,
+                    );
+                    return (
+                      <tr
+                        key={w.botId}
+                        data-testid={`webhook-bot-row-${w.botId}`}
+                        className="border-b border-border/70 hover:bg-muted/30"
+                      >
+                        <td className="px-3 py-2">
+                          <Switch
+                            data-testid={`webhook-optin-switch-${w.botId}`}
+                            aria-label={`Webhook 対象オプトイン: ${w.botId}`}
+                            checked={w.optedIn}
+                            disabled={optInBotMutation.isPending}
+                            onCheckedChange={(checked) =>
+                              optInBotMutation.mutate({ botId: w.botId, optedIn: checked })
+                            }
+                          />
+                        </td>
+                        <td className="px-3 py-2 font-semibold">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span>{w.botId}</span>
+                            {!w.optedIn && w.orcaWebhookDetected && (
+                              <Badge variant="info">Orca で Webhook 検出（オプトイン候補）</Badge>
+                            )}
+                            {!w.optedIn && w.urlConfigured && (
+                              <Badge variant="warn">Vault 残存 (OFF)</Badge>
+                            )}
+                            {!w.optedIn && w.ruleReferenced && (
+                              <Badge variant="err">ルール参照中 (未オプトイン)</Badge>
+                            )}
                           </div>
-                        ) : (
-                          <span className="text-muted-foreground">—</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              setEditingBotId(w.botId);
-                              setWebhookUrlInput('');
-                              setWebhookSecretInput('');
-                            }}
-                          >
-                            URL / Secret 設定
-                          </Button>
-                          <Button
-                            size="sm"
-                            disabled={!w.urlConfigured || testWebhookMutation.isPending}
-                            onClick={() => testWebhookMutation.mutate(w.botId)}
-                          >
-                            <Send className="h-3 w-3" />
-                            署名付き疎通テスト
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                        </td>
+                        <td className="px-3 py-2">
+                          {!w.optedIn ? (
+                            <Badge variant="default">オプトイン OFF</Badge>
+                          ) : driftWarnings.length > 0 ? (
+                            <Badge variant="warn" title={driftWarnings.map((d) => d.message).join('\n')}>
+                              <AlertTriangle className="h-3 w-3" />
+                              {driftWarnings.length} drift
+                            </Badge>
+                          ) : w.urlConfigured && w.secretConfigured ? (
+                            <Badge variant="ok">Synced</Badge>
+                          ) : (
+                            <Badge variant="default">Incomplete</Badge>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px]">
+                          {w.urlConfigured ? (
+                            <span className="rounded bg-muted px-1.5 py-0.5">{w.maskedUrl ?? 'Configured'}</span>
+                          ) : (
+                            <span className="text-muted-foreground">Not set</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px]">
+                          {w.secretConfigured ? (
+                            <span className="rounded bg-muted px-1.5 py-0.5">
+                              {w.maskedSecret ?? 'whsec_****'}
+                            </span>
+                          ) : (
+                            <span className="text-muted-foreground">Not set</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-[11px] tabular-nums">
+                          {w.optedIn && w.lastTestResult ? (
+                            <div className="space-y-0.5">
+                              <Badge variant={w.lastTestResult.ok ? 'ok' : 'err'}>
+                                {w.lastTestResult.ok ? 'OK' : 'FAIL'} · HTTP {w.lastTestResult.statusCode ?? '—'} (
+                                {w.lastTestResult.latencyMs ?? 0}ms)
+                              </Badge>
+                              <div className="text-[10px] text-muted-foreground">
+                                {formatDateTimeLocal(w.lastTestResult.testedAt)}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          {w.optedIn ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => {
+                                  setEditingBotId(w.webhookRef);
+                                  setWebhookUrlInput('');
+                                  setWebhookSecretInput('');
+                                }}
+                              >
+                                URL / Secret 設定
+                              </Button>
+                              <Button
+                                size="sm"
+                                disabled={!w.urlConfigured || testWebhookMutation.isPending}
+                                onClick={() => testWebhookMutation.mutate(w.webhookRef)}
+                              >
+                                <Send className="h-3 w-3" />
+                                署名付き疎通テスト
+                              </Button>
+                            </div>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              data-testid={`webhook-optin-btn-${w.botId}`}
+                              disabled={optInBotMutation.isPending}
+                              onClick={() => optInBotMutation.mutate({ botId: w.botId, optedIn: true })}
+                            >
+                              オプトイン ON にする
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {excludedBotWebhooks.length > 0 && (
+            <div
+              data-testid="excluded-bots-compact-section"
+              className="rounded-lg border border-border/80 bg-muted/25 p-3 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-muted-foreground">
+                  Webhook 対象外の Orca Bot ({excludedBotWebhooks.length}件)
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  必要な Bot のみ ON に切り替えると Webhook 設定とトポロジ表示が有効になります
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {excludedBotWebhooks.map((w) => (
+                  <div
+                    key={w.botId}
+                    data-testid={`excluded-bot-item-${w.botId}`}
+                    className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-background/70 px-2.5 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">{w.botId}</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {w.orcaBot?.status ? `Orca: ${w.orcaBot.status}` : '対象外'}
+                      </div>
+                    </div>
+                    <Switch
+                      data-testid={`webhook-optin-switch-${w.botId}`}
+                      aria-label={`Webhook 対象オプトイン: ${w.botId}`}
+                      checked={false}
+                      disabled={optInBotMutation.isPending}
+                      onCheckedChange={(checked) =>
+                        optInBotMutation.mutate({ botId: w.botId, optedIn: checked })
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
         </CardContent>
       </Card>

@@ -1,10 +1,13 @@
 import {
   buildThinTriggerPayload,
   DebounceWindow,
+  parseWebhookBotOptInConfig,
+  WEBHOOK_BOTS_CONFIG_KEY,
 } from '@orca-social-bridge/domain';
 import type {
   ClockPort,
   CommunicationRepositoryPort,
+  ConfigRepositoryPort,
   DomainEventBusPort,
   IdGeneratorPort,
   OutboxBatchRecord,
@@ -18,6 +21,7 @@ import { noopEventBus, sanitizeErrorMessage, systemClockPort, toBucketHour } fro
 export interface FlushDueOutboxDeps {
   outboxRepo: OutboxRepositoryPort;
   communicationRepo: CommunicationRepositoryPort;
+  configRepo: ConfigRepositoryPort;
   secretVault: SecretVaultPort;
   webhookSink: WebhookSinkPort;
   telemetryRepo: TelemetryRepositoryPort;
@@ -114,6 +118,43 @@ export class FlushDueOutboxUseCase {
     };
   }
 
+  private async checkBotOptedIn(
+    claimed: OutboxBatchRecord,
+    startMs: number,
+  ): Promise<FlushBatchOutcome | null> {
+    let rawOptIn: unknown;
+    try {
+      rawOptIn = await this.deps.configRepo.getEntry<unknown>(WEBHOOK_BOTS_CONFIG_KEY);
+    } catch (err) {
+      return this.handleFailure(claimed, {
+        error: sanitizeErrorMessage(err),
+        retryable: true,
+        latencyMs: this.clock.nowMs() - startMs,
+      });
+    }
+
+    if (rawOptIn !== null && rawOptIn !== undefined) {
+      let optInConfig: ReturnType<typeof parseWebhookBotOptInConfig>;
+      try {
+        optInConfig = parseWebhookBotOptInConfig(rawOptIn);
+      } catch {
+        return this.handleFailure(claimed, {
+          error: `Webhook delivery blocked: invalid "${WEBHOOK_BOTS_CONFIG_KEY}" configuration`,
+          retryable: false,
+          latencyMs: this.clock.nowMs() - startMs,
+        });
+      }
+      if (!optInConfig.optInBotIds.includes(claimed.targetBotId)) {
+        return this.handleFailure(claimed, {
+          error: `Webhook delivery blocked: target bot "${claimed.targetBotId}" is not opted in`,
+          retryable: false,
+          latencyMs: this.clock.nowMs() - startMs,
+        });
+      }
+    }
+    return null;
+  }
+
   private async deliverSingleBatch(batchId: string): Promise<FlushBatchOutcome> {
     const startMs = this.clock.nowMs();
     const claimed = await this.deps.outboxRepo.claimBatchForDelivery(batchId, startMs);
@@ -124,6 +165,9 @@ export class FlushDueOutboxUseCase {
         attempts: 0,
       };
     }
+
+    const preCheckFailure = await this.checkBotOptedIn(claimed, startMs);
+    if (preCheckFailure) return preCheckFailure;
 
     const credentials = await this.deps.secretVault.resolveWebhookTarget(claimed.webhookRef);
     if (!credentials) {
@@ -138,6 +182,9 @@ export class FlushDueOutboxUseCase {
       claimed.conversationKey,
       this.recentContextLimit,
     );
+
+    const postContextFailure = await this.checkBotOptedIn(claimed, startMs);
+    if (postContextFailure) return postContextFailure;
 
     const payload = buildThinTriggerPayload(claimed.windowState, {
       targetBotId: claimed.targetBotId,

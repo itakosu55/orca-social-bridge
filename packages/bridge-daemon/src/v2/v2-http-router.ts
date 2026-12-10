@@ -3,9 +3,15 @@ import { existsSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  collectVaultWebhookBots,
   DebounceWindow,
+  extractDeliverTargetsFromRoutingTable,
+  isValidOptInBotId,
   parseRoutingTable,
+  parseWebhookBotOptInConfig,
+  resolveEffectiveWebhookBotOptIn,
   StorageRetentionPolicySchema,
+  WEBHOOK_BOTS_CONFIG_KEY,
   type RoutingTable,
   type ThinTriggerPayload,
 } from '@orca-social-bridge/domain';
@@ -131,6 +137,14 @@ function isValidBotId(botId: string): boolean {
     !trimmed.includes('..') &&
     /^[a-zA-Z0-9 ._-]{1,64}$/.test(trimmed)
   );
+}
+
+function safeDecodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
 }
 
 function isValidSecretKey(key: string): boolean {
@@ -686,19 +700,114 @@ export class V2HttpRouter {
 
     // Webhooks management
     if (path === '/v2/webhooks' && method === 'GET') {
-      const webhooks = await this.buildMaskedWebhooksList();
-      sendJson(res, 200, { ok: true, webhooks });
+      const { webhooks, optIn } = await this.buildMaskedWebhooksList();
+      sendJson(res, 200, { ok: true, webhooks, optIn });
+      return true;
+    }
+
+    const webhookOptInMatch = /^\/v2\/webhooks\/([^/]+)\/opt-in$/.exec(path);
+    if (webhookOptInMatch && method === 'PUT') {
+      const botId = safeDecodePathParam(webhookOptInMatch[1]!);
+      if (botId === null || !isValidOptInBotId(botId)) {
+        sendJson(res, 400, { ok: false, error: 'invalid_bot_id' });
+        return true;
+      }
+      const normalizedBotId = botId.trim();
+      const bodyRes = await readJsonBody(req);
+      if (!bodyRes.ok) {
+        sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+        return true;
+      }
+      if (!bodyRes.value || typeof bodyRes.value !== 'object' || Array.isArray(bodyRes.value)) {
+        sendJson(res, 400, { ok: false, error: 'expected_object_body' });
+        return true;
+      }
+      const obj = bodyRes.value as Record<string, unknown>;
+      if (typeof obj.optedIn !== 'boolean') {
+        sendJson(res, 400, { ok: false, error: 'optedIn_boolean_required' });
+        return true;
+      }
+      if (
+        obj.expectedRevision !== undefined &&
+        (typeof obj.expectedRevision !== 'number' ||
+          !Number.isInteger(obj.expectedRevision) ||
+          obj.expectedRevision < 0)
+      ) {
+        sendJson(res, 400, { ok: false, error: 'invalid_expected_revision' });
+        return true;
+      }
+      const optedIn = obj.optedIn;
+      const expectedRevision = obj.expectedRevision as number | undefined;
+
+      try {
+        const snap = await this.ctx.manageConfig.getSnapshot();
+        let ruleTargetBots = new Set<string>();
+        let webhookRefToBot = new Map<string, string>();
+        const rawTable = snap.entries['routing.table'];
+        if (rawTable) {
+          try {
+            const parsedTable = parseRoutingTable(rawTable);
+            const extracted = extractDeliverTargetsFromRoutingTable(parsedTable);
+            ruleTargetBots = extracted.ruleTargetBots;
+            webhookRefToBot = extracted.webhookRefToBot;
+          } catch {
+            // Ignore malformed routing table
+          }
+        }
+        const { vaultWebhookBots } = collectVaultWebhookBots(
+          this.ctx.secretVault.listMetadata(),
+          webhookRefToBot,
+        );
+        let storedOptIn: unknown = snap.entries[WEBHOOK_BOTS_CONFIG_KEY];
+        if (storedOptIn !== undefined && storedOptIn !== null) {
+          storedOptIn = parseWebhookBotOptInConfig(storedOptIn);
+        }
+        const current = resolveEffectiveWebhookBotOptIn({
+          storedConfig: storedOptIn,
+          vaultWebhookBots,
+          ruleTargetBots,
+        });
+        const nextSet = new Set(current.optInBotIds);
+        if (optedIn) {
+          nextSet.add(normalizedBotId);
+        } else {
+          nextSet.delete(normalizedBotId);
+        }
+        const nextConfig = parseWebhookBotOptInConfig({
+          version: 1,
+          optInBotIds: [...nextSet].sort((a, b) => a.localeCompare(b)),
+        });
+        const revision = await this.ctx.manageConfig.updateConfig({
+          expectedRevision: expectedRevision ?? snap.revisionId,
+          patch: { [WEBHOOK_BOTS_CONFIG_KEY]: nextConfig },
+          summary: `${optedIn ? 'Opted in' : 'Opted out'} webhook bot "${normalizedBotId}"`,
+        });
+        this.ctx.topologyInspector.invalidateCache();
+        sendJson(res, 200, {
+          ok: true,
+          botId: normalizedBotId,
+          optedIn,
+          revisionId: revision.revisionId,
+          webhookOptIn: {
+            explicit: true,
+            optInBotIds: nextConfig.optInBotIds,
+          },
+        });
+      } catch (err) {
+        this.sendConfigError(res, err);
+      }
       return true;
     }
 
     const webhookTestMatch = /^\/v2\/webhooks\/([^/]+)\/test$/.exec(path);
     if (webhookTestMatch && method === 'POST') {
-      const botId = decodeURIComponent(webhookTestMatch[1]!);
-      if (!isValidBotId(botId)) {
+      const botId = safeDecodePathParam(webhookTestMatch[1]!);
+      if (botId === null || !isValidOptInBotId(botId)) {
         sendJson(res, 400, { ok: false, error: 'invalid_bot_id' });
         return true;
       }
-      const creds = this.ctx.secretVault.resolveWebhookTarget(botId);
+      const normalizedRef = botId.trim();
+      const creds = this.ctx.secretVault.resolveWebhookTarget(normalizedRef);
       if (!creds) {
         sendJson(res, 404, { ok: false, error: `Webhook not configured for bot "${botId}"` });
         return true;
@@ -749,11 +858,12 @@ export class V2HttpRouter {
 
     const webhookBotMatch = /^\/v2\/webhooks\/([^/]+)$/.exec(path);
     if (webhookBotMatch && method === 'PUT') {
-      const botId = decodeURIComponent(webhookBotMatch[1]!);
-      if (!isValidBotId(botId)) {
+      const rawBotId = safeDecodePathParam(webhookBotMatch[1]!);
+      if (rawBotId === null || !isValidOptInBotId(rawBotId)) {
         sendJson(res, 400, { ok: false, error: 'invalid_bot_id' });
         return true;
       }
+      const botId = rawBotId.trim();
       const bodyRes = await readJsonBody(req);
       if (!bodyRes.ok) {
         sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
@@ -804,7 +914,11 @@ export class V2HttpRouter {
       }
 
       this.ctx.topologyInspector.invalidateCache();
-      const updated = (await this.buildMaskedWebhooksList()).find((w) => w.botId === botId) ?? null;
+      const { webhooks } = await this.buildMaskedWebhooksList();
+      const updated =
+        webhooks.find((w) => w.webhookRef === botId) ??
+        webhooks.find((w) => w.botId === botId) ??
+        null;
       sendJson(res, 200, { ok: true, botId, webhook: updated });
       return true;
     }
@@ -1339,18 +1453,23 @@ export class V2HttpRouter {
     sendJson(res, 200, rpcResponse);
   }
 
-  private async buildMaskedWebhooksList(): Promise<
-    Array<{
+  private async buildMaskedWebhooksList(): Promise<{
+    webhooks: Array<{
       botId: string;
       webhookRef: string;
+      optedIn: boolean;
       urlConfigured: boolean;
       maskedUrl: string | null;
       secretConfigured: boolean;
       maskedSecret: string | null;
       updatedAt: string | null;
       lastTestResult: WebhookTestRecord | null;
-    }>
-  > {
+    }>;
+    optIn: {
+      explicit: boolean;
+      optInBotIds: string[];
+    };
+  }> {
     const metadata = this.ctx.secretVault.listMetadata();
     const byBot = new Map<
       string,
@@ -1364,10 +1483,10 @@ export class V2HttpRouter {
     >();
 
     for (const item of metadata) {
-      const urlMatch = /^webhook\.([^.]+)\.url$/.exec(item.key);
+      const urlMatch = /^webhook\.(.+)\.url$/.exec(item.key);
       if (urlMatch) {
-        const botId = urlMatch[1]!;
-        const entry = byBot.get(botId) ?? {
+        const ref = urlMatch[1]!;
+        const entry = byBot.get(ref) ?? {
           urlConfigured: false,
           maskedUrl: null,
           secretConfigured: false,
@@ -1377,14 +1496,14 @@ export class V2HttpRouter {
         entry.urlConfigured = item.configured;
         entry.maskedUrl = item.maskedValue;
         entry.updatedAt = item.updatedAt ?? entry.updatedAt;
-        byBot.set(botId, entry);
+        byBot.set(ref, entry);
         continue;
       }
 
-      const secMatch = /^webhook\.([^.]+)\.secret$/.exec(item.key);
+      const secMatch = /^webhook\.(.+)\.secret$/.exec(item.key);
       if (secMatch) {
-        const botId = secMatch[1]!;
-        const entry = byBot.get(botId) ?? {
+        const ref = secMatch[1]!;
+        const entry = byBot.get(ref) ?? {
           urlConfigured: false,
           maskedUrl: null,
           secretConfigured: false,
@@ -1396,20 +1515,27 @@ export class V2HttpRouter {
         if (item.updatedAt && (!entry.updatedAt || item.updatedAt > entry.updatedAt)) {
           entry.updatedAt = item.updatedAt;
         }
-        byBot.set(botId, entry);
+        byBot.set(ref, entry);
       }
     }
 
-    // Also surface target bots referenced in current routing rules (unless their webhookRef is already configured)
     const snap = await this.ctx.manageConfig.getSnapshot();
+    let ruleTargetBots = new Set<string>();
+    let webhookRefToBot = new Map<string, string>();
     const rawTable = snap.entries['routing.table'];
     if (rawTable) {
       try {
         const table = parseRoutingTable(rawTable);
+        const extracted = extractDeliverTargetsFromRoutingTable(table);
+        ruleTargetBots = extracted.ruleTargetBots;
+        webhookRefToBot = extracted.webhookRefToBot;
+
         const addRuleTarget = (targetBotId: string, webhookRef: string) => {
-          if (byBot.has(targetBotId)) return;
           if (byBot.has(webhookRef)) return;
-          byBot.set(targetBotId, {
+          if (!webhookRefToBot.has(webhookRef)) {
+            webhookRefToBot.set(webhookRef, targetBotId);
+          }
+          byBot.set(webhookRef, {
             urlConfigured: false,
             maskedUrl: null,
             secretConfigured: false,
@@ -1430,14 +1556,59 @@ export class V2HttpRouter {
       }
     }
 
-    return [...byBot.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([botId, entry]) => ({
-        botId,
-        webhookRef: botId,
-        ...entry,
-        lastTestResult: this.webhookTests.get(botId) ?? null,
-      }));
+    const { vaultWebhookBots } = collectVaultWebhookBots(metadata, webhookRefToBot);
+    let storedOptIn: unknown = snap.entries[WEBHOOK_BOTS_CONFIG_KEY];
+    let invalidOptInConfig = false;
+    if (storedOptIn !== undefined && storedOptIn !== null) {
+      try {
+        storedOptIn = parseWebhookBotOptInConfig(storedOptIn);
+      } catch {
+        invalidOptInConfig = true;
+        storedOptIn = { version: 1, optInBotIds: [] };
+      }
+    }
+    const optInState = resolveEffectiveWebhookBotOptIn({
+      storedConfig: storedOptIn,
+      vaultWebhookBots,
+      ruleTargetBots,
+    });
+
+    for (const botId of optInState.optInBotIds) {
+      const hasMappedRef = [...webhookRefToBot.entries()].some(
+        ([ref, mappedBot]) => mappedBot === botId && byBot.has(ref),
+      );
+      if (!byBot.has(botId) && !hasMappedRef) {
+        byBot.set(botId, {
+          urlConfigured: false,
+          maskedUrl: null,
+          secretConfigured: false,
+          maskedSecret: null,
+          updatedAt: null,
+        });
+      }
+    }
+
+    const webhooks = [...byBot.entries()]
+      .map(([ref, entry]) => {
+        const resolvedBotId = webhookRefToBot.get(ref) ?? ref;
+        return {
+          botId: resolvedBotId,
+          webhookRef: ref,
+          optedIn: invalidOptInConfig ? false : optInState.optInSet.has(resolvedBotId),
+          ...entry,
+          lastTestResult: this.webhookTests.get(ref) ?? this.webhookTests.get(resolvedBotId) ?? null,
+        };
+      })
+      .sort((a, b) => a.botId.localeCompare(b.botId) || a.webhookRef.localeCompare(b.webhookRef));
+
+    return {
+      webhooks,
+      optIn: {
+        explicit: optInState.explicit,
+        optInBotIds: optInState.optInBotIds,
+        ...(invalidOptInConfig ? { error: `Invalid "${WEBHOOK_BOTS_CONFIG_KEY}" configuration` } : {}),
+      },
+    };
   }
 
   private sendConfigError(res: ServerResponse, err: unknown): void {
