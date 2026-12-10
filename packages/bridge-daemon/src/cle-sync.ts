@@ -58,6 +58,28 @@ export interface CleSyncRequest {
   trigger?: CleSyncTriggerKind;
 }
 
+export interface CleSyncCourseChangeItem extends CleWebhookChangeItem {
+  contentId?: string;
+  columnId?: string | null;
+  modifiedAt?: string | null;
+  previousSubmissionStatus?: CleAssignmentSubmissionStatus;
+  previousDueDate?: string | null;
+  previousTitle?: string;
+}
+
+export interface CleSyncCourseChanges {
+  course: {
+    courseId: string;
+    courseCode: string | null;
+    courseName: string;
+    termId: string | null;
+    termName: string | null;
+    cleUrl: string | null;
+  };
+  suppressWebhook: boolean;
+  changes: CleSyncCourseChangeItem[];
+}
+
 export interface CleSyncResult {
   ok: boolean;
   executed: boolean;
@@ -72,6 +94,7 @@ export interface CleSyncResult {
   attachmentsSkipped: number;
   changesDetected: number;
   webhooksQueued: number;
+  detectedChanges?: CleSyncCourseChanges[];
   error?: string;
 }
 
@@ -455,8 +478,10 @@ export class CleSyncService {
   }
 
   private async executeSync(request: CleSyncRequest): Promise<CleSyncResult> {
+    const startMs = Date.now();
     const now = this.clock.now();
     const nowIso = new Date(now).toISOString();
+    const triggerKind = request.trigger ?? 'manual';
     const suppressWebhook = Boolean(request.suppressWebhook);
     const force = Boolean(request.force);
     const targetCourseId = this.resolveTargetCourseId(request.courseId);
@@ -465,6 +490,9 @@ export class CleSyncService {
 
     // 1. サーキットブレーカー: mfa_required / auth_failed 中は絶対にヘッドレスログインを行わない
     if (this.state.authState !== 'ok') {
+      this.logger?.warn(
+        `CLE 同期をスキップしました (trigger=${triggerKind}, authState=${this.state.authState})`,
+      );
       return {
         ok: false,
         executed: false,
@@ -492,6 +520,9 @@ export class CleSyncService {
         const cooldownWindow = lastCourse >= lastGlobal ? this.courseCooldownMs : this.courseCooldownMs;
         if (effectiveLast > 0 && now - effectiveLast < cooldownWindow) {
           const retryAfterSec = Math.max(1, Math.ceil((effectiveLast + cooldownWindow - now) / 1000));
+          this.logger?.info(
+            `CLE 同期はクールダウン中のためスキップしました (trigger=${triggerKind}, courseId=${targetCourseId}, retryAfterSec=${retryAfterSec})`,
+          );
           return {
             ok: false,
             executed: false,
@@ -512,6 +543,9 @@ export class CleSyncService {
         const lastGlobal = this.state.lastGlobalSyncAtMs ?? 0;
         if (lastGlobal > 0 && now - lastGlobal < this.globalCooldownMs) {
           const retryAfterSec = Math.max(1, Math.ceil((lastGlobal + this.globalCooldownMs - now) / 1000));
+          this.logger?.info(
+            `CLE 同期は全体クールダウン中のためスキップしました (trigger=${triggerKind}, retryAfterSec=${retryAfterSec})`,
+          );
           return {
             ok: false,
             executed: false,
@@ -530,6 +564,10 @@ export class CleSyncService {
         }
       }
     }
+
+    this.logger?.info(
+      `CLE 同期を開始します (trigger=${triggerKind}, targetCourseId=${targetCourseId ?? 'all'}, force=${force}, suppressWebhook=${suppressWebhook})`,
+    );
 
     // 3. 認証済みブラウザセッション確立
     const sessionRes = await this.sessionProvider.openAuthenticatedSession({
@@ -565,6 +603,7 @@ export class CleSyncService {
     let attachmentsSkipped = 0;
     let changesDetected = 0;
     let webhooksQueued = 0;
+    const detectedChanges: CleSyncCourseChanges[] = [];
 
     try {
       const api = new CleApiClient({
@@ -679,7 +718,7 @@ export class CleSyncService {
           if (t.columnId) courseTodoByColumnId.set(t.columnId, t);
         }
 
-        const courseChanges: CleWebhookChangeItem[] = [];
+        const courseChanges: CleSyncCourseChangeItem[] = [];
         const eventsToIngest: NormalizedMessageEvent[] = [];
 
         const candidateMsgIds = [
@@ -790,14 +829,24 @@ export class CleSyncService {
             } else if (
               prevAsmt.dueDate !== record.dueDate ||
               prevAsmt.title !== record.title ||
-              prevAsmt.modifiedAt !== record.modifiedAt
+              prevAsmt.modifiedAt !== record.modifiedAt ||
+              prevAsmt.submissionStatus !== record.submissionStatus
             ) {
               changeType = 'assignment_updated';
             }
 
             if (changeType) {
+              const changeOccurredAt =
+                changeType === 'assignment_submitted'
+                  ? (record.submittedAt ?? nowIso)
+                  : changeType === 'assignment_updated'
+                    ? nowIso
+                    : (item.modifiedAt ?? nowIso);
               courseChanges.push({
                 id: item.contentId,
+                contentId: item.contentId,
+                columnId: record.columnId,
+                modifiedAt: item.modifiedAt,
                 eventType: changeType,
                 title: record.title,
                 content: safeTruncate(
@@ -813,6 +862,9 @@ export class CleSyncService {
                 dueDate: record.dueDate,
                 submissionStatus: record.submissionStatus,
                 submittedAt: record.submittedAt,
+                previousSubmissionStatus: prevAsmt?.submissionStatus,
+                previousDueDate: prevAsmt?.dueDate ?? null,
+                previousTitle: prevAsmt?.title,
                 cleUrl: record.cleUrl,
                 ...(downloadedAtts.length > 0
                   ? {
@@ -823,12 +875,14 @@ export class CleSyncService {
                       })),
                     }
                   : {}),
-                occurredAt: item.modifiedAt ?? nowIso,
+                occurredAt: changeOccurredAt,
               });
             }
           } else if (item.isMaterial && isNewMessage) {
             courseChanges.push({
               id: item.contentId,
+              contentId: item.contentId,
+              modifiedAt: item.modifiedAt,
               eventType: 'material_added',
               title: item.title,
               content: safeTruncate(item.descriptionText || item.title, 1200),
@@ -948,12 +1002,19 @@ export class CleSyncService {
             (record.submissionStatus === 'submitted' || record.submissionStatus === 'graded')
           ) {
             changeType = 'assignment_submitted';
-          } else if (prevAsmt.dueDate !== record.dueDate || prevAsmt.title !== record.title) {
+          } else if (
+            prevAsmt.dueDate !== record.dueDate ||
+            prevAsmt.title !== record.title ||
+            prevAsmt.submissionStatus !== record.submissionStatus
+          ) {
             changeType = 'assignment_updated';
           }
           if (changeType) {
             courseChanges.push({
               id: colContentId,
+              contentId: colContentId,
+              columnId: record.columnId,
+              modifiedAt: record.modifiedAt,
               eventType: changeType,
               title: record.title,
               content: safeTruncate(
@@ -965,8 +1026,12 @@ export class CleSyncService {
               dueDate: record.dueDate,
               submissionStatus: record.submissionStatus,
               submittedAt: record.submittedAt,
+              previousSubmissionStatus: prevAsmt?.submissionStatus,
+              previousDueDate: prevAsmt?.dueDate ?? null,
+              previousTitle: prevAsmt?.title,
               cleUrl: record.cleUrl,
-              occurredAt: nowIso,
+              occurredAt:
+                changeType === 'assignment_submitted' ? (record.submittedAt ?? nowIso) : nowIso,
             });
           }
         }
@@ -998,13 +1063,26 @@ export class CleSyncService {
           this.store.upsertCleAssignment(record);
           assignmentsUpserted += 1;
 
+          let todoChangeType: CleWebhookChangeEventType | null = null;
           if (!prevAsmt) {
+            todoChangeType = 'assignment_added';
+          } else if (
+            prevAsmt.dueDate !== record.dueDate ||
+            prevAsmt.title !== record.title ||
+            prevAsmt.submissionStatus !== record.submissionStatus
+          ) {
+            todoChangeType = 'assignment_updated';
+          }
+          if (todoChangeType) {
             courseChanges.push({
               id: todoContentId,
-              eventType: 'assignment_added',
+              contentId: todoContentId,
+              columnId: record.columnId,
+              modifiedAt: record.modifiedAt,
+              eventType: todoChangeType,
               title: record.title,
               content: safeTruncate(
-                [record.dueDate ? `締切: ${record.dueDate}` : '', '提出状態: unsubmitted']
+                [record.dueDate ? `締切: ${record.dueDate}` : '', `提出状態: ${record.submissionStatus}`]
                   .filter(Boolean)
                   .join('\n'),
                 1200,
@@ -1012,6 +1090,9 @@ export class CleSyncService {
               dueDate: record.dueDate,
               submissionStatus: record.submissionStatus,
               submittedAt: null,
+              previousSubmissionStatus: prevAsmt?.submissionStatus,
+              previousDueDate: prevAsmt?.dueDate ?? null,
+              previousTitle: prevAsmt?.title,
               cleUrl: record.cleUrl,
               occurredAt: nowIso,
             });
@@ -1194,8 +1275,32 @@ export class CleSyncService {
 
         if (courseChanges.length > 0) {
           changesDetected += courseChanges.length;
+          detectedChanges.push({
+            course: {
+              courseId: courseRecord.courseId,
+              courseCode: courseRecord.courseCode,
+              courseName: courseRecord.courseName,
+              termId: courseRecord.termId,
+              termName: courseRecord.termName,
+              cleUrl: courseRecord.cleUrl,
+            },
+            suppressWebhook,
+            changes: courseChanges,
+          });
           if (!suppressWebhook) {
-            this.enqueueCourseWebhookChanges(courseRecord, courseChanges, now);
+            const webhookItems: CleWebhookChangeItem[] = courseChanges.map((ch) => ({
+              id: ch.id,
+              eventType: ch.eventType,
+              title: ch.title,
+              content: ch.content,
+              ...(ch.dueDate !== undefined ? { dueDate: ch.dueDate } : {}),
+              ...(ch.submissionStatus !== undefined ? { submissionStatus: ch.submissionStatus } : {}),
+              ...(ch.submittedAt !== undefined ? { submittedAt: ch.submittedAt } : {}),
+              ...(ch.cleUrl !== undefined ? { cleUrl: ch.cleUrl } : {}),
+              ...(ch.attachments ? { attachments: ch.attachments } : {}),
+              occurredAt: ch.occurredAt,
+            }));
+            this.enqueueCourseWebhookChanges(courseRecord, webhookItems, now);
             webhooksQueued += 1;
           }
         }
@@ -1227,6 +1332,10 @@ export class CleSyncService {
 
       this.persistState();
 
+      this.logger?.info(
+        `CLE 同期完了 (trigger=${triggerKind}, courses=${coursesSynced}, changes=${changesDetected}, assignments=${assignmentsUpserted}, messages=${messagesUpserted}, suppressWebhook=${suppressWebhook}, durationMs=${Math.max(0, Date.now() - startMs)})`,
+      );
+
       return {
         ok: true,
         executed: true,
@@ -1241,6 +1350,7 @@ export class CleSyncService {
         attachmentsSkipped,
         changesDetected,
         webhooksQueued,
+        detectedChanges,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1261,6 +1371,7 @@ export class CleSyncService {
         attachmentsSkipped,
         changesDetected,
         webhooksQueued,
+        detectedChanges,
         error: msg,
       };
     } finally {

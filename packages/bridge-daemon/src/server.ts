@@ -119,7 +119,11 @@ import {
   SqliteTelemetryRepository,
   UnifiedSqliteCommunicationRepository,
 } from '@orca-social-bridge/infra-sqlite';
-import { CleV2Adapter } from './adapters/cle-adapter.js';
+import {
+  CleV2Adapter,
+  computeMaxEnvelopeTimestampIso,
+  type CleEnvelopesIngestSummary,
+} from './adapters/cle-adapter.js';
 import { DiscordV2Adapter } from './adapters/discord-adapter.js';
 import { ExtensionHeartbeatTracker } from './adapters/extension-heartbeat.js';
 import { GmailV2Adapter } from './adapters/gmail-adapter.js';
@@ -815,13 +819,36 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       maxBodyChars: gmailPollerConfig?.bodyMaxChars,
       fetch: deps.gmailV2Fetch ?? deps.gmailFetch,
       nowMs: v2NowMs,
+      logger,
     });
 
   let v2IngestUseCaseRef: IngestEnvelopeUseCase | null = null;
-  const ingestCleEnvelopes = async (envelopes: CanonicalEnvelope[], nextLastSeenIso: string) => {
-    if (!v2IngestUseCaseRef || envelopes.length === 0) return;
+  const ingestCleEnvelopes = async (
+    envelopes: CanonicalEnvelope[],
+    nextLastSeenIso: string,
+  ): Promise<CleEnvelopesIngestSummary> => {
+    if (!v2IngestUseCaseRef || envelopes.length === 0) {
+      return { ingestedCount: 0, duplicateCount: 0 };
+    }
+    let ingestedCount = 0;
+    let duplicateCount = 0;
+    let failedCount = 0;
     for (const env of envelopes) {
-      await v2IngestUseCaseRef.execute(env);
+      try {
+        const outcome = await v2IngestUseCaseRef.execute(env);
+        if (outcome.status === 'duplicate') {
+          duplicateCount += 1;
+        } else {
+          ingestedCount += 1;
+        }
+      } catch (err) {
+        failedCount += 1;
+        logger.warn(
+          `CLE v2 封筒の取り込みに失敗しました (itemKey=${env.itemKey}, conv=${env.conversationKey}): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
     }
     const existingCursor = v2CursorRepo.getCursor('cle');
     const nowIso = new Date(v2NowMs()).toISOString();
@@ -829,15 +856,16 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       source: 'cle',
       cursor: {
         ...(existingCursor?.cursor ?? {}),
-        lastSeenIso: nextLastSeenIso,
+        ...(failedCount === 0 ? { lastSeenIso: nextLastSeenIso } : {}),
         lastSyncIso: nowIso,
       },
       lastPolledAt: existingCursor?.lastPolledAt ?? nowIso,
-      lastSuccessAt: nowIso,
-      lastError: null,
-      consecutiveFailures: 0,
+      lastSuccessAt: failedCount === 0 ? nowIso : (existingCursor?.lastSuccessAt ?? null),
+      lastError: failedCount > 0 ? `Failed to ingest ${failedCount} CLE envelope(s)` : null,
+      consecutiveFailures: failedCount > 0 ? (existingCursor?.consecutiveFailures ?? 0) + 1 : 0,
       updatedAt: nowIso,
     });
+    return { ingestedCount, duplicateCount };
   };
 
   const v2CleAdapterImpl =
@@ -846,13 +874,17 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       cleSync,
       store,
       eventBus: v2EventBus,
+      telemetryRepo: v2TelemetryRepo,
+      cursorRepo: v2CursorRepo,
+      idGenerator: v2IdGen,
+      logger,
       nowMs: v2NowMs,
       getLastSeenIso: () => {
         const cur = v2CursorRepo.getCursor('cle');
         return typeof cur?.cursor?.lastSeenIso === 'string' ? cur.cursor.lastSeenIso : null;
       },
       onEnvelopesCollected: async ({ envelopes, nextLastSeenIso }) => {
-        await ingestCleEnvelopes(envelopes, nextLastSeenIso);
+        return ingestCleEnvelopes(envelopes, nextLastSeenIso);
       },
     });
 
@@ -979,7 +1011,6 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     v2McpDataProvider.syncCleNow = async (opts) => {
       const res = await cleSync.sync({ ...opts, trigger: 'mcp' });
       if (
-        res.ok &&
         res.executed &&
         !opts?.suppressWebhook &&
         res.changesDetected > 0 &&
@@ -988,9 +1019,14 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       ) {
         const cur = v2CursorRepo.getCursor('cle');
         const lastSeenIso = typeof cur?.cursor?.lastSeenIso === 'string' ? cur.cursor.lastSeenIso : undefined;
-        const envs = v2CleAdapterImpl.collectEnvelopesSince(lastSeenIso ? { lastSeenIso } : {}, v2NowMs());
+        const envs = v2CleAdapterImpl.buildEnvelopesFromSyncResults([res], v2NowMs());
         if (envs.length > 0) {
-          await ingestCleEnvelopes(envs, envs.at(-1)!.timestamps.occurredAt);
+          const nextIso = computeMaxEnvelopeTimestampIso(
+            envs,
+            lastSeenIso,
+            new Date(v2NowMs()).toISOString(),
+          );
+          await ingestCleEnvelopes(envs, nextIso);
         }
       }
       return { ...res };
@@ -2265,8 +2301,125 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     return ingestRawEvents([rawBody]);
   }
 
+  function getV2PollerLiveStats(
+    source: 'google_chat' | 'gmail' | 'cle',
+    pendingCountsBySource: Record<string, number>,
+  ) {
+    const runtime = v2PollingScheduler.getSnapshotSync(source)[0] ?? null;
+    const adapterHealthRaw = v2ManifestRegistry.getAdapter(source)?.getHealth();
+    const adapterHealth =
+      adapterHealthRaw && !(adapterHealthRaw instanceof Promise) ? adapterHealthRaw : null;
+    const cursor = v2CursorRepo.getCursor(source);
+    const metrics = v2TelemetryRepo.queryMetrics({ pipeline: source });
+    let pollSuccessCount = 0;
+    let pollErrorCount = 0;
+    let deliveredCount = 0;
+    for (const m of metrics) {
+      if (m.metric === 'poll_success') pollSuccessCount += m.count;
+      else if (m.metric === 'poll_error') pollErrorCount += m.count;
+      else if (m.metric === 'delivered') deliveredCount += m.count;
+    }
+    const pendingCount = pendingCountsBySource[source] ?? 0;
+    return {
+      enabled: runtime?.enabled ?? false,
+      running: runtime?.running ?? false,
+      intervalMs: runtime?.intervalMs ?? 180_000,
+      lastPollAt: cursor?.lastPolledAt ?? runtime?.lastPolledAt ?? adapterHealth?.lastPollAt ?? null,
+      lastSuccessAt: cursor?.lastSuccessAt ?? null,
+      nextPollAt: runtime?.nextPollAt ?? null,
+      pollCycles: pollSuccessCount + pollErrorCount,
+      pollSuccessCount,
+      errors: pollErrorCount,
+      consecutiveFailures: cursor?.consecutiveFailures ?? runtime?.consecutiveFailures ?? 0,
+      lastError: cursor?.lastError ?? runtime?.lastError ?? adapterHealth?.lastError ?? null,
+      dispatchedBatches: deliveredCount,
+      pendingCount,
+      authStatus: runtime?.authStatus ?? 'unknown',
+      healthDetail: adapterHealth?.detail ?? runtime?.healthDetail ?? null,
+      cursor: cursor?.cursor ?? null,
+    };
+  }
+
   function getStats(): Record<string, unknown> {
     const historyStats = store.getStats();
+    const pendingCountsBySource = v2OutboxRepo.countBatchesByStatusGroupedBySource('pending');
+    const v2GoogleChatStats = getV2PollerLiveStats('google_chat', pendingCountsBySource);
+    const v2GmailStats = getV2PollerLiveStats('gmail', pendingCountsBySource);
+    const v2CleStats = getV2PollerLiveStats('cle', pendingCountsBySource);
+    const googleChatV2Active = isV2SourceActive('google_chat');
+    const gmailV2Active = isV2SourceActive('gmail');
+    const cleV2Active = isV2SourceActive('cle');
+
+    const baseGoogleChatPoller = googleChatPoller
+      ? googleChatPoller.getStats()
+      : {
+          enabled: false,
+          intervalMs: gcPollerConfig?.intervalMs ?? 180_000,
+          debounceMs: gcPollerConfig?.debounceMs ?? 1_800_000,
+          maxWaitMs: gcPollerConfig?.maxWaitMs ?? 5_400_000,
+          deliverHandled: gcPollerConfig?.deliverHandled ?? true,
+          windowMs: gcPollerConfig?.windowMs ?? 7_200_000,
+          pollCycles: 0,
+          activeSpacesScanned: 0,
+          dispatchedBatches: 0,
+          dispatchedUnreplied: 0,
+          dispatchedHandled: 0,
+          flushedByMaxWait: 0,
+          handledByOwnerReply: 0,
+          handledByOwnerReaction: 0,
+          skippedByOwnerReply: 0,
+          skippedByOwnerReaction: 0,
+          errors: 0,
+          lastPollAt: null,
+        };
+
+    const baseGmailPoller = gmailPoller
+      ? gmailPoller.getStats()
+      : {
+          enabled: false,
+          authenticated: gmailPollerConfig ? existsSync(gmailPollerConfig.oauthTokenFile) : false,
+          lastPollAt: null,
+          pendingCount: 0,
+          intervalMs: gmailPollerConfig?.intervalMs ?? 180_000,
+          delayMinutes: gmailPollerConfig?.delayMinutes ?? 30,
+          maxWaitMinutes: Math.round((gmailPollerConfig?.maxWaitMs ?? 5_400_000) / 60_000),
+          deliverHandled: gmailPollerConfig?.deliverHandled ?? true,
+          pollCycles: 0,
+          messagesEvaluated: 0,
+          dispatchedBatches: 0,
+          dispatchedUnreplied: 0,
+          dispatchedHandled: 0,
+          flushedByMaxWait: 0,
+          handledByOwnerReply: 0,
+          handledByArchive: 0,
+          skippedByNoiseFilter: 0,
+          skippedByOwnerReply: 0,
+          skippedByArchive: 0,
+          skippedByRead: 0,
+          errors: 0,
+          historyId: null,
+        };
+
+    const baseCleStatus = cleSync
+      ? cleSync.getStatus()
+      : (() => {
+          const cleDb = store.getCleStats();
+          return {
+            enabled: false,
+            authState: 'ok',
+            lastSyncAt: null,
+            lastDailySyncAt: null,
+            dailySyncTimeJst: cleConfig?.dailySyncTimeJst ?? '03:45',
+            coursesCount: cleDb.coursesCount,
+            activeCoursesCount: cleDb.activeCoursesCount,
+            assignmentsCount: cleDb.assignmentsCount,
+            unsubmittedAssignmentsCount: cleDb.unsubmittedAssignmentsCount,
+            globalCooldownRemainingSec: 0,
+            syncing: false,
+            queuedWebhookCourses: 0,
+          };
+        })();
+
     return {
       uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
       ingest: { ...ingestStats },
@@ -2317,73 +2470,109 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             pingEnqueuedMessages: 0,
             pingErrors: 0,
           },
-      googleChatPoller: googleChatPoller
-        ? googleChatPoller.getStats()
-        : {
-            enabled: false,
-            intervalMs: gcPollerConfig?.intervalMs ?? 180_000,
-            debounceMs: gcPollerConfig?.debounceMs ?? 1_800_000,
-            maxWaitMs: gcPollerConfig?.maxWaitMs ?? 5_400_000,
-            deliverHandled: gcPollerConfig?.deliverHandled ?? true,
-            windowMs: gcPollerConfig?.windowMs ?? 7_200_000,
-            pollCycles: 0,
-            activeSpacesScanned: 0,
-            dispatchedBatches: 0,
-            dispatchedUnreplied: 0,
-            dispatchedHandled: 0,
-            flushedByMaxWait: 0,
-            handledByOwnerReply: 0,
-            handledByOwnerReaction: 0,
-            skippedByOwnerReply: 0,
-            skippedByOwnerReaction: 0,
-            errors: 0,
-            lastPollAt: null,
-          },
-      gmailPoller: gmailPoller
-        ? gmailPoller.getStats()
-        : {
-            enabled: false,
-            authenticated: gmailPollerConfig ? existsSync(gmailPollerConfig.oauthTokenFile) : false,
-            lastPollAt: null,
-            pendingCount: 0,
-            intervalMs: gmailPollerConfig?.intervalMs ?? 180_000,
-            delayMinutes: gmailPollerConfig?.delayMinutes ?? 30,
-            maxWaitMinutes: Math.round((gmailPollerConfig?.maxWaitMs ?? 5_400_000) / 60_000),
-            deliverHandled: gmailPollerConfig?.deliverHandled ?? true,
-            pollCycles: 0,
-            messagesEvaluated: 0,
-            dispatchedBatches: 0,
-            dispatchedUnreplied: 0,
-            dispatchedHandled: 0,
-            flushedByMaxWait: 0,
-            handledByOwnerReply: 0,
-            handledByArchive: 0,
-            skippedByNoiseFilter: 0,
-            skippedByOwnerReply: 0,
-            skippedByArchive: 0,
-            skippedByRead: 0,
-            errors: 0,
-            historyId: null,
-          },
-      cle: cleSync
-        ? cleSync.getStatus()
-        : (() => {
-            const cleDb = store.getCleStats();
-            return {
-              enabled: false,
-              authState: 'ok',
-              lastSyncAt: null,
-              lastDailySyncAt: null,
-              dailySyncTimeJst: cleConfig?.dailySyncTimeJst ?? '03:45',
-              coursesCount: cleDb.coursesCount,
-              activeCoursesCount: cleDb.activeCoursesCount,
-              assignmentsCount: cleDb.assignmentsCount,
-              unsubmittedAssignmentsCount: cleDb.unsubmittedAssignmentsCount,
-              globalCooldownRemainingSec: 0,
-              syncing: false,
-              queuedWebhookCourses: 0,
-            };
-          })(),
+      googleChatPoller: googleChatV2Active
+        ? {
+            ...baseGoogleChatPoller,
+            mode: 'v2',
+            enabled: v2GoogleChatStats.enabled,
+            intervalMs: v2GoogleChatStats.intervalMs,
+            pollCycles: v2GoogleChatStats.pollCycles,
+            dispatchedBatches: v2GoogleChatStats.dispatchedBatches,
+            pendingCount: v2GoogleChatStats.pendingCount,
+            errors: v2GoogleChatStats.errors,
+            lastPollAt: v2GoogleChatStats.lastPollAt,
+            lastSuccessAt: v2GoogleChatStats.lastSuccessAt,
+            nextPollAt: v2GoogleChatStats.nextPollAt,
+            lastError: v2GoogleChatStats.lastError,
+          }
+        : baseGoogleChatPoller,
+      gmailPoller: gmailV2Active
+        ? {
+            ...baseGmailPoller,
+            mode: 'v2',
+            enabled: v2GmailStats.enabled,
+            authenticated: Boolean(
+              v2GmailOAuth && (gmailPollerConfig ? existsSync(gmailPollerConfig.oauthTokenFile) : true),
+            ),
+            lastPollAt: v2GmailStats.lastPollAt,
+            lastSuccessAt: v2GmailStats.lastSuccessAt,
+            nextPollAt: v2GmailStats.nextPollAt,
+            pendingCount: v2GmailStats.pendingCount,
+            intervalMs: v2GmailStats.intervalMs,
+            pollCycles: v2GmailStats.pollCycles,
+            dispatchedBatches: v2GmailStats.dispatchedBatches,
+            errors: v2GmailStats.errors,
+            lastError: v2GmailStats.lastError,
+            historyId:
+              typeof v2GmailStats.cursor?.historyId === 'string'
+                ? v2GmailStats.cursor.historyId
+                : baseGmailPoller.historyId,
+          }
+        : baseGmailPoller,
+      cle: cleV2Active
+        ? {
+            ...baseCleStatus,
+            mode: 'v2',
+            v2Poller: {
+              enabled: v2CleStats.enabled,
+              lastPollAt: v2CleStats.lastPollAt,
+              lastSuccessAt: v2CleStats.lastSuccessAt,
+              nextPollAt: v2CleStats.nextPollAt,
+              pollCycles: v2CleStats.pollCycles,
+              dispatchedBatches: v2CleStats.dispatchedBatches,
+              pendingCount: v2CleStats.pendingCount,
+              errors: v2CleStats.errors,
+              lastError: v2CleStats.lastError,
+              syncRequestedCount:
+                typeof v2CleStats.healthDetail?.syncRequestedCount === 'number'
+                  ? v2CleStats.healthDetail.syncRequestedCount
+                  : 0,
+            },
+          }
+        : baseCleStatus,
+      v2Pollers: {
+        google_chat: {
+          active: googleChatV2Active,
+          enabled: v2GoogleChatStats.enabled,
+          lastPollAt: v2GoogleChatStats.lastPollAt,
+          lastSuccessAt: v2GoogleChatStats.lastSuccessAt,
+          nextPollAt: v2GoogleChatStats.nextPollAt,
+          pollCycles: v2GoogleChatStats.pollCycles,
+          dispatchedBatches: v2GoogleChatStats.dispatchedBatches,
+          pendingCount: v2GoogleChatStats.pendingCount,
+          errors: v2GoogleChatStats.errors,
+        },
+        gmail: {
+          active: gmailV2Active,
+          enabled: v2GmailStats.enabled,
+          lastPollAt: v2GmailStats.lastPollAt,
+          lastSuccessAt: v2GmailStats.lastSuccessAt,
+          nextPollAt: v2GmailStats.nextPollAt,
+          pollCycles: v2GmailStats.pollCycles,
+          dispatchedBatches: v2GmailStats.dispatchedBatches,
+          pendingCount: v2GmailStats.pendingCount,
+          errors: v2GmailStats.errors,
+          historyId:
+            typeof v2GmailStats.cursor?.historyId === 'string'
+              ? v2GmailStats.cursor.historyId
+              : null,
+        },
+        cle: {
+          active: cleV2Active,
+          enabled: v2CleStats.enabled,
+          lastPollAt: v2CleStats.lastPollAt,
+          lastSuccessAt: v2CleStats.lastSuccessAt,
+          nextPollAt: v2CleStats.nextPollAt,
+          pollCycles: v2CleStats.pollCycles,
+          dispatchedBatches: v2CleStats.dispatchedBatches,
+          pendingCount: v2CleStats.pendingCount,
+          errors: v2CleStats.errors,
+          syncRequestedCount:
+            typeof v2CleStats.healthDetail?.syncRequestedCount === 'number'
+              ? v2CleStats.healthDetail.syncRequestedCount
+              : 0,
+        },
+      },
     };
   }
 
@@ -3023,7 +3212,6 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             trigger: 'manual',
           });
           if (
-            result.ok &&
             result.executed &&
             !suppressWebhook &&
             result.changesDetected > 0 &&
@@ -3032,9 +3220,14 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
           ) {
             const cur = v2CursorRepo.getCursor('cle');
             const lastSeenIso = typeof cur?.cursor?.lastSeenIso === 'string' ? cur.cursor.lastSeenIso : undefined;
-            const envs = v2CleAdapterImpl.collectEnvelopesSince(lastSeenIso ? { lastSeenIso } : {}, v2NowMs());
+            const envs = v2CleAdapterImpl.buildEnvelopesFromSyncResults([result], v2NowMs());
             if (envs.length > 0) {
-              await ingestCleEnvelopes(envs, envs.at(-1)!.timestamps.occurredAt);
+              const nextIso = computeMaxEnvelopeTimestampIso(
+                envs,
+                lastSeenIso,
+                new Date(v2NowMs()).toISOString(),
+              );
+              await ingestCleEnvelopes(envs, nextIso);
             }
           }
           if (result.rateLimited) {
@@ -3290,6 +3483,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         }
         if (v2CleAdapterImpl instanceof CleV2Adapter) {
           v2CleAdapterImpl.stopEventSubscriptions();
+          await v2CleAdapterImpl.whenIdle();
         }
         await v2PollingScheduler.stop();
         v2SseHub.stop();
@@ -3323,6 +3517,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       v2AuthLifecycle.flushAuthState();
       if (v2CleAdapterImpl instanceof CleV2Adapter) {
         v2CleAdapterImpl.stopEventSubscriptions();
+        await v2CleAdapterImpl.whenIdle();
       }
       await v2PollingScheduler.stop();
       v2SseHub.stop();

@@ -224,6 +224,22 @@ export class SqliteOutboxRepository implements OutboxRepositoryPort {
     return rows.map(mapOutboxRow);
   }
 
+  countBatchesByStatusGroupedBySource(status: OutboxBatchStatus): Record<string, number> {
+    const rows = this.db
+      .prepare(
+        `SELECT source, COUNT(*) AS cnt
+         FROM v2_outbox_batches
+         WHERE status = ?
+         GROUP BY source`,
+      )
+      .all(status) as Array<{ source: string; cnt: number }>;
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      counts[row.source] = Number(row.cnt);
+    }
+    return counts;
+  }
+
   saveBatch(batch: OutboxBatchRecord): void {
     this.db
       .prepare(

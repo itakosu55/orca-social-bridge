@@ -1,18 +1,32 @@
-import type { CleAuthState, SqliteHistoryStore } from '@orca-social-bridge/core';
+import { createHash } from 'node:crypto';
+import type { CleAuthState, SafeLogger, SqliteHistoryStore } from '@orca-social-bridge/core';
 import {
   parseCanonicalEnvelope,
   type AttentionSignal,
   type CanonicalEnvelope,
   type ContainerRef,
+  type EnvelopeScope,
   type SourceManifest,
 } from '@orca-social-bridge/domain';
-import type {
-  DomainEventBusPort,
-  PollableSourceAdapterPort,
-  PollResult,
-  SourceHealthSnapshot,
+import {
+  sanitizeErrorMessage,
+  toBucketHour,
+  type DomainEventBusPort,
+  type IdGeneratorPort,
+  type PollableSourceAdapterPort,
+  type PollerCursorRepositoryPort,
+  type PollResult,
+  type SourceHealthSnapshot,
+  type TelemetryRepositoryPort,
 } from '@orca-social-bridge/application';
-import type { CleStatusSummary, CleSyncRequest, CleSyncResult, CleSyncService } from '../cle-sync.js';
+import type {
+  CleStatusSummary,
+  CleSyncCourseChangeItem,
+  CleSyncCourseChanges,
+  CleSyncRequest,
+  CleSyncResult,
+  CleSyncService,
+} from '../cle-sync.js';
 
 export const CLE_SOURCE_MANIFEST: SourceManifest = {
   source: 'cle',
@@ -23,27 +37,42 @@ export const CLE_SOURCE_MANIFEST: SourceManifest = {
   containerKinds: ['term', 'course'],
   traitDefinitions: [
     { key: 'contentKind', label: 'Content Kind', valueType: 'string' },
+    { key: 'changeType', label: 'Change Type', valueType: 'string' },
     { key: 'dueDate', label: 'Due Date', valueType: 'string' },
     { key: 'submissionStatus', label: 'Submission Status', valueType: 'string' },
+    { key: 'previousSubmissionStatus', label: 'Previous Submission Status', valueType: 'string' },
   ],
   defaultRetentionPolicy: { mode: 'full' },
 };
 
 export const CLE_MFA_WINDOW_DAYS = 30;
 
+export interface CleCollectedEnvelopesInfo {
+  trigger: string;
+  envelopes: CanonicalEnvelope[];
+  nextLastSeenIso: string;
+}
+
+export interface CleEnvelopesIngestSummary {
+  ingestedCount: number;
+  duplicateCount: number;
+}
+
 export interface CleV2AdapterOptions {
   cleSync?: CleSyncService | null;
   store?: SqliteHistoryStore;
   eventBus?: DomainEventBusPort;
+  telemetryRepo?: TelemetryRepositoryPort;
+  cursorRepo?: PollerCursorRepositoryPort;
+  idGenerator?: IdGeneratorPort;
+  logger?: SafeLogger;
   nowMs?: () => number;
   getStatusOverride?: () => Partial<CleStatusSummary>;
   onSyncTrigger?: (req: CleSyncRequest) => Promise<CleSyncResult>;
   getLastSeenIso?: () => string | null;
-  onEnvelopesCollected?: (info: {
-    trigger: string;
-    envelopes: CanonicalEnvelope[];
-    nextLastSeenIso: string;
-  }) => Promise<void> | void;
+  onEnvelopesCollected?: (
+    info: CleCollectedEnvelopesInfo,
+  ) => Promise<CleEnvelopesIngestSummary | void> | CleEnvelopesIngestSummary | void;
 }
 
 /**
@@ -73,15 +102,245 @@ export function computeMfaRemainingDaysEstimate(
 }
 
 /**
+ * Builds a deterministic, state-transition-aware itemKey for a CLE change event so
+ * duplicate polls are idempotent while genuine state transitions are never dropped.
+ */
+export function buildCleChangeItemKey(
+  courseId: string,
+  change: Pick<
+    CleSyncCourseChangeItem,
+    | 'id'
+    | 'eventType'
+    | 'title'
+    | 'dueDate'
+    | 'submissionStatus'
+    | 'submittedAt'
+    | 'modifiedAt'
+    | 'occurredAt'
+    | 'previousSubmissionStatus'
+    | 'previousDueDate'
+    | 'previousTitle'
+  >,
+): string {
+  const prefix = `cle:change:${courseId}:${change.eventType}:${change.id}`;
+  if (change.eventType === 'assignment_submitted') {
+    const status = change.submissionStatus ?? 'submitted';
+    const stamp = change.submittedAt ?? change.occurredAt;
+    return `${prefix}:${status}:${stamp}`;
+  }
+  if (change.eventType === 'assignment_updated') {
+    const fingerprint = createHash('sha256')
+      .update(
+        JSON.stringify({
+          title: change.title,
+          dueDate: change.dueDate ?? null,
+          submissionStatus: change.submissionStatus ?? null,
+          modifiedAt: change.modifiedAt ?? null,
+          previousTitle: change.previousTitle ?? null,
+          previousDueDate: change.previousDueDate ?? null,
+          previousSubmissionStatus: change.previousSubmissionStatus ?? null,
+          occurredAt: change.occurredAt,
+        }),
+      )
+      .digest('hex')
+      .slice(0, 12);
+    return `${prefix}:${fingerprint}`;
+  }
+  return prefix;
+}
+
+/**
+ * Computes the maximum ISO timestamp across envelopes without assuming chronological ordering,
+ * never regressing below `floorIso`.
+ */
+export function computeMaxEnvelopeTimestampIso(
+  envelopes: readonly CanonicalEnvelope[],
+  floorIso: string | null | undefined,
+  fallbackIso: string,
+  options: { timestampField?: 'occurredAt' | 'capturedAt' } = {},
+): string {
+  const field = options.timestampField ?? 'occurredAt';
+  let maxIso: string | null = floorIso ?? null;
+  let maxMs = floorIso ? Date.parse(floorIso) : Number.NEGATIVE_INFINITY;
+  if (!Number.isFinite(maxMs)) {
+    maxMs = Number.NEGATIVE_INFINITY;
+  }
+
+  for (const env of envelopes) {
+    const ts = field === 'capturedAt' ? env.timestamps.capturedAt : env.timestamps.occurredAt;
+    if (!ts) continue;
+    const ms = Date.parse(ts);
+    if (Number.isFinite(ms)) {
+      if (ms > maxMs) {
+        maxMs = ms;
+        maxIso = ts;
+      }
+    } else if (!maxIso || ts > maxIso) {
+      maxIso = ts;
+    }
+  }
+
+  return maxIso ?? fallbackIso;
+}
+
+function buildCourseContainers(course: {
+  courseId: string;
+  courseName?: string | null;
+  termId?: string | null;
+  termName?: string | null;
+}): ContainerRef[] {
+  const containers: ContainerRef[] = [];
+  if (course.termId) {
+    containers.push({
+      kind: 'term',
+      id: course.termId,
+      ...(course.termName ? { name: course.termName } : {}),
+    });
+  }
+  containers.push({
+    kind: 'course',
+    id: course.courseId,
+    ...(course.courseName ? { name: course.courseName } : {}),
+  });
+  return containers;
+}
+
+function resolveChangeEnvelopeKind(eventType: CleSyncCourseChangeItem['eventType']): {
+  scope: EnvelopeScope;
+  contentKind: 'assignment' | 'announcement' | 'material' | 'message';
+  signals: AttentionSignal[];
+  baseTag: string;
+} {
+  switch (eventType) {
+    case 'assignment_added':
+    case 'assignment_updated':
+    case 'assignment_submitted':
+      return {
+        scope: 'assignment',
+        contentKind: 'assignment',
+        signals: ['deadline_updated'],
+        baseTag: 'assignment',
+      };
+    case 'announcement_added':
+      return {
+        scope: 'room',
+        contentKind: 'announcement',
+        signals: ['activity_only'],
+        baseTag: 'announcement',
+      };
+    case 'material_added':
+      return {
+        scope: 'room',
+        contentKind: 'material',
+        signals: ['activity_only'],
+        baseTag: 'material',
+      };
+    case 'message_added':
+      return {
+        scope: 'room',
+        contentKind: 'message',
+        signals: ['activity_only'],
+        baseTag: 'message',
+      };
+  }
+}
+
+function buildCleChangeEnvelope(
+  group: CleSyncCourseChanges,
+  change: CleSyncCourseChangeItem,
+  capturedAtIso: string,
+): CanonicalEnvelope {
+  const { course } = group;
+  const itemKey = buildCleChangeItemKey(course.courseId, change);
+  const { scope, contentKind, signals, baseTag } = resolveChangeEnvelopeKind(change.eventType);
+  const courseLabel = course.courseCode ? `${course.courseCode} ${course.courseName}` : course.courseName;
+
+  const lines: string[] = [`[${change.eventType}] ${change.title}`, `科目: ${courseLabel}`];
+  if (
+    change.previousSubmissionStatus &&
+    change.submissionStatus &&
+    change.previousSubmissionStatus !== change.submissionStatus
+  ) {
+    lines.push(`状態変化: ${change.previousSubmissionStatus} -> ${change.submissionStatus}`);
+  }
+  if (change.previousDueDate !== undefined && change.previousDueDate !== change.dueDate) {
+    lines.push(`締切変更: ${change.previousDueDate ?? 'なし'} -> ${change.dueDate ?? 'なし'}`);
+  }
+  if (change.previousTitle && change.previousTitle !== change.title) {
+    lines.push(`旧タイトル: ${change.previousTitle}`);
+  }
+  if (change.submittedAt) {
+    lines.push(`提出日時: ${change.submittedAt}`);
+  }
+  if (change.content) {
+    lines.push(change.content);
+  }
+  const text = lines.join('\n');
+
+  const tags = [baseTag, change.eventType];
+  if (change.submissionStatus && !tags.includes(change.submissionStatus)) {
+    tags.push(change.submissionStatus);
+  }
+
+  const attachments = (change.attachments ?? []).map((att, idx) => ({
+    id: `${itemKey}:att:${idx}`,
+    filename: att.filename,
+    ...(att.mimeType ? { contentType: att.mimeType } : {}),
+    ...(att.localPath ? { localPath: att.localPath } : {}),
+    downloadStatus: (att.localPath ? 'downloaded' : 'skipped') as 'downloaded' | 'skipped',
+  }));
+
+  const jumpUrl = change.cleUrl ?? course.cleUrl ?? undefined;
+
+  return parseCanonicalEnvelope({
+    source: 'cle',
+    itemKey,
+    conversationKey: `cle:course:${course.courseId}`,
+    scope,
+    containers: buildCourseContainers(course),
+    sender: {
+      id: 'cle-system',
+      displayName: course.courseName || 'CLE',
+      kind: 'system',
+    },
+    tags,
+    signals,
+    content: {
+      rawText: text,
+      normalizedText: text,
+      attachments,
+    },
+    traits: {
+      contentKind,
+      changeType: change.eventType,
+      ...(course.courseCode ? { courseCode: course.courseCode } : {}),
+      ...(change.dueDate ? { dueDate: change.dueDate } : {}),
+      ...(change.submissionStatus ? { submissionStatus: change.submissionStatus } : {}),
+      ...(change.previousSubmissionStatus
+        ? { previousSubmissionStatus: change.previousSubmissionStatus }
+        : {}),
+      ...(change.submittedAt ? { submittedAt: change.submittedAt } : {}),
+    },
+    timestamps: {
+      occurredAt: change.occurredAt || capturedAtIso,
+      capturedAt: capturedAtIso,
+    },
+    ...(jumpUrl ? { jumpUrl } : {}),
+  });
+}
+
+/**
  * PollableSourceAdapterPort + DomainEventBus subscriber for LMS / CLE.
  * Subscribes to `source.sync_requested` events targeting `'cle'` (e.g., emitted by Gmail adapter)
- * to run rate-limited CLE syncs without direct adapter-to-adapter coupling.
+ * asynchronously without blocking the Gmail poller, emitting change-scoped envelopes and v2 telemetry.
  */
 export class CleV2Adapter implements PollableSourceAdapterPort {
   readonly manifest: SourceManifest = CLE_SOURCE_MANIFEST;
 
   private readonly nowMsFn: () => number;
   private unsubscribeBus: (() => void) | null = null;
+  private triggerChain: Promise<void> = Promise.resolve();
+  private activeTriggerCount = 0;
   private lastEventAt: string | null = null;
   private lastPollAt: string | null = null;
   private lastError: string | null = null;
@@ -92,9 +351,44 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
     this.nowMsFn = options.nowMs ?? (() => Date.now());
   }
 
+  /**
+   * Builds CanonicalEnvelopes directly from CleSyncService detectedChanges, skipping
+   * courses whose sync ran with `suppressWebhook: true` (e.g., daily full sync).
+   */
+  buildEnvelopesFromSyncResults(
+    results: readonly CleSyncResult[],
+    nowMs = this.nowMsFn(),
+  ): CanonicalEnvelope[] {
+    const capturedAtIso = new Date(nowMs).toISOString();
+    const envelopes: CanonicalEnvelope[] = [];
+    for (const res of results) {
+      if (!res.executed) continue;
+      for (const group of res.detectedChanges ?? []) {
+        if (group.suppressWebhook) continue;
+        for (const change of group.changes) {
+          try {
+            envelopes.push(buildCleChangeEnvelope(group, change, capturedAtIso));
+          } catch (err) {
+            this.options.logger?.warn(
+              `CLE 変更イベントの封筒変換に失敗しました (courseId=${group.course.courseId}, changeId=${change.id}): ${sanitizeErrorMessage(err)}`,
+            );
+          }
+        }
+      }
+    }
+    if (envelopes.length > 0) {
+      this.lastEventAt = computeMaxEnvelopeTimestampIso(
+        envelopes,
+        this.lastEventAt,
+        capturedAtIso,
+      );
+    }
+    return envelopes;
+  }
+
   startEventSubscriptions(): void {
     if (!this.options.eventBus || this.unsubscribeBus) return;
-    this.unsubscribeBus = this.options.eventBus.subscribe(async (event) => {
+    this.unsubscribeBus = this.options.eventBus.subscribe((event) => {
       if (event.type !== 'source.sync_requested' || event.targetSource !== 'cle') {
         return;
       }
@@ -106,33 +400,7 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
       const messageId = typeof event.payload?.messageId === 'string' ? event.payload.messageId : undefined;
       const subject = typeof event.payload?.subject === 'string' ? event.payload.subject : undefined;
 
-      if (this.options.cleSync) {
-        const results = await this.options.cleSync.triggerFromGmail({ courseCodes, messageId, subject });
-        const hasChanges = results.some((r) => r.ok && r.executed && r.changesDetected > 0);
-        if (hasChanges && this.options.onEnvelopesCollected) {
-          const nowMs = this.nowMsFn();
-          const lastSeenIso = this.options.getLastSeenIso?.() ?? undefined;
-          const envelopes = this.collectRecentEnvelopesFromStore(
-            lastSeenIso ? { lastSeenIso } : {},
-            nowMs,
-          );
-          if (envelopes.length > 0) {
-            const nextLastSeenIso = envelopes.at(-1)?.timestamps.occurredAt ?? new Date(nowMs).toISOString();
-            await this.options.onEnvelopesCollected({
-              trigger: 'gmail',
-              envelopes,
-              nextLastSeenIso,
-            });
-          }
-        }
-      } else if (this.options.onSyncTrigger) {
-        await this.options.onSyncTrigger({
-          courseId: courseCodes[0],
-          force: false,
-          suppressWebhook: false,
-          trigger: 'gmail',
-        });
-      }
+      this.enqueueTriggeredSync({ courseCodes, messageId, subject });
     });
   }
 
@@ -143,24 +411,285 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
     }
   }
 
+  async whenIdle(): Promise<void> {
+    await this.triggerChain.catch(() => undefined);
+  }
+
+  private enqueueTriggeredSync(params: {
+    courseCodes: string[];
+    messageId?: string;
+    subject?: string;
+  }): void {
+    const wasIdle = this.activeTriggerCount === 0;
+    this.activeTriggerCount += 1;
+    if (wasIdle) {
+      // Start synchronously up to the first await so tests/callers observe immediate initiation,
+      // while returning control to eventBus.publish() without waiting for Playwright sync completion.
+      const runPromise = this.executeTriggeredSync(params);
+      this.triggerChain = runPromise.catch(() => undefined);
+      return;
+    }
+    const chained = this.triggerChain.then(() => this.executeTriggeredSync(params));
+    this.triggerChain = chained.catch(() => undefined);
+  }
+
+  private async executeTriggeredSync(params: {
+    courseCodes: string[];
+    messageId?: string;
+    subject?: string;
+  }): Promise<void> {
+    const startMs = this.nowMsFn();
+    const startIso = new Date(startMs).toISOString();
+    this.lastPollAt = startIso;
+    const { courseCodes, messageId, subject } = params;
+
+    this.options.logger?.info(
+      `Gmail トリガーによる CLE 同期を実行します (messageId=${messageId ?? 'unknown'}, courseCodes=${courseCodes.join(',') || 'all'})`,
+    );
+
+    try {
+      let results: CleSyncResult[] = [];
+      let usedDetectedChanges = false;
+
+      if (this.options.cleSync) {
+        results = await this.options.cleSync.triggerFromGmail({ courseCodes, messageId, subject });
+        usedDetectedChanges = results.some((r) => Array.isArray(r.detectedChanges));
+      } else if (this.options.onSyncTrigger) {
+        const res = await this.options.onSyncTrigger({
+          courseId: courseCodes[0],
+          force: false,
+          suppressWebhook: false,
+          trigger: 'gmail',
+        });
+        results = [res];
+        usedDetectedChanges = Array.isArray(res.detectedChanges);
+      }
+
+      const nowMs = this.nowMsFn();
+      const finishIso = new Date(nowMs).toISOString();
+      const latencyMs = Math.max(0, nowMs - startMs);
+      const existingLastSeen = this.getExistingLastSeenIso();
+
+      const hasChanges = results.some((r) => r.executed && r.changesDetected > 0);
+      const envelopes = usedDetectedChanges
+        ? this.buildEnvelopesFromSyncResults(results, nowMs)
+        : hasChanges
+          ? this.collectRecentEnvelopesFromStore(existingLastSeen ? { lastSeenIso: existingLastSeen } : {}, nowMs)
+          : [];
+
+      const nextLastSeenIso = computeMaxEnvelopeTimestampIso(
+        envelopes,
+        existingLastSeen,
+        finishIso,
+        { timestampField: usedDetectedChanges ? 'occurredAt' : 'capturedAt' },
+      );
+
+      let ingestedCount = 0;
+      let duplicateCount = 0;
+      if (envelopes.length > 0 && this.options.onEnvelopesCollected) {
+        const summary = await this.options.onEnvelopesCollected({
+          trigger: 'gmail',
+          envelopes,
+          nextLastSeenIso,
+        });
+        if (summary) {
+          ingestedCount = summary.ingestedCount;
+          duplicateCount = summary.duplicateCount;
+        }
+      }
+
+      const authFailure = results.find((r) => r.authBlocked);
+      const execFailure = results.find((r) => r.executed && !r.ok && r.error);
+      const coursesSynced = results.reduce((sum, r) => sum + r.coursesSynced, 0);
+      const changesDetected = results.reduce((sum, r) => sum + r.changesDetected, 0);
+      const allRateLimited = results.length > 0 && results.every((r) => r.rateLimited);
+
+      if (authFailure || execFailure) {
+        const errorMsg = sanitizeErrorMessage(
+          authFailure?.error ?? execFailure?.error ?? 'CLE sync failed',
+        );
+        this.consecutiveFailures += 1;
+        this.lastError = errorMsg;
+        await this.persistTriggerCursorAndTelemetry({
+          ok: false,
+          startIso,
+          finishIso,
+          nowMs,
+          latencyMs,
+          errorMsg,
+          nextLastSeenIso,
+          detail: {
+            trigger: 'gmail',
+            ...(messageId ? { messageId } : {}),
+            courseCodes,
+            coursesSynced,
+            changesDetected,
+            error: errorMsg,
+            consecutiveFailures: this.consecutiveFailures,
+          },
+        });
+        this.options.logger?.warn(
+          `Gmail トリガー CLE 同期が失敗しました (messageId=${messageId ?? 'unknown'}, error=${errorMsg})`,
+        );
+        return;
+      }
+
+      this.consecutiveFailures = 0;
+      this.lastError = null;
+      await this.persistTriggerCursorAndTelemetry({
+        ok: true,
+        startIso,
+        finishIso,
+        nowMs,
+        latencyMs,
+        nextLastSeenIso,
+        detail: {
+          trigger: 'gmail',
+          ...(messageId ? { messageId } : {}),
+          courseCodes,
+          coursesSynced,
+          changesDetected,
+          fetchedCount: envelopes.length,
+          ingestedCount,
+          duplicateCount,
+          ...(allRateLimited ? { rateLimited: true } : {}),
+        },
+      });
+      this.options.logger?.info(
+        `Gmail トリガー CLE 同期が完了しました (messageId=${messageId ?? 'unknown'}, courses=${coursesSynced}, changes=${changesDetected}, envelopes=${envelopes.length}, ingested=${ingestedCount}, duplicate=${duplicateCount}, rateLimited=${allRateLimited}, durationMs=${latencyMs})`,
+      );
+    } catch (err) {
+      const nowMs = this.nowMsFn();
+      const finishIso = new Date(nowMs).toISOString();
+      const latencyMs = Math.max(0, nowMs - startMs);
+      const errorMsg = sanitizeErrorMessage(err);
+      this.consecutiveFailures += 1;
+      this.lastError = errorMsg;
+
+      await this.persistTriggerCursorAndTelemetry({
+        ok: false,
+        startIso,
+        finishIso,
+        nowMs,
+        latencyMs,
+        errorMsg,
+        detail: {
+          trigger: 'gmail',
+          ...(messageId ? { messageId } : {}),
+          courseCodes,
+          error: errorMsg,
+          consecutiveFailures: this.consecutiveFailures,
+        },
+      }).catch(() => undefined);
+
+      this.options.logger?.warn(
+        `Gmail トリガーによる CLE 同期でエラーが発生しました (messageId=${messageId ?? 'unknown'}): ${errorMsg}`,
+      );
+    } finally {
+      this.activeTriggerCount -= 1;
+    }
+  }
+
+  private getExistingLastSeenIso(): string | null {
+    const fromCallback = this.options.getLastSeenIso?.();
+    if (typeof fromCallback === 'string' && fromCallback.trim().length > 0) {
+      return fromCallback;
+    }
+    return null;
+  }
+
+  private async persistTriggerCursorAndTelemetry(params: {
+    ok: boolean;
+    startIso: string;
+    finishIso: string;
+    nowMs: number;
+    latencyMs: number;
+    errorMsg?: string;
+    nextLastSeenIso?: string;
+    detail: Record<string, unknown>;
+  }): Promise<void> {
+    if (this.options.cursorRepo) {
+      const existing = await this.options.cursorRepo.getCursor('cle');
+      const existingCursorObj = existing?.cursor ?? {};
+      const existingLastSeen =
+        typeof existingCursorObj.lastSeenIso === 'string' ? existingCursorObj.lastSeenIso : undefined;
+      const mergedLastSeen = params.nextLastSeenIso ?? existingLastSeen;
+      await this.options.cursorRepo.saveCursor({
+        source: 'cle',
+        cursor: {
+          ...existingCursorObj,
+          ...(mergedLastSeen ? { lastSeenIso: mergedLastSeen } : {}),
+          lastSyncIso: params.finishIso,
+        },
+        lastPolledAt: params.startIso,
+        lastSuccessAt: params.ok ? params.finishIso : (existing?.lastSuccessAt ?? null),
+        lastError: params.ok ? null : (params.errorMsg ?? 'CLE sync failed'),
+        consecutiveFailures: params.ok ? 0 : this.consecutiveFailures,
+        updatedAt: params.finishIso,
+      });
+    }
+
+    if (this.options.telemetryRepo && this.options.idGenerator) {
+      const bucketHour = toBucketHour(params.nowMs);
+      const eventType = params.ok ? 'poll_success' : 'poll_error';
+      await this.options.telemetryRepo.recordEvent({
+        eventId: this.options.idGenerator.nextId(),
+        batchId: null,
+        source: 'cle',
+        conversationKey: null,
+        targetBotId: null,
+        eventType,
+        status: params.ok ? 'ok' : 'error',
+        latencyMs: params.latencyMs,
+        detail: params.detail,
+        createdAt: params.finishIso,
+      });
+      await this.options.telemetryRepo.incrementMetric({
+        bucketHour,
+        pipeline: 'cle',
+        metric: eventType,
+        countDelta: 1,
+        sumLatencyMsDelta: params.latencyMs,
+      });
+    }
+  }
+
   async poll(cursor: Record<string, unknown>): Promise<PollResult> {
     const nowMs = this.nowMsFn();
     this.lastPollAt = new Date(nowMs).toISOString();
 
     try {
+      let syncRes: CleSyncResult | null = null;
       if (this.options.cleSync) {
-        const res = await this.options.cleSync.sync({ force: false, trigger: 'manual' });
-        if (!res.ok && res.error) {
-          this.lastError = res.error;
+        syncRes = await this.options.cleSync.sync({ force: false, trigger: 'manual' });
+        if (!syncRes.ok && syncRes.error) {
+          this.lastError = syncRes.error;
         } else {
           this.lastError = null;
         }
       } else if (this.options.onSyncTrigger) {
-        await this.options.onSyncTrigger({ force: false, trigger: 'manual' });
+        syncRes = await this.options.onSyncTrigger({ force: false, trigger: 'manual' });
       }
 
-      const envelopes = this.collectRecentEnvelopesFromStore(cursor, nowMs);
-      const newestIso = envelopes.at(-1)?.timestamps.occurredAt ?? (cursor.lastSeenIso as string | undefined) ?? new Date(nowMs).toISOString();
+      const existingLastSeen = typeof cursor.lastSeenIso === 'string' ? cursor.lastSeenIso : null;
+      let envelopes: CanonicalEnvelope[];
+      let timestampField: 'occurredAt' | 'capturedAt' = 'occurredAt';
+
+      if (syncRes && Array.isArray(syncRes.detectedChanges)) {
+        envelopes = this.buildEnvelopesFromSyncResults([syncRes], nowMs);
+      } else if (this.options.cleSync) {
+        envelopes = [];
+      } else {
+        envelopes = this.collectRecentEnvelopesFromStore(cursor, nowMs);
+        timestampField = 'capturedAt';
+      }
+
+      const newestIso = computeMaxEnvelopeTimestampIso(
+        envelopes,
+        existingLastSeen,
+        new Date(nowMs).toISOString(),
+        { timestampField },
+      );
 
       this.consecutiveFailures = 0;
       return {
@@ -194,29 +723,16 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
     const courseById = new Map(courses.map((c) => [c.courseId, c]));
     const envelopes: CanonicalEnvelope[] = [];
 
-    // 1. Collect CLE messages/announcements from store
+    // 1. Collect CLE messages/announcements from store using capturedAt so items whose upstream
+    // modifiedAt/postedAt predates lastSeenIso are not missed upon first capture.
     const convs = store.listConversations({ platform: 'cle', limit: 100 });
     for (const conv of convs) {
       const course = courseById.get(conv.channel.id);
       const msgs = store.getRecentMessages(conv.conversationKey, 50);
       for (const ev of msgs) {
-        const ts = ev.message.timestamp ?? ev.message.capturedAt;
-        if (lastSeenIso && ts <= lastSeenIso) continue;
-        const containers: ContainerRef[] = [];
-        if (course?.termId) {
-          containers.push({
-            kind: 'term',
-            id: course.termId,
-            ...(course.termName ? { name: course.termName } : {}),
-          });
-        }
-        containers.push({
-          kind: 'course',
-          id: conv.channel.id,
-          ...(course?.courseName ?? conv.channel.name
-            ? { name: (course?.courseName ?? conv.channel.name) ?? undefined }
-            : {}),
-        });
+        const watermarkTs = ev.message.capturedAt || ev.message.timestamp;
+        if (lastSeenIso && (!watermarkTs || watermarkTs <= lastSeenIso)) continue;
+        const occurredAt = ev.message.timestamp ?? ev.message.capturedAt;
 
         envelopes.push(
           parseCanonicalEnvelope({
@@ -224,7 +740,12 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
             itemKey: ev.message.id,
             conversationKey: conv.conversationKey,
             scope: 'room',
-            containers,
+            containers: buildCourseContainers({
+              courseId: conv.channel.id,
+              courseName: course?.courseName ?? conv.channel.name,
+              termId: course?.termId,
+              termName: course?.termName,
+            }),
             sender: {
               id: ev.message.authorId ?? 'cle-system',
               displayName: ev.message.authorName || 'CLE',
@@ -241,7 +762,7 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
               contentKind: 'announcement',
             },
             timestamps: {
-              occurredAt: ts,
+              occurredAt,
               capturedAt: ev.message.capturedAt,
             },
             ...(ev.message.jumpUrl ? { jumpUrl: ev.message.jumpUrl } : {}),
@@ -256,20 +777,6 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
       const updatedAt = asn.updatedAt || new Date(nowMs).toISOString();
       if (lastSeenIso && updatedAt <= lastSeenIso) continue;
       const course = courseById.get(asn.courseId);
-      const containers: ContainerRef[] = [];
-      if (course?.termId) {
-        containers.push({
-          kind: 'term',
-          id: course.termId,
-          ...(course.termName ? { name: course.termName } : {}),
-        });
-      }
-      containers.push({
-        kind: 'course',
-        id: asn.courseId,
-        ...(course?.courseName ? { name: course.courseName } : {}),
-      });
-
       const signals: AttentionSignal[] = asn.dueDate ? ['deadline_updated'] : ['activity_only'];
       const text = [
         `[${asn.submissionStatus}] ${asn.title}`,
@@ -282,10 +789,15 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
       envelopes.push(
         parseCanonicalEnvelope({
           source: 'cle',
-          itemKey: `assignment:${asn.courseId}:${asn.columnId}`,
+          itemKey: `assignment:${asn.courseId}:${asn.columnId ?? asn.contentId}`,
           conversationKey: `cle:course:${asn.courseId}`,
           scope: 'assignment',
-          containers,
+          containers: buildCourseContainers({
+            courseId: asn.courseId,
+            courseName: course?.courseName,
+            termId: course?.termId,
+            termName: course?.termName,
+          }),
           sender: {
             id: 'cle-system',
             displayName: course?.courseName ?? 'CLE',
@@ -305,7 +817,7 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
           },
           timestamps: {
             occurredAt: updatedAt,
-            capturedAt: new Date(nowMs).toISOString(),
+            capturedAt: updatedAt,
           },
           ...(asn.cleUrl ? { jumpUrl: asn.cleUrl } : {}),
         }),
@@ -313,7 +825,12 @@ export class CleV2Adapter implements PollableSourceAdapterPort {
     }
 
     if (envelopes.length > 0) {
-      this.lastEventAt = envelopes.at(-1)!.timestamps.occurredAt;
+      this.lastEventAt = computeMaxEnvelopeTimestampIso(
+        envelopes,
+        this.lastEventAt,
+        new Date(nowMs).toISOString(),
+        { timestampField: 'capturedAt' },
+      );
     }
     return envelopes;
   }

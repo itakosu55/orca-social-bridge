@@ -1,3 +1,4 @@
+import type { SafeLogger } from '@orca-social-bridge/core';
 import {
   decodeRfc2047Header,
   evaluateGmailMessage,
@@ -83,6 +84,7 @@ export interface GmailV2AdapterOptions {
   requestTimeoutMs?: number;
   fetch?: typeof fetch;
   nowMs?: () => number;
+  logger?: SafeLogger;
 }
 
 function extractDomain(email: string | undefined): string | undefined {
@@ -121,6 +123,7 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
   private readonly requestTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
   private readonly nowMsFn: () => number;
+  private readonly logger?: SafeLogger;
 
   private lastEventAt: string | null = null;
   private lastPollAt: string | null = null;
@@ -146,6 +149,7 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
     this.requestTimeoutMs = Math.max(1_000, options.requestTimeoutMs ?? 10_000);
     this.fetchFn = options.fetch ?? globalThis.fetch;
     this.nowMsFn = options.nowMs ?? (() => Date.now());
+    this.logger = options.logger;
   }
 
   async poll(cursor: Record<string, unknown>): Promise<PollResult> {
@@ -250,6 +254,9 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
         // Emit SourceSyncRequested on CLE notification email without coupling directly to CLE adapter
         if (senderEmail && this.cleSenderSet.has(senderEmail) && this.eventBus) {
           const courseCodes = extractCourseCodesFromText(`${subject}\n${msg.snippet ?? ''}\n${normalizedBody}`);
+          this.logger?.info(
+            `Gmail で CLE 通知メールを検知しました (messageId=${msg.id}, courseCodes=${courseCodes.join(',') || 'all'})`,
+          );
           await this.eventBus.publish({
             type: 'source.sync_requested',
             targetSource: 'cle',
