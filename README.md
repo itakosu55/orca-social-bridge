@@ -1,6 +1,12 @@
-# orca-social-bridge
+<p align="center">
+  <img src="assets/brand/logo.svg" width="96" height="96" alt="orca-social-bridge" />
+</p>
 
-マルチ SNS 対応の**完全受動読み取りローカルブリッジ**および **Orca Bot 連携**モノレポです（Phase 3: 30 分未反応 Sliding Window・リアクション／スレッド作成反応検知・サーバーメンションのオプトイン化 + SQLite/FTS5 横断検索・カバレッジ管理 → Orca `連絡対応` Bot 連携）。
+<h1 align="center">orca-social-bridge</h1>
+
+<p align="center">
+  マルチ SNS 対応の<strong>完全受動読み取りローカルブリッジ</strong>および <strong>Orca Bot 連携</strong>モノレポです（Phase 3: 30 分未反応 Sliding Window・リアクション／スレッド作成反応検知・サーバーメンションのオプトイン化 + SQLite/FTS5 横断検索・カバレッジ管理 → Orca <code>連絡対応</code> Bot 連携）。
+</p>
 
 - **SNS 非依存コア + アダプタ分離**: 今後の LINE 等の SNS 追加を見据え、共通イベントスキーマ・フィルタ・30 分未反応タイマー・SQLite+FTS5 履歴ストア（`@orca-social-bridge/core`）と SNS 固有アダプタ（`@orca-social-bridge/adapter-discord-cdp`）を分離しています。
 - **完全受動読み取り・機密非漏洩**: Chrome 拡張（Manifest V3）は `chrome.debugger`（CDP `Network.enable` / `Network.getResponseBody`）による受動監視のみを行い、Discord 内部 API の直接呼び出し・UI 自動操作・自動送信は一切行いません。`Authorization`・Cookie・トークン・Discord `session_id`・`member` PII・メール・電話番号・署名付き添付 URL は保存・送信・表示しません。
