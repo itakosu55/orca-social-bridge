@@ -1216,4 +1216,219 @@ describe('Web Management Console UI (4 Screens + Login Gate + Ticket Auth)', () 
     expect(sigPred?.op).toBe('in');
     expect(sigPred?.value).toEqual(['direct_message', 'direct_mention']);
   });
+
+  it('renders dynamic botDirectory display names for UUID bots, preserves 1 Bot : N Webhooks refs, and filters MetricsAudit by resolved name', async () => {
+    window.history.replaceState({}, '', '/');
+    const GDG_UUID = '362cad72-ac57-42d3-bd53-d01a9f174e80';
+    const OSAKA_UUID = '88013dff-a4ab-47d6-868a-5f48c540d483';
+    const botDirectory = {
+      [GDG_UUID]: {
+        botId: GDG_UUID,
+        currentName: 'Google Developer Groups',
+        lastKnownName: 'Google Developer Groups',
+        aliases: ['GDGoC Osaka'],
+        status: 'active',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      },
+      [OSAKA_UUID]: {
+        botId: OSAKA_UUID,
+        currentName: '大阪大学',
+        lastKnownName: '大阪大学',
+        aliases: ['Osaka Univ'],
+        status: 'active',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      },
+    };
+
+    const state: MockControlPlaneState = { authenticated: true, calls: [] };
+    const baseFetch = createFetchMock(state);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const u = new URL(rawUrl, 'http://localhost:48731');
+        if (u.pathname === '/v2/topology') {
+          const baseRes = await baseFetch(input, init);
+          const baseJson = (await baseRes.json()) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              ...baseJson,
+              botDirectory,
+              orca: {
+                available: true,
+                bots: [
+                  { id: GDG_UUID, name: 'Google Developer Groups', status: 'active' },
+                  { id: OSAKA_UUID, name: '大阪大学', status: 'active' },
+                ],
+                automations: [],
+                webhooksByBot: {},
+                toolsByBot: {},
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.pathname === '/v2/webhooks' && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              botDirectory,
+              webhooks: [
+                {
+                  webhookRef: 'wh_gdg_dc',
+                  botId: GDG_UUID,
+                  botDisplayName: 'Google Developer Groups',
+                  label: 'Discord Hook',
+                  urlConfigured: true,
+                  urlMasked: 'http://127.0.0.1:18789/hooks/wh_g***',
+                  signingSecretConfigured: true,
+                  signingSecretMasked: 'whsec_***',
+                  referencedByRules: ['rule-gdg'],
+                  referencedByBots: [GDG_UUID],
+                },
+                {
+                  webhookRef: 'wh_gdg_gc',
+                  botId: GDG_UUID,
+                  botDisplayName: 'Google Developer Groups',
+                  label: 'GChat Hook',
+                  urlConfigured: true,
+                  urlMasked: 'http://127.0.0.1:18789/hooks/wh_c***',
+                  signingSecretConfigured: false,
+                  signingSecretMasked: null,
+                  referencedByRules: [],
+                  referencedByBots: [],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.pathname === '/v2/routing/rules' && (!init?.method || init.method === 'GET')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              revisionId: 10,
+              botDirectory,
+              routingTable: {
+                version: 1,
+                defaultAction: { type: 'store_only', reason: 'default' },
+                rules: [
+                  {
+                    id: 'rule-gdg',
+                    name: 'GDG Renamed Rule',
+                    priority: 50,
+                    enabled: true,
+                    when: { op: 'all', rules: [{ op: 'eq', field: 'source', value: 'discord' }] },
+                    action: {
+                      type: 'deliver',
+                      targetBotId: GDG_UUID,
+                      webhookRef: 'wh_gdg_dc',
+                    },
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.pathname === '/v2/audit-events') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              botDirectory,
+              events: [
+                {
+                  eventId: 'ev-uuid-1',
+                  batchId: 'b-uuid-1',
+                  source: 'discord',
+                  conversationKey: 'discord:channel:c1',
+                  targetBotId: GDG_UUID,
+                  eventType: 'webhook_sent',
+                  status: 'ok',
+                  latencyMs: 12,
+                  detail: {},
+                  createdAt: '2026-12-10T00:00:00.000Z',
+                },
+                {
+                  eventId: 'ev-uuid-2',
+                  batchId: 'b-uuid-2',
+                  source: 'cle',
+                  conversationKey: 'cle:course:c2',
+                  targetBotId: OSAKA_UUID,
+                  eventType: 'webhook_sent',
+                  status: 'ok',
+                  latencyMs: 15,
+                  detail: {},
+                  createdAt: '2026-12-10T00:01:00.000Z',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.pathname === '/v2/outbox') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              botDirectory,
+              batches: [],
+              counts: { pending: 0, delivering: 0, delivered: 1, dead_letter: 0, canceled: 0 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (u.pathname === '/v2/metrics') {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              botDirectory,
+              metrics: [
+                {
+                  bucketHour: '2026-12-10T00',
+                  pipeline: 'cle',
+                  metric: 'delivered',
+                  targetBotId: OSAKA_UUID,
+                  count: 7,
+                  sumLatencyMs: 70,
+                },
+              ],
+              summary: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /2\. スマートルーティング/ })).toBeInTheDocument();
+    });
+    switchRadixTab(/2\. スマートルーティング/);
+
+    await waitFor(() => {
+      expect(screen.getByDisplayValue('GDG Renamed Rule')).toBeInTheDocument();
+    });
+
+    // Rule shows targetBotId UUID in select with dynamically resolved display name option AND preserves webhookRef 'wh_gdg_dc'
+    const botSelect = screen.getByLabelText('Target Bot') as HTMLSelectElement;
+    expect(botSelect.value).toBe(GDG_UUID);
+    expect(screen.getAllByText(/Google Developer Groups/).length).toBeGreaterThanOrEqual(1);
+    const refSelect = screen.getByLabelText('Webhook Ref') as HTMLSelectElement;
+    expect(refSelect.value).toBe('wh_gdg_dc');
+
+    // Navigating to Metrics & Audit resolves UUIDs to dynamic names ('Google Developer Groups', '大阪大学')
+    switchRadixTab(/4\. 統計・監査ログ/);
+    await waitFor(() => {
+      expect(screen.getAllByText('Google Developer Groups').length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.getAllByText('大阪大学').length).toBeGreaterThanOrEqual(1);
+
+    // Search input matches resolved Bot display name
+    const searchInput = screen.getByPlaceholderText('Search logs...');
+    fireEvent.change(searchInput, { target: { value: 'Google Developer' } });
+    expect(screen.getAllByText('Google Developer Groups').length).toBeGreaterThanOrEqual(1);
+    expect(state.calls.length).toBeGreaterThan(0);
+  });
 });

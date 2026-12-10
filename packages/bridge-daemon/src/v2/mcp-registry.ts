@@ -28,10 +28,17 @@ export class McpClientRegistry {
   constructor(
     private readonly telemetryRepo: TelemetryRepositoryPort,
     private readonly nowMsFn: () => number = () => Date.now(),
+    private readonly resolveBotIdFn?: (rawBotId: string) => string,
   ) {}
 
+  private normalizeBotId(rawBotId: string): string {
+    const clean = rawBotId.trim() || 'unknown';
+    if (clean === 'unknown' || !this.resolveBotIdFn) return clean;
+    return this.resolveBotIdFn(clean) || clean;
+  }
+
   recordRequest(botId: string, method: string): void {
-    const cleanBot = botId.trim() || 'unknown';
+    const cleanBot = this.normalizeBotId(botId);
     const nowIso = new Date(this.nowMsFn()).toISOString();
     const existing = this.clients.get(cleanBot);
     if (!existing) {
@@ -57,7 +64,7 @@ export class McpClientRegistry {
     latencyMs: number;
     isError: boolean;
   }): Promise<void> {
-    const cleanBot = params.botId.trim() || 'unknown';
+    const cleanBot = this.normalizeBotId(params.botId);
     const nowMs = this.nowMsFn();
     const nowIso = new Date(nowMs).toISOString();
     const latency = Math.max(0, Math.round(params.latencyMs));

@@ -5,6 +5,7 @@ import {
   ORCA_WEBHOOK_PROMPT_HARD_LIMIT,
   parseCanonicalEnvelope,
   parseRoutingTable,
+  type BotDirectoryEntry,
   type CanonicalEnvelope,
   type RoutingAction,
   type RoutingRule,
@@ -45,7 +46,13 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toast';
 import { useIsMobile } from '@/lib/use-mobile';
-import { cn, formatDateTimeLocal } from '@/lib/utils';
+import {
+  cn,
+  formatBotLabel,
+  formatDateTimeLocal,
+  formatShortBotId,
+  mergeBotDirectories,
+} from '@/lib/utils';
 
 const DEFAULT_SAMPLE_ENVELOPE: CanonicalEnvelope = {
   source: 'gmail',
@@ -289,23 +296,35 @@ export function RoutingScreen() {
   });
 
   // Webhook edit dialog state (Write-Only)
-  const [editingBotId, setEditingBotId] = React.useState<string | null>(null);
+  const [editingTarget, setEditingTarget] = React.useState<{
+    webhookRef: string;
+    botId: string;
+  } | null>(null);
   const [webhookUrlInput, setWebhookUrlInput] = React.useState('');
   const [webhookSecretInput, setWebhookSecretInput] = React.useState('');
 
   const updateWebhookMutation = useMutation({
-    mutationFn: (params: { botId: string; url?: string; signingSecret?: string }) =>
-      api.updateWebhook(params.botId, {
+    mutationFn: (params: {
+      webhookRef: string;
+      botId?: string;
+      url?: string;
+      signingSecret?: string;
+    }) =>
+      api.updateWebhook(params.webhookRef, {
+        ...(params.botId ? { botId: params.botId } : {}),
         ...(params.url !== undefined ? { url: params.url } : {}),
         ...(params.signingSecret !== undefined ? { signingSecret: params.signingSecret } : {}),
       }),
     onSuccess: (_res, vars) => {
       void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
       void queryClient.invalidateQueries({ queryKey: ['topology'] });
-      setEditingBotId(null);
+      setEditingTarget(null);
       setWebhookUrlInput('');
       setWebhookSecretInput('');
-      pushToast({ title: `${vars.botId} Webhook を Vault (0600) に保存しました`, tone: 'success' });
+      pushToast({
+        title: `${vars.webhookRef} Webhook を Vault (0600) に保存しました`,
+        tone: 'success',
+      });
     },
     onError: (err) => {
       pushToast({
@@ -317,11 +336,12 @@ export function RoutingScreen() {
   });
 
   const testWebhookMutation = useMutation({
-    mutationFn: (botId: string) => api.testWebhook(botId),
+    mutationFn: (webhookRef: string) => api.testWebhook(webhookRef),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
+      const label = res.botDisplayName ?? res.botId;
       pushToast({
-        title: `${res.botId} 疎通テスト: ${res.ok ? 'OK' : 'NG'}`,
+        title: `${label} 疎通テスト: ${res.ok ? 'OK' : 'NG'}`,
         description: `HTTP ${res.statusCode ?? '—'} · ${res.latencyMs ?? 0}ms${res.error ? ` (${res.error})` : ''}`,
         tone: res.ok ? 'success' : 'error',
       });
@@ -343,8 +363,11 @@ export function RoutingScreen() {
       void queryClient.invalidateQueries({ queryKey: ['topology'] });
       void queryClient.invalidateQueries({ queryKey: ['config'] });
       void queryClient.invalidateQueries({ queryKey: ['config-revisions'] });
+      const label =
+        (res as { botDisplayName?: string }).botDisplayName ??
+        formatBotLabel(res.botId, botDirectory);
       pushToast({
-        title: `${res.botId} を Webhook ${res.optedIn ? '対象 (ON)' : '対象外 (OFF)'} に設定しました`,
+        title: `${label} を Webhook ${res.optedIn ? '対象 (ON)' : '対象外 (OFF)'} に設定しました`,
         tone: 'success',
       });
     },
@@ -360,6 +383,48 @@ export function RoutingScreen() {
   const manifests = manifestsQuery.data?.manifests ?? [];
   const observed = manifestsQuery.data?.observedEntities;
   const webhooks = webhooksQuery.data?.webhooks ?? [];
+
+  const botDirectory = React.useMemo(() => {
+    const base = mergeBotDirectories(
+      rulesQuery.data?.botDirectory,
+      webhooksQuery.data?.botDirectory,
+      topologyQuery.data?.botDirectory,
+    );
+    const out: Record<string, BotDirectoryEntry> = { ...base };
+    for (const b of topologyQuery.data?.orca.bots ?? []) {
+      const id = b.id ?? b.name;
+      if (!out[id]) {
+        out[id] = {
+          botId: id,
+          currentName: b.name,
+          lastKnownName: b.name,
+          aliases: [],
+          status: b.status === 'paused' ? 'paused' : 'active',
+          updatedAt: '',
+        };
+      }
+    }
+    for (const w of webhooks) {
+      if (w.botDisplayName && !out[w.botId]) {
+        out[w.botId] = {
+          botId: w.botId,
+          currentName: w.botDisplayName,
+          lastKnownName: w.botDisplayName,
+          aliases: [],
+          status: 'active',
+          updatedAt: '',
+        };
+      }
+    }
+    return out;
+  }, [
+    rulesQuery.data?.botDirectory,
+    webhooksQuery.data?.botDirectory,
+    topologyQuery.data?.botDirectory,
+    topologyQuery.data?.orca.bots,
+    webhooks,
+  ]);
+
   const configuredWebhookRefs = React.useMemo(
     () => new Set(webhooks.filter((w) => w.urlConfigured).map((w) => w.webhookRef)),
     [webhooks],
@@ -389,12 +454,18 @@ export function RoutingScreen() {
     return set;
   }, [draftTable]);
 
-  const optedInBotsList = React.useMemo(() => [...optInBotSet].sort(), [optInBotSet]);
+  const optedInBotsList = React.useMemo(
+    () =>
+      [...optInBotSet].sort((a, b) =>
+        formatBotLabel(a, botDirectory).localeCompare(formatBotLabel(b, botDirectory)),
+      ),
+    [optInBotSet, botDirectory],
+  );
 
   const otherAvailableBots = React.useMemo(() => {
     const set = new Set<string>();
     for (const w of webhooks) set.add(w.botId);
-    for (const b of topologyQuery.data?.orca.bots ?? []) set.add(b.name);
+    for (const b of topologyQuery.data?.orca.bots ?? []) set.add(b.id ?? b.name);
     for (const r of draftTable.rules) {
       if (r.action.type === 'deliver') set.add(r.action.targetBotId);
     }
@@ -404,12 +475,39 @@ export function RoutingScreen() {
     if (optedInBotsList.length === 0 && set.size === 0) {
       set.add('inbox-router');
     }
-    return [...set].filter((id) => !optInBotSet.has(id)).sort();
-  }, [webhooks, topologyQuery.data, draftTable, optedInBotsList.length, optInBotSet]);
+    return [...set]
+      .filter((id) => !optInBotSet.has(id))
+      .sort((a, b) =>
+        formatBotLabel(a, botDirectory).localeCompare(formatBotLabel(b, botDirectory)),
+      );
+  }, [webhooks, topologyQuery.data, draftTable, optedInBotsList.length, optInBotSet, botDirectory]);
 
   const availableBots = React.useMemo(
     () => [...optedInBotsList, ...otherAvailableBots],
     [optedInBotsList, otherAvailableBots],
+  );
+
+  const resolveNextWebhookRefForBot = React.useCallback(
+    (nextBotId: string, currentRef?: string): string => {
+      const botWebhooks = webhooks.filter((w) => w.botId === nextBotId);
+      const orcaHooks = topologyQuery.data?.orca.webhooksByBot[nextBotId] ?? [];
+      if (
+        currentRef &&
+        (botWebhooks.some((w) => w.webhookRef === currentRef) ||
+          orcaHooks.some((h) => h.id === currentRef))
+      ) {
+        return currentRef;
+      }
+      const preferredVault =
+        botWebhooks.find((w) => w.urlConfigured && w.secretConfigured) ??
+        botWebhooks.find((w) => w.urlConfigured) ??
+        botWebhooks[0];
+      if (preferredVault) return preferredVault.webhookRef;
+      const firstOrcaHook = orcaHooks.find((h) => Boolean(h.id));
+      if (firstOrcaHook?.id) return firstOrcaHook.id;
+      return nextBotId;
+    },
+    [webhooks, topologyQuery.data?.orca.webhooksByBot],
   );
 
   // Merge bots discovered from Orca Inspector + Vault webhooks + opt-in + rules (keyed by webhookRef so multi-ref bots don't collide)
@@ -435,6 +533,7 @@ export function RoutingScreen() {
       existingBots.add(botId);
       map.set(ref, {
         botId,
+        botDisplayName: formatBotLabel(botId, botDirectory),
         webhookRef: ref,
         optedIn: optInBotSet.has(botId),
         urlConfigured: false,
@@ -454,11 +553,36 @@ export function RoutingScreen() {
     if (draftTable.defaultAction.type === 'deliver') {
       ensureRuleRef(draftTable.defaultAction.targetBotId, draftTable.defaultAction.webhookRef);
     }
+    for (const [botId, hooks] of Object.entries(topologyQuery.data?.orca.webhooksByBot ?? {})) {
+      for (const h of hooks) {
+        const ref = h.id?.trim();
+        if (!ref) continue;
+        existingBots.add(botId);
+        if (!map.has(ref)) {
+          map.set(ref, {
+            botId,
+            botDisplayName: formatBotLabel(botId, botDirectory),
+            webhookRef: ref,
+            hookId: ref,
+            ...(h.automationId ? { automationId: h.automationId } : {}),
+            ...(h.name ? { label: h.name } : {}),
+            optedIn: optInBotSet.has(botId),
+            urlConfigured: false,
+            maskedUrl: null,
+            secretConfigured: false,
+            maskedSecret: null,
+            updatedAt: null,
+            lastTestResult: null,
+          });
+        }
+      }
+    }
     const ensureBot = (botId: string) => {
       if (!existingBots.has(botId) && !map.has(botId)) {
         existingBots.add(botId);
         map.set(botId, {
           botId,
+          botDisplayName: formatBotLabel(botId, botDirectory),
           webhookRef: botId,
           optedIn: optInBotSet.has(botId),
           urlConfigured: false,
@@ -470,12 +594,17 @@ export function RoutingScreen() {
         });
       }
     };
-    for (const b of topologyQuery.data?.orca.bots ?? []) ensureBot(b.name);
+    for (const b of topologyQuery.data?.orca.bots ?? []) ensureBot(b.id ?? b.name);
     for (const id of optInBotSet) ensureBot(id);
     for (const id of ruleTargetBotSet) ensureBot(id);
 
     const sorted = [...map.values()].sort(
-      (a, b) => a.botId.localeCompare(b.botId) || a.webhookRef.localeCompare(b.webhookRef),
+      (a, b) =>
+        formatBotLabel(a.botId, botDirectory, a.botDisplayName).localeCompare(
+          formatBotLabel(b.botId, botDirectory, b.botDisplayName),
+        ) ||
+        a.botId.localeCompare(b.botId) ||
+        a.webhookRef.localeCompare(b.webhookRef),
     );
     const primaryRefByBot = new Map<string, string>();
     for (const w of sorted) {
@@ -485,28 +614,35 @@ export function RoutingScreen() {
     }
 
     return sorted.map((w) => {
-        const optedIn = optInBotSet.has(w.botId);
-        const orcaBot = topologyQuery.data?.orca.bots.find((b) => b.name === w.botId);
-        const orcaWebhookDetected =
-          (topologyQuery.data?.orca.webhooksByBot[w.botId]?.length ?? 0) > 0 ||
-          (topologyQuery.data?.orca.automations ?? []).some(
-            (a) => a.bot === w.botId && a.triggerType === 'webhook',
-          );
-        const ruleReferenced = ruleTargetBotSet.has(w.botId);
-        const vaultConfigured = w.urlConfigured || w.secretConfigured;
-        const excluded = !optedIn && !orcaWebhookDetected && !vaultConfigured && !ruleReferenced;
-        return {
-          ...w,
-          optedIn,
-          orcaBot,
-          orcaWebhookDetected,
-          ruleReferenced,
-          vaultConfigured,
-          excluded,
-          isPrimaryForBot: primaryRefByBot.get(w.botId) === w.webhookRef,
-        };
-      });
-  }, [webhooks, topologyQuery.data, optInBotSet, ruleTargetBotSet, draftTable]);
+      const optedIn = optInBotSet.has(w.botId);
+      const displayName = formatBotLabel(w.botId, botDirectory, w.botDisplayName);
+      const orcaBot = topologyQuery.data?.orca.bots.find(
+        (b) => (b.id ?? b.name) === w.botId || b.name === w.botId,
+      );
+      const orcaHooks = topologyQuery.data?.orca.webhooksByBot[w.botId] ?? [];
+      const matchedOrcaHook = orcaHooks.find((h) => h.id === w.webhookRef);
+      const orcaWebhookDetected =
+        orcaHooks.length > 0 ||
+        (topologyQuery.data?.orca.automations ?? []).some(
+          (a) => (a.botId ?? a.bot) === w.botId && a.triggerType === 'webhook',
+        );
+      const ruleReferenced = ruleTargetBotSet.has(w.botId);
+      const vaultConfigured = w.urlConfigured || w.secretConfigured;
+      const excluded = !optedIn && !orcaWebhookDetected && !vaultConfigured && !ruleReferenced;
+      return {
+        ...w,
+        botDisplayName: displayName,
+        label: w.label ?? matchedOrcaHook?.name,
+        orcaBot,
+        optedIn,
+        orcaWebhookDetected,
+        ruleReferenced,
+        vaultConfigured,
+        excluded,
+        isPrimaryForBot: primaryRefByBot.get(w.botId) === w.webhookRef,
+      };
+    });
+  }, [webhooks, topologyQuery.data, optInBotSet, ruleTargetBotSet, draftTable, botDirectory]);
 
   const primaryBotWebhooks = React.useMemo(
     () => mergedWebhooks.filter((w) => !w.excluded),
@@ -729,7 +865,7 @@ export function RoutingScreen() {
                             nextAction = {
                               type: 'deliver',
                               targetBotId: bot,
-                              webhookRef: bot,
+                              webhookRef: resolveNextWebhookRefForBot(bot),
                               debouncePolicy: { slidingWindowMs: 1_800_000, maxWaitMs: 5_400_000 },
                               deliverHandled: true,
                             };
@@ -768,7 +904,10 @@ export function RoutingScreen() {
                                         action: {
                                           ...r.action,
                                           targetBotId: botId,
-                                          webhookRef: botId,
+                                          webhookRef: resolveNextWebhookRefForBot(
+                                            botId,
+                                            r.action.webhookRef,
+                                          ),
                                         },
                                       }
                                     : r,
@@ -778,14 +917,14 @@ export function RoutingScreen() {
                           >
                             {!availableBots.includes(rule.action.targetBotId) && (
                               <option value={rule.action.targetBotId}>
-                                {rule.action.targetBotId} (未オプトイン)
+                                {formatBotLabel(rule.action.targetBotId, botDirectory)} (未オプトイン)
                               </option>
                             )}
                             {optedInBotsList.length > 0 && (
                               <optgroup label="オプトイン済み Bot">
                                 {optedInBotsList.map((b) => (
                                   <option key={b} value={b}>
-                                    {b}
+                                    {formatBotLabel(b, botDirectory)}
                                   </option>
                                 ))}
                               </optgroup>
@@ -794,7 +933,7 @@ export function RoutingScreen() {
                               <optgroup label="未オプトイン (対象外) Bot">
                                 {otherAvailableBots.map((b) => (
                                   <option key={b} value={b}>
-                                    {b} (未オプトイン)
+                                    {formatBotLabel(b, botDirectory)} (未オプトイン)
                                   </option>
                                 ))}
                               </optgroup>
@@ -922,9 +1061,9 @@ export function RoutingScreen() {
                             data-testid={`rule-unopted-warning-${rule.id}`}
                             className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-700 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2"
                           >
-                            <span className="flex items-center gap-1.5">
+                              <span className="flex items-center gap-1.5">
                               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                              宛先 Bot「{rule.action.targetBotId}」は Webhook 未オプトイン（対象外）のため、このままでは配送されません。
+                              宛先 Bot「{formatBotLabel(rule.action.targetBotId, botDirectory)}」は Webhook 未オプトイン（対象外）のため、このままでは配送されません。
                             </span>
                             <Button
                               type="button"
@@ -985,8 +1124,23 @@ export function RoutingScreen() {
 
               <datalist id={webhookRefDatalistId}>
                 {mergedWebhooks.map((w) => (
-                  <option key={w.webhookRef} value={w.webhookRef} />
+                  <option
+                    key={w.webhookRef}
+                    value={w.webhookRef}
+                    label={`${w.botDisplayName ?? w.botId}${w.label ? ` · ${w.label}` : ''}`}
+                  />
                 ))}
+                {Object.entries(topologyQuery.data?.orca.webhooksByBot ?? {}).flatMap(([bId, hooks]) =>
+                  hooks
+                    .filter((h) => Boolean(h.id) && !mergedWebhooks.some((w) => w.webhookRef === h.id))
+                    .map((h) => (
+                      <option
+                        key={`${bId}:${h.id}`}
+                        value={h.id!}
+                        label={`${formatBotLabel(bId, botDirectory)}${h.name ? ` · ${h.name}` : ''}`}
+                      />
+                    )),
+                )}
               </datalist>
 
               {/* Default Fallback Action */}
@@ -1006,7 +1160,7 @@ export function RoutingScreen() {
                           defaultAction: {
                             type: 'deliver',
                             targetBotId: bot,
-                            webhookRef: bot,
+                            webhookRef: resolveNextWebhookRefForBot(bot),
                             deliverHandled: true,
                           },
                         }));
@@ -1038,21 +1192,28 @@ export function RoutingScreen() {
                           ...prev,
                           defaultAction:
                             prev.defaultAction.type === 'deliver'
-                              ? { ...prev.defaultAction, targetBotId: bot, webhookRef: bot }
+                              ? {
+                                  ...prev.defaultAction,
+                                  targetBotId: bot,
+                                  webhookRef: resolveNextWebhookRefForBot(
+                                    bot,
+                                    prev.defaultAction.webhookRef,
+                                  ),
+                                }
                               : prev.defaultAction,
                         }));
                       }}
                     >
                       {!availableBots.includes(draftTable.defaultAction.targetBotId) && (
                         <option value={draftTable.defaultAction.targetBotId}>
-                          {draftTable.defaultAction.targetBotId} (未オプトイン)
+                          {formatBotLabel(draftTable.defaultAction.targetBotId, botDirectory)} (未オプトイン)
                         </option>
                       )}
                       {optedInBotsList.length > 0 && (
                         <optgroup label="オプトイン済み Bot">
                           {optedInBotsList.map((b) => (
                             <option key={b} value={b}>
-                              {b}
+                              {formatBotLabel(b, botDirectory)}
                             </option>
                           ))}
                         </optgroup>
@@ -1061,7 +1222,7 @@ export function RoutingScreen() {
                         <optgroup label="未オプトイン (対象外) Bot">
                           {otherAvailableBots.map((b) => (
                             <option key={b} value={b}>
-                              {b} (未オプトイン)
+                              {formatBotLabel(b, botDirectory)} (未オプトイン)
                             </option>
                           ))}
                         </optgroup>
@@ -1081,7 +1242,7 @@ export function RoutingScreen() {
                   >
                     <span className="flex items-center gap-1.5">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      デフォルト宛先 Bot「{draftTable.defaultAction.targetBotId}」は Webhook 未オプトイン（対象外）です。
+                      デフォルト宛先 Bot「{formatBotLabel(draftTable.defaultAction.targetBotId, botDirectory)}」は Webhook 未オプトイン（対象外）です。
                     </span>
                     <Button
                       type="button"
@@ -1210,7 +1371,9 @@ export function RoutingScreen() {
                       }
                     >
                       {dryRunResult.decision.action.type}
-                      {dryRunResult.targetBotId ? ` → ${dryRunResult.targetBotId}` : ''}
+                      {dryRunResult.targetBotId
+                        ? ` → ${formatBotLabel(dryRunResult.targetBotId, botDirectory)}`
+                        : ''}
                     </Badge>
                   </div>
                   <div className="text-[11px] text-muted-foreground">
@@ -1340,7 +1503,14 @@ export function RoutingScreen() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0 flex items-center gap-1.5 flex-wrap">
-                        <span className="font-semibold truncate">{w.botId}</span>
+                        <span className="font-semibold truncate" title={w.botId}>
+                          {w.botDisplayName ?? formatBotLabel(w.botId, botDirectory)}
+                        </span>
+                        {w.label && (
+                          <Badge variant="default" className="font-normal">
+                            {w.label}
+                          </Badge>
+                        )}
                         {w.webhookRef !== w.botId && (
                           <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
                             ref: {w.webhookRef}
@@ -1348,7 +1518,7 @@ export function RoutingScreen() {
                         )}
                         {w.referencedByBots && w.referencedByBots.some((b) => b !== w.botId) && (
                           <span className="text-[10px] text-muted-foreground">
-                            参照元: {w.referencedByBots.join(', ')}
+                            参照元: {w.referencedByBots.map((b) => formatBotLabel(b, botDirectory)).join(', ')}
                           </span>
                         )}
                         {!w.optedIn && w.orcaWebhookDetected && (
@@ -1422,7 +1592,7 @@ export function RoutingScreen() {
                           variant="outline"
                           className="flex-1"
                           onClick={() => {
-                            setEditingBotId(w.webhookRef);
+                            setEditingTarget({ webhookRef: w.webhookRef, botId: w.botId });
                             setWebhookUrlInput('');
                             setWebhookSecretInput('');
                           }}
@@ -1502,7 +1672,19 @@ export function RoutingScreen() {
                         </td>
                         <td className="px-3 py-2 font-semibold">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <span>{w.botId}</span>
+                            <span title={w.botId}>
+                              {w.botDisplayName ?? formatBotLabel(w.botId, botDirectory)}
+                            </span>
+                            {w.botId !== (w.botDisplayName ?? formatBotLabel(w.botId, botDirectory)) && (
+                              <span className="rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] font-normal text-muted-foreground">
+                                {formatShortBotId(w.botId)}
+                              </span>
+                            )}
+                            {w.label && (
+                              <Badge variant="default" className="font-normal">
+                                {w.label}
+                              </Badge>
+                            )}
                             {w.webhookRef !== w.botId && (
                               <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-normal">
                                 ref: {w.webhookRef}
@@ -1520,7 +1702,8 @@ export function RoutingScreen() {
                           </div>
                           {w.referencedByBots && w.referencedByBots.some((b) => b !== w.botId) && (
                             <div className="text-[10px] font-normal text-muted-foreground mt-0.5">
-                              参照元 Bot: {w.referencedByBots.join(', ')}
+                              参照元 Bot:{' '}
+                              {w.referencedByBots.map((b) => formatBotLabel(b, botDirectory)).join(', ')}
                             </div>
                           )}
                         </td>
@@ -1576,7 +1759,7 @@ export function RoutingScreen() {
                                 size="sm"
                                 variant="outline"
                                 onClick={() => {
-                                  setEditingBotId(w.webhookRef);
+                                  setEditingTarget({ webhookRef: w.webhookRef, botId: w.botId });
                                   setWebhookUrlInput('');
                                   setWebhookSecretInput('');
                                 }}
@@ -1633,7 +1816,9 @@ export function RoutingScreen() {
                     className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-background/70 px-2.5 py-2 text-xs"
                   >
                     <div className="min-w-0">
-                      <div className="font-medium truncate">{w.botId}</div>
+                      <div className="font-medium truncate" title={w.botId}>
+                        {w.botDisplayName ?? formatBotLabel(w.botId, botDirectory)}
+                      </div>
                       <div className="text-[11px] text-muted-foreground">
                         {w.orcaBot?.status ? `Orca: ${w.orcaBot.status}` : '対象外'}
                       </div>
@@ -1656,10 +1841,15 @@ export function RoutingScreen() {
       </Card>
 
       {/* Write-Only Webhook Secret Dialog */}
-      <Dialog open={editingBotId !== null} onOpenChange={(open) => !open && setEditingBotId(null)}>
+      <Dialog open={editingTarget !== null} onOpenChange={(open) => !open && setEditingTarget(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Webhook 設定更新 (Write-Only): {editingBotId}</DialogTitle>
+            <DialogTitle>
+              Webhook 設定更新 (Write-Only):{' '}
+              {editingTarget
+                ? `${formatBotLabel(editingTarget.botId, botDirectory)} (${editingTarget.webhookRef})`
+                : ''}
+            </DialogTitle>
             <DialogDescription>
               入力した値のみ上書きされます（空欄のまま送信した項目は変更されません）。平文シークレットは保存後に再表示されません。
             </DialogDescription>
@@ -1668,9 +1858,10 @@ export function RoutingScreen() {
             className="space-y-3"
             onSubmit={(e) => {
               e.preventDefault();
-              if (!editingBotId) return;
+              if (!editingTarget) return;
               updateWebhookMutation.mutate({
-                botId: editingBotId,
+                webhookRef: editingTarget.webhookRef,
+                botId: editingTarget.botId,
                 ...(webhookUrlInput.trim() ? { url: webhookUrlInput.trim() } : {}),
                 ...(webhookSecretInput.trim() ? { signingSecret: webhookSecretInput.trim() } : {}),
               });
@@ -1701,7 +1892,7 @@ export function RoutingScreen() {
               />
             </div>
             <div className="flex justify-end gap-2 pt-2">
-              <Button type="button" variant="outline" onClick={() => setEditingBotId(null)}>
+              <Button type="button" variant="outline" onClick={() => setEditingTarget(null)}>
                 キャンセル
               </Button>
               <Button type="submit" disabled={updateWebhookMutation.isPending}>

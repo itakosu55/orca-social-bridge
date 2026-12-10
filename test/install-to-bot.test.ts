@@ -153,7 +153,7 @@ describe('orca/scripts/install-to-bot.mjs', () => {
       );
       expect(result.plan.automation.onRule).not.toContain('==');
       expect(result.plan.automation.orcaArgs).toEqual(
-        expect.arrayContaining(['automations', 'create', '--bot', '連絡対応', '--on', result.plan.automation.onRule, '--results-to', 'chat']),
+        expect.arrayContaining(['automations', 'create', '--bot', '894f2116-34b2-4157-923d-29b27fe635a9', '--on', result.plan.automation.onRule, '--results-to', 'chat']),
       );
     } finally {
       rmSync(fakeOrcaHome, { recursive: true, force: true });
@@ -271,6 +271,41 @@ describe('orca/scripts/install-to-bot.mjs', () => {
       expect(addCalls).toHaveLength(0);
       expect(createCalls).toHaveLength(1);
       expect(createCalls[0]?.args).toContain(mod.DEFAULT_WEBHOOK_ON_RULE);
+
+      // レガシー (--bot name) 登録が存在する場合は tools rm 後に新 (--bot-id uuid) で置き換えること
+      const upgradeCalls: Array<{ file: string; args: string[] }> = [];
+      const upgradeRes = mod.executeInstall(plan, {
+        fileExists: () => true,
+        execFileSync: (file, args) => {
+          upgradeCalls.push({ file, args });
+          if (args[0] === 'bot' && args[1] === 'tools' && args.includes('--json')) {
+            return JSON.stringify({
+              ok: true,
+              result: {
+                own: [
+                  {
+                    name: 'orca-social-bridge',
+                    detail: `/usr/bin/node ${plan.mcp?.entryPath} --db-file legacy.sqlite --bot 連絡対応`,
+                  },
+                ],
+              },
+            });
+          }
+          if (args[0] === 'automations' && args[1] === 'list' && args.includes('--json')) {
+            return JSON.stringify({ ok: true, result: { automations: [{ id: 'a-1', name: plan.automation?.name, bot: { botId: '894f2116-34b2-4157-923d-29b27fe635a9' } }] } });
+          }
+          return '';
+        },
+      });
+      expect(upgradeRes.actions).toEqual(
+        expect.arrayContaining([expect.objectContaining({ step: 'mcp', status: 'updated' })]),
+      );
+      expect(
+        upgradeCalls.some((c) => c.args[0] === 'bot' && c.args[1] === 'tools' && c.args[2] === 'rm' && c.args[3] === 'orca-social-bridge'),
+      ).toBe(true);
+      expect(
+        upgradeCalls.some((c) => c.args[0] === 'bot' && c.args[1] === 'tools' && c.args[2] === 'add'),
+      ).toBe(true);
     } finally {
       rmSync(fakeOrcaHome, { recursive: true, force: true });
     }
@@ -298,6 +333,17 @@ describe('orca/scripts/install-to-bot.mjs', () => {
         mod.parseArgs(['--bot', '連絡対応', '--orca-home', fakeOrcaHome, '--history-file', legacyJson, '--dry-run']),
       );
       expect(legacyPlan.mcp?.command).toContain(`--history-file "${resolve(legacyJson)}"`);
+
+      // bot.json with UUID id emits --bot-id "<uuid>" in MCP command
+      const botDir = join(fakeOrcaHome, 'bots', 'osaka');
+      mkdirSync(botDir, { recursive: true });
+      const osakaUuid = '88013dff-a4ab-47d6-868a-5f48c540d483';
+      writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: osakaUuid, name: '大阪大学' }), 'utf8');
+      const uuidPlan = mod.buildInstallPlan(
+        mod.parseArgs(['--bot', '大阪大学', '--orca-home', fakeOrcaHome, '--dry-run']),
+      );
+      expect(uuidPlan.botId).toBe(osakaUuid);
+      expect(uuidPlan.mcp?.command).toContain(`--bot-id "${osakaUuid}"`);
     } finally {
       rmSync(fakeOrcaHome, { recursive: true, force: true });
     }

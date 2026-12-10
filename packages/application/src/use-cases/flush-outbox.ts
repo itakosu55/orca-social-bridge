@@ -1,10 +1,15 @@
 import {
+  BOT_DIRECTORY_CONFIG_KEY,
   buildThinTriggerPayload,
   DebounceWindow,
   evaluateRoutingTable,
+  parseBotDirectoryConfig,
   parseRoutingTable,
   parseWebhookBotOptInConfig,
+  resolveBotDisplayName,
+  resolveCanonicalBotId,
   WEBHOOK_BOTS_CONFIG_KEY,
+  type BotDirectoryConfig,
   type DebounceTimingConfig,
   type RoutingTable,
 } from '@orca-social-bridge/domain';
@@ -135,8 +140,11 @@ export class FlushDueOutboxUseCase {
     startMs: number,
   ): Promise<FlushBatchOutcome | null> {
     let rawOptIn: unknown;
+    let rawDir: unknown;
     try {
-      rawOptIn = await this.deps.configRepo.getEntry<unknown>(WEBHOOK_BOTS_CONFIG_KEY);
+      const snap = await this.deps.configRepo.getSnapshot();
+      rawOptIn = snap.entries[WEBHOOK_BOTS_CONFIG_KEY];
+      rawDir = snap.entries[BOT_DIRECTORY_CONFIG_KEY];
     } catch (err) {
       return this.handleFailure(claimed, {
         error: sanitizeErrorMessage(err),
@@ -156,7 +164,25 @@ export class FlushDueOutboxUseCase {
           latencyMs: this.clock.nowMs() - startMs,
         });
       }
-      if (!optInConfig.optInBotIds.includes(claimed.targetBotId)) {
+      if (optInConfig.optInBotIds.includes(claimed.targetBotId)) {
+        return null;
+      }
+
+      let botDir: BotDirectoryConfig | null = null;
+      if (rawDir !== null && rawDir !== undefined) {
+        try {
+          botDir = parseBotDirectoryConfig(rawDir);
+        } catch {
+          botDir = null;
+        }
+      }
+
+      const canonicalTarget = resolveCanonicalBotId(claimed.targetBotId, botDir);
+      const isOptedIn = optInConfig.optInBotIds.some(
+        (id) => resolveCanonicalBotId(id, botDir) === canonicalTarget,
+      );
+
+      if (!isOptedIn) {
         return this.handleFailure(claimed, {
           error: `Webhook delivery blocked: target bot "${claimed.targetBotId}" is not opted in`,
           retryable: false,
@@ -274,11 +300,26 @@ export class FlushDueOutboxUseCase {
       this.recentContextLimit,
     );
 
+    let targetBotName: string | undefined;
+    try {
+      const rawDir = await this.deps.configRepo.getEntry<unknown>(BOT_DIRECTORY_CONFIG_KEY);
+      if (rawDir !== null && rawDir !== undefined) {
+        const parsedDir = parseBotDirectoryConfig(rawDir);
+        const resolved = resolveBotDisplayName(claimed.targetBotId, parsedDir);
+        if (resolved && resolved !== claimed.targetBotId) {
+          targetBotName = resolved;
+        }
+      }
+    } catch {
+      // Non-fatal: omit optional targetBotName if bot directory is absent or malformed
+    }
+
     const postContextFailure = await this.checkBotOptedIn(claimed, startMs);
     if (postContextFailure) return postContextFailure;
 
     const payload = buildThinTriggerPayload(claimed.windowState, {
       targetBotId: claimed.targetBotId,
+      targetBotName,
       maxDigestChars: this.maxDigestChars,
       recentContext,
       nowMs: startMs,

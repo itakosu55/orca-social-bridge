@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { CanonicalEnvelope } from './envelope.js';
+import { isValidOptInBotId } from './webhook-bots.js';
 
 export const LeafOperatorSchema = z.enum([
   'eq',
@@ -109,8 +110,16 @@ export const RoutingActionSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('deliver'),
-    targetBotId: z.string().min(1),
-    webhookRef: z.string().min(1),
+    targetBotId: z
+      .string()
+      .trim()
+      .min(1)
+      .refine(isValidOptInBotId, { message: 'Invalid target bot identifier' }),
+    webhookRef: z
+      .string()
+      .trim()
+      .min(1)
+      .refine(isValidOptInBotId, { message: 'Invalid webhook ref identifier' }),
     debouncePolicy: DebouncePolicySchema.optional(),
     deliverHandled: z.boolean().optional(),
   }),

@@ -1,4 +1,5 @@
 import type {
+  BotDirectoryEntry,
   CanonicalEnvelope,
   DebounceWindowState,
   HandlingStatus,
@@ -133,15 +134,37 @@ export interface TopologyResponse {
     entityId?: string;
   }>;
   webhookOptIn?: TopologyWebhookOptInSummary;
+  botDirectory?: Record<string, BotDirectoryEntry>;
   extension: ExtensionLiveStatus | null;
   pollers: PollerRuntimeState[];
   mcpClients: McpClientTelemetryRecord[];
   orca: {
     available: boolean;
-    bots: Array<{ name: string; status?: string }>;
-    automations: Array<{ id: string; name?: string; bot?: string; enabled: boolean; triggerType?: string }>;
-    webhooksByBot: Record<string, Array<{ id?: string; bot: string; name?: string; enabled?: boolean; target?: string }>>;
-    toolsByBot: Record<string, { bot: string; own: string[]; inherited: string[]; problems: string[] }>;
+    bots: Array<{ id?: string; name: string; status?: string }>;
+    automations: Array<{
+      id: string;
+      name?: string;
+      botId?: string;
+      bot?: string;
+      enabled: boolean;
+      triggerType?: string;
+    }>;
+    webhooksByBot: Record<
+      string,
+      Array<{
+        id?: string;
+        botId?: string;
+        bot: string;
+        automationId?: string;
+        name?: string;
+        enabled?: boolean;
+        target?: string;
+      }>
+    >;
+    toolsByBot: Record<
+      string,
+      { botId?: string; bot: string; own: string[]; inherited: string[]; problems: string[] }
+    >;
   };
   agent: {
     mcpServers: Array<{
@@ -183,6 +206,7 @@ export interface OutboxListResponse {
   ok: boolean;
   batches: OutboxBatchRecord[];
   counts: Record<OutboxBatchStatus, number>;
+  botDirectory?: Record<string, BotDirectoryEntry>;
 }
 
 export interface ObservedEntitiesPayload {
@@ -209,6 +233,7 @@ export interface RoutingRulesResponse {
   ok: boolean;
   revisionId: number;
   routingTable: RoutingTable;
+  botDirectory?: Record<string, BotDirectoryEntry>;
 }
 
 export interface DryRunResponse {
@@ -237,7 +262,11 @@ export interface WebhookTestRecord {
 
 export interface MaskedWebhookItem {
   botId: string;
+  botDisplayName?: string;
   webhookRef: string;
+  hookId?: string;
+  automationId?: string;
+  label?: string;
   optedIn?: boolean;
   urlConfigured: boolean;
   maskedUrl: string | null;
@@ -252,6 +281,7 @@ export interface WebhooksListResponse {
   ok: boolean;
   webhooks: MaskedWebhookItem[];
   optIn?: TopologyWebhookOptInSummary;
+  botDirectory?: Record<string, BotDirectoryEntry>;
 }
 
 export interface ConfigSnapshotResponse {

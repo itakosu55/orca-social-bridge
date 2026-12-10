@@ -36,7 +36,7 @@ import {
 } from '@/components/ui/sheet';
 import { useToast } from '@/components/ui/toast';
 import { useIsMobile } from '@/lib/use-mobile';
-import { formatDateTimeLocal } from '@/lib/utils';
+import { formatBotLabel, formatDateTimeLocal, mergeBotDirectories } from '@/lib/utils';
 
 const columnHelper = createColumnHelper<DeliveryEventRecord>();
 
@@ -149,6 +149,22 @@ export function MetricsAuditScreen() {
     },
   });
 
+  const botDirectory = React.useMemo(
+    () =>
+      mergeBotDirectories(
+        metricsQuery.data?.botDirectory,
+        mcpClientsQuery.data?.botDirectory,
+        auditQuery.data?.botDirectory,
+        dlqQuery.data?.botDirectory,
+      ),
+    [
+      metricsQuery.data?.botDirectory,
+      mcpClientsQuery.data?.botDirectory,
+      auditQuery.data?.botDirectory,
+      dlqQuery.data?.botDirectory,
+    ],
+  );
+
   const metrics = metricsQuery.data?.metrics ?? [];
   const allSources = React.useMemo(() => {
     const set = new Set<string>(['discord', 'google_chat', 'gmail', 'cle']);
@@ -166,8 +182,10 @@ export function MetricsAuditScreen() {
     for (const c of mcpClientsQuery.data?.clients ?? []) {
       set.add(c.botId);
     }
-    return [...set].sort();
-  }, [metrics, mcpClientsQuery.data]);
+    return [...set].sort((a, b) =>
+      formatBotLabel(a, botDirectory).localeCompare(formatBotLabel(b, botDirectory)),
+    );
+  }, [metrics, mcpClientsQuery.data, botDirectory]);
 
   const { hourlyData, kpiSummary } = React.useMemo(() => {
     const byHour = new Map<
@@ -254,12 +272,13 @@ export function MetricsAuditScreen() {
 
   const mcpChartData = React.useMemo(() => {
     return (mcpClientsQuery.data?.clients ?? []).map((c) => ({
-      botId: c.botId,
+      botId: formatBotLabel(c.botId, botDirectory),
+      rawBotId: c.botId,
       calls: c.totalCalls,
       errors: c.totalErrors,
       avgLatencyMs: c.avgLatencyMs,
     }));
-  }, [mcpClientsQuery.data]);
+  }, [mcpClientsQuery.data, botDirectory]);
 
   const filteredAuditEvents = React.useMemo(() => {
     const list = auditQuery.data?.events ?? [];
@@ -269,11 +288,12 @@ export function MetricsAuditScreen() {
       (ev) =>
         ev.source.toLowerCase().includes(q) ||
         (ev.targetBotId ?? '').toLowerCase().includes(q) ||
+        formatBotLabel(ev.targetBotId, botDirectory).toLowerCase().includes(q) ||
         (ev.conversationKey ?? '').toLowerCase().includes(q) ||
         ev.eventType.toLowerCase().includes(q) ||
         JSON.stringify(ev.detail).toLowerCase().includes(q),
     );
-  }, [auditQuery.data, searchText]);
+  }, [auditQuery.data, searchText, botDirectory]);
 
   const columns = React.useMemo(
     () => [
@@ -297,7 +317,14 @@ export function MetricsAuditScreen() {
       }),
       columnHelper.accessor('targetBotId', {
         header: 'Bot',
-        cell: (info) => <span className="font-semibold">{info.getValue() ?? '—'}</span>,
+        cell: (info) => {
+          const val = info.getValue();
+          return (
+            <span className="font-semibold" title={val ?? ''}>
+              {val ? formatBotLabel(val, botDirectory) : '—'}
+            </span>
+          );
+        },
       }),
       columnHelper.accessor('conversationKey', {
         header: 'Conversation',
@@ -333,7 +360,7 @@ export function MetricsAuditScreen() {
         ),
       }),
     ],
-    [],
+    [botDirectory],
   );
 
   const table = useReactTable({
@@ -463,7 +490,7 @@ export function MetricsAuditScreen() {
               <option value="">All Bots</option>
               {allBots.map((b) => (
                 <option key={b} value={b}>
-                  {b}
+                  {formatBotLabel(b, botDirectory)}
                 </option>
               ))}
             </NativeSelect>
@@ -563,7 +590,9 @@ export function MetricsAuditScreen() {
                   </div>
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="font-mono text-primary">[{batch.source}]</span>
-                    <span className="font-semibold">{batch.targetBotId}</span>
+                    <span className="font-semibold" title={batch.targetBotId}>
+                      {formatBotLabel(batch.targetBotId, botDirectory)}
+                    </span>
                   </div>
                   <div className="font-mono text-[11px] break-all text-foreground">
                     {batch.conversationKey}
@@ -635,7 +664,9 @@ export function MetricsAuditScreen() {
                       <td className="px-3 py-2 font-mono text-[11px]">
                         [{batch.source}] {batch.conversationKey}
                       </td>
-                      <td className="px-3 py-2 font-semibold">{batch.targetBotId}</td>
+                      <td className="px-3 py-2 font-semibold" title={batch.targetBotId}>
+                        {formatBotLabel(batch.targetBotId, botDirectory)}
+                      </td>
                       <td className="px-3 py-2 font-mono tabular-nums">{batch.attempts}</td>
                       <td className="px-3 py-2 text-red-600 dark:text-red-300 max-w-[260px] truncate">
                         {batch.lastError ?? '—'}
@@ -738,8 +769,8 @@ export function MetricsAuditScreen() {
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-semibold text-foreground">
-                          {ev.source} → {ev.targetBotId ?? '—'}
+                        <span className="font-mono font-semibold text-foreground" title={ev.targetBotId ?? ''}>
+                          {ev.source} → {ev.targetBotId ? formatBotLabel(ev.targetBotId, botDirectory) : '—'}
                         </span>
                         <span className="text-[11px] text-primary font-medium shrink-0">詳細</span>
                       </div>
@@ -873,8 +904,11 @@ export function MetricsAuditScreen() {
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-muted-foreground">Source / Bot</span>
-                <span className="font-mono">
-                  {selectedEvent.source} → {selectedEvent.targetBotId ?? '—'}
+                <span className="font-mono" title={selectedEvent.targetBotId ?? ''}>
+                  {selectedEvent.source} →{' '}
+                  {selectedEvent.targetBotId
+                    ? formatBotLabel(selectedEvent.targetBotId, botDirectory)
+                    : '—'}
                 </span>
               </div>
               {selectedEvent.conversationKey && (

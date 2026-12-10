@@ -1,9 +1,12 @@
 import {
+  BOT_DIRECTORY_CONFIG_KEY,
   buildThinTriggerPayload,
   DebounceWindow,
   evaluateRoutingTable,
+  parseBotDirectoryConfig,
   parseCanonicalEnvelope,
   parseRoutingTable,
+  resolveBotDisplayName,
   type CanonicalEnvelope,
   type RoutingDecision,
   type RoutingTable,
@@ -79,8 +82,23 @@ export class EvaluateRoutingDryRunUseCase {
         input.recentContextLimit ?? 10,
       );
 
+      let targetBotName: string | undefined;
+      try {
+        const rawDir = await this.deps.configRepo.getEntry<unknown>(BOT_DIRECTORY_CONFIG_KEY);
+        if (rawDir !== null && rawDir !== undefined) {
+          const parsedDir = parseBotDirectoryConfig(rawDir);
+          const resolved = resolveBotDisplayName(decision.action.targetBotId, parsedDir);
+          if (resolved && resolved !== decision.action.targetBotId) {
+            targetBotName = resolved;
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+
       previewPayload = buildThinTriggerPayload(window.snapshot(), {
         targetBotId: decision.action.targetBotId,
+        targetBotName,
         maxDigestChars: input.maxDigestChars,
         recentContext,
         nowMs,

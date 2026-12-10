@@ -1,7 +1,14 @@
 import {
+  BOT_DIRECTORY_CONFIG_KEY,
+  canonicalizeRoutingTable,
+  parseBotDirectoryConfig,
   parseRoutingTable,
   parseWebhookBotOptInConfig,
+  parseWebhookTargetsConfig,
+  resolveCanonicalBotId,
   WEBHOOK_BOTS_CONFIG_KEY,
+  WEBHOOK_TARGETS_CONFIG_KEY,
+  type BotDirectoryConfig,
 } from '@orca-social-bridge/domain';
 import type {
   ClockPort,
@@ -93,6 +100,48 @@ function validateKnownConfigEntries(entries: Record<string, unknown>): void {
   if (entries[WEBHOOK_BOTS_CONFIG_KEY] !== undefined) {
     parseWebhookBotOptInConfig(entries[WEBHOOK_BOTS_CONFIG_KEY]);
   }
+  if (entries[BOT_DIRECTORY_CONFIG_KEY] !== undefined) {
+    parseBotDirectoryConfig(entries[BOT_DIRECTORY_CONFIG_KEY]);
+  }
+  if (entries[WEBHOOK_TARGETS_CONFIG_KEY] !== undefined) {
+    parseWebhookTargetsConfig(entries[WEBHOOK_TARGETS_CONFIG_KEY]);
+  }
+}
+
+function canonicalizeEntriesAgainstBotDirectory(
+  entries: Record<string, unknown>,
+  directory: BotDirectoryConfig | null,
+): Record<string, unknown> {
+  if (!directory) return entries;
+  const next = structuredClone(entries);
+  const resolveBotId = (id: string) => resolveCanonicalBotId(id, directory);
+
+  if (next['routing.table'] !== undefined) {
+    try {
+      const table = parseRoutingTable(next['routing.table']);
+      const res = canonicalizeRoutingTable(table, { resolveBotId });
+      if (res.changed) {
+        next['routing.table'] = res.table;
+      }
+    } catch {
+      // Let validateKnownConfigEntries report invalid routing tables
+    }
+  }
+
+  if (next[WEBHOOK_BOTS_CONFIG_KEY] !== undefined) {
+    try {
+      const optIn = parseWebhookBotOptInConfig(next[WEBHOOK_BOTS_CONFIG_KEY]);
+      const canonicalIds = optIn.optInBotIds.map((id) => resolveBotId(id));
+      next[WEBHOOK_BOTS_CONFIG_KEY] = parseWebhookBotOptInConfig({
+        version: 1,
+        optInBotIds: canonicalIds,
+      });
+    } catch {
+      // Let validateKnownConfigEntries report invalid opt-in configs
+    }
+  }
+
+  return next;
 }
 
 export interface ManageConfigUseCaseDeps {
@@ -189,9 +238,34 @@ export class ManageConfigUseCase {
       throw new Error(`Config revision not found: ${input.targetRevisionId}`);
     }
 
+    const current = await this.deps.configRepo.getSnapshot();
+    let botDir: BotDirectoryConfig | null = null;
+    const rawDir = target.snapshot[BOT_DIRECTORY_CONFIG_KEY] ?? current.entries[BOT_DIRECTORY_CONFIG_KEY];
+    if (rawDir !== undefined) {
+      try {
+        botDir = parseBotDirectoryConfig(rawDir);
+      } catch {
+        botDir = null;
+      }
+    }
+
+    const nextSnapshot = canonicalizeEntriesAgainstBotDirectory(target.snapshot, botDir);
+    if (
+      nextSnapshot[BOT_DIRECTORY_CONFIG_KEY] === undefined &&
+      current.entries[BOT_DIRECTORY_CONFIG_KEY] !== undefined
+    ) {
+      nextSnapshot[BOT_DIRECTORY_CONFIG_KEY] = structuredClone(current.entries[BOT_DIRECTORY_CONFIG_KEY]);
+    }
+    if (
+      nextSnapshot[WEBHOOK_TARGETS_CONFIG_KEY] === undefined &&
+      current.entries[WEBHOOK_TARGETS_CONFIG_KEY] !== undefined
+    ) {
+      nextSnapshot[WEBHOOK_TARGETS_CONFIG_KEY] = structuredClone(current.entries[WEBHOOK_TARGETS_CONFIG_KEY]);
+    }
+
     return this.updateConfig({
-      expectedRevision: input.expectedRevision,
-      replaceEntries: target.snapshot,
+      expectedRevision: input.expectedRevision ?? current.revisionId,
+      replaceEntries: nextSnapshot,
       summary: input.summary ?? `Rollback to revision #${input.targetRevisionId}`,
     });
   }
@@ -238,9 +312,33 @@ export class ManageConfigUseCase {
       assertNoSecretsInValue(k, v);
     }
 
+    const current = await this.deps.configRepo.getSnapshot();
+    let botDir: BotDirectoryConfig | null = null;
+    const rawDir = entries[BOT_DIRECTORY_CONFIG_KEY] ?? current.entries[BOT_DIRECTORY_CONFIG_KEY];
+    if (rawDir !== undefined) {
+      try {
+        botDir = parseBotDirectoryConfig(rawDir);
+      } catch {
+        botDir = null;
+      }
+    }
+    const normalizedEntries = canonicalizeEntriesAgainstBotDirectory(entries, botDir);
+    if (
+      normalizedEntries[BOT_DIRECTORY_CONFIG_KEY] === undefined &&
+      current.entries[BOT_DIRECTORY_CONFIG_KEY] !== undefined
+    ) {
+      normalizedEntries[BOT_DIRECTORY_CONFIG_KEY] = structuredClone(current.entries[BOT_DIRECTORY_CONFIG_KEY]);
+    }
+    if (
+      normalizedEntries[WEBHOOK_TARGETS_CONFIG_KEY] === undefined &&
+      current.entries[WEBHOOK_TARGETS_CONFIG_KEY] !== undefined
+    ) {
+      normalizedEntries[WEBHOOK_TARGETS_CONFIG_KEY] = structuredClone(current.entries[WEBHOOK_TARGETS_CONFIG_KEY]);
+    }
+
     return this.updateConfig({
-      expectedRevision: options.expectedRevision,
-      replaceEntries: entries,
+      expectedRevision: options.expectedRevision ?? current.revisionId,
+      replaceEntries: normalizedEntries,
       summary: options.summary ?? `Imported Safe JSON config (source revision #${String(obj.revisionId ?? 'unknown')})`,
     });
   }

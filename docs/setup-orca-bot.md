@@ -35,7 +35,7 @@ node orca/scripts/install-to-bot.mjs --bot "連絡対応"
 これにより以下が実行されます：
 
 1. **スキル配置**: `orca/skills/social-reply-assistant/SKILL.md` を対象 Bot の実ホームディレクトリ（`~/.orca/bots/*/bot.json` から自動解決。例: `連絡対応` Bot の場合は `~/.orca/bots/bot/skills/social-reply-assistant/SKILL.md`）へコピー
-2. **読み取り専用 MCP サーバー登録**: `orca bot tools add` で `orca-social-bridge`（`--db-file <repo>/data/bridge.sqlite` を WAL `PRAGMA query_only=ON` で直接参照する読み取り専用 6 ツール: `list_conversations` / `list_spaces` / `get_recent_messages` / `get_message_context` / `search_messages` / `get_channel_coverage`）を登録（同一コマンドで既に登録済みの場合は自動でスキップ）
+2. **読み取り専用 MCP サーバー登録**: `orca bot tools add` で `orca-social-bridge`（`--db-file <repo>/data/bridge.sqlite --bot-id <Bot UUID>` を WAL `PRAGMA query_only=ON` で直接参照する読み取り専用 6 ツール: `list_conversations` / `list_spaces` / `get_recent_messages` / `get_message_context` / `search_messages` / `get_channel_coverage`）を登録（同一コマンドで既に登録済みの場合は自動でスキップ）。Bot 名を変更しても不変の Bot UUID で識別され続けます。
 3. **Webhook Automation 作成**: `orca automations create` で `webhook.call` トリガー（`where="body.platform = discord" subject-from=body.conversationKey pick=body.platform,...,body.timing`）の自動化を作成（対象 Bot に同名 Automation が既にある場合は自動でスキップ）
 
 > [!NOTE]

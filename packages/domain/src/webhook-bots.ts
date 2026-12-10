@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { WebhookTargetBinding } from './bot-directory.js';
 import type { RoutingTable } from './rules.js';
 
 export const WEBHOOK_BOTS_CONFIG_KEY = 'orca.webhook_bots' as const;
@@ -137,22 +138,26 @@ export function resolveEffectiveWebhookBotOptIn(params: {
 export function collectVaultWebhookBots(
   secretMetadata: ReadonlyArray<{ key: string; configured: boolean }>,
   webhookRefToBot: ReadonlyMap<string, string> = new Map(),
+  webhookTargets: Readonly<Record<string, WebhookTargetBinding>> = {},
 ): { vaultWebhookBots: Set<string>; vaultSecretBots: Set<string> } {
   const vaultWebhookBots = new Set<string>();
   const vaultSecretBots = new Set<string>();
+
+  const resolveBot = (ref: string): string =>
+    webhookTargets[ref]?.botId ?? webhookRefToBot.get(ref) ?? ref;
 
   for (const meta of secretMetadata) {
     if (!meta.configured) continue;
     const urlMatch = /^webhook\.(.+)\.url$/.exec(meta.key);
     if (urlMatch) {
       const ref = urlMatch[1]!;
-      vaultWebhookBots.add(webhookRefToBot.get(ref) ?? ref);
+      vaultWebhookBots.add(resolveBot(ref));
       continue;
     }
     const secMatch = /^webhook\.(.+)\.secret$/.exec(meta.key);
     if (secMatch) {
       const ref = secMatch[1]!;
-      vaultSecretBots.add(webhookRefToBot.get(ref) ?? ref);
+      vaultSecretBots.add(resolveBot(ref));
     }
   }
 

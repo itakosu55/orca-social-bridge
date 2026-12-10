@@ -91,6 +91,7 @@ import {
   InMemoryDomainEventBus,
   IngestEnvelopeUseCase,
   ManageConfigUseCase,
+  OptimisticConcurrencyError,
   PollingScheduler,
   ReconcileOutboxRoutingUseCase,
   ReplayOutboxBatchUseCase,
@@ -100,17 +101,25 @@ import {
   type WebhookSinkPort,
 } from '@orca-social-bridge/application';
 import {
+  BOT_DIRECTORY_CONFIG_KEY,
   DebounceWindow,
+  parseBotDirectoryConfig,
   parseRoutingTable,
   parseWebhookBotOptInConfig,
+  parseWebhookTargetsConfig,
+  resolveCanonicalBotId,
   WEBHOOK_BOTS_CONFIG_KEY,
+  WEBHOOK_TARGETS_CONFIG_KEY,
   type CanonicalEnvelope,
 } from '@orca-social-bridge/domain';
 import {
+  BOT_ID_CANONICAL_MIGRATION_NAME,
   ensureWebhookBotOptInMigrated,
   FileSecretVault,
+  hasLegacyBotReferences,
   LEGACY_MIGRATION_NAME,
   LegacyConfigMigrator,
+  migrateToCanonicalBotIds,
   migrateV2ControlPlaneSchema,
   SqliteConfigRepository,
   SqliteOutboxRepository,
@@ -1033,7 +1042,16 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     };
   }
   const v2McpServer = new McpHistoryServer(v2McpDataProvider);
-  const v2McpRegistry = new McpClientRegistry(v2TelemetryRepo, v2NowMs);
+  const v2McpRegistry = new McpClientRegistry(v2TelemetryRepo, v2NowMs, (rawBotId) => {
+    try {
+      const rawDir = v2ConfigRepo.getEntry<unknown>(BOT_DIRECTORY_CONFIG_KEY);
+      if (rawDir === null || rawDir === undefined) return rawBotId;
+      const dir = parseBotDirectoryConfig(rawDir);
+      return resolveCanonicalBotId(rawBotId, dir);
+    } catch {
+      return rawBotId;
+    }
+  });
 
   const resolvedAuthStateFile =
     deps.authStateFile !== undefined ? deps.authStateFile : (config.authStateFile ?? null);
@@ -1077,6 +1095,71 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         return parseWebhookBotOptInConfig(stored);
       } catch {
         return null;
+      }
+    },
+    getBotDirectory: () => {
+      const stored = v2ConfigRepo.getEntry<unknown>(BOT_DIRECTORY_CONFIG_KEY);
+      if (stored === null || stored === undefined) return null;
+      try {
+        return parseBotDirectoryConfig(stored);
+      } catch {
+        return null;
+      }
+    },
+    getWebhookTargets: () => {
+      const stored = v2ConfigRepo.getEntry<unknown>(WEBHOOK_TARGETS_CONFIG_KEY);
+      if (stored === null || stored === undefined) return null;
+      try {
+        return parseWebhookTargetsConfig(stored);
+      } catch {
+        return null;
+      }
+    },
+    onBotDirectorySync: async (bots) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const snap = v2ConfigRepo.getSnapshot();
+        const existingRaw = snap.entries[BOT_DIRECTORY_CONFIG_KEY];
+        let existingBots: Record<string, ReturnType<typeof parseBotDirectoryConfig>['bots'][string]> = {};
+        if (existingRaw !== undefined) {
+          try {
+            existingBots = parseBotDirectoryConfig(existingRaw).bots;
+          } catch {
+            existingBots = {};
+          }
+        }
+        const merged = { ...structuredClone(existingBots) };
+        for (const [id, syncedEntry] of Object.entries(bots)) {
+          const prev = Object.hasOwn(merged, id) ? merged[id] : undefined;
+          if (!prev || syncedEntry.updatedAt >= prev.updatedAt) {
+            merged[id] = {
+              ...syncedEntry,
+              aliases: [
+                ...new Set([...(prev?.aliases ?? []), ...syncedEntry.aliases]),
+              ].filter((a) => a !== syncedEntry.currentName),
+            };
+          }
+        }
+        const nextEntries = {
+          ...structuredClone(snap.entries),
+          [BOT_DIRECTORY_CONFIG_KEY]: {
+            version: 1,
+            bots: merged,
+          },
+        };
+        try {
+          v2ConfigRepo.commitSnapshot({
+            expectedRevision: snap.revisionId,
+            entries: nextEntries,
+            summary: 'Synced Orca Bot directory',
+            changedAt: new Date(v2NowMs()).toISOString(),
+          });
+          return;
+        } catch (err) {
+          if (err instanceof OptimisticConcurrencyError && attempt < 2) {
+            continue;
+          }
+          throw err;
+        }
       }
     },
     getVaultSecretsMetadata: () => v2SecretVault.listMetadata(),
@@ -3384,6 +3467,34 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         logger.info(
           `v2 Webhook 対象 Bot オプトインを引き継ぎました (bots=${optInMig.optInBotIds.join(', ') || 'none'})`,
         );
+      }
+      if (config.dbFile && config.dbFile !== ':memory:') {
+        const alreadyBotIdMigrated = Boolean(
+          v2Db.prepare('SELECT 1 FROM v2_migrations WHERE name = ?').get(BOT_ID_CANONICAL_MIGRATION_NAME),
+        );
+        if (!alreadyBotIdMigrated) {
+          const needsDiscovery = hasLegacyBotReferences(v2Db, v2SecretVault);
+          const discovered = needsDiscovery
+            ? await v2TopologyInspector.discoverBotsWithWebhooks()
+            : { orcaCliAvailable: true, partialDiscovery: false, bots: [] };
+          const botIdMig = migrateToCanonicalBotIds({
+            db: v2Db,
+            secretVault: v2SecretVault,
+            discoveredBots: discovered.bots,
+            orcaCliAvailable: discovered.orcaCliAvailable,
+            partialDiscovery: discovered.partialDiscovery,
+            nowMs: v2NowMs,
+          });
+          if (botIdMig.applied) {
+            logger.info(
+              `v2 Bot ID 正規化マイグレーションを完了しました (bots=${Object.keys(botIdMig.migratedBotMappings).length}, refs=${Object.keys(botIdMig.migratedWebhookRefs).length}, outbox=${botIdMig.updatedOutboxBatches}, events=${botIdMig.updatedDeliveryEvents}, metrics=${botIdMig.mergedMetricRows})`,
+            );
+          } else if (botIdMig.deferredReason) {
+            logger.warn(
+              `v2 Bot ID 正規化マイグレーションを保留しました (${botIdMig.deferredReason}, unresolved=${botIdMig.unresolvedRefs.length})`,
+            );
+          }
+        }
       }
       attachmentManager.start();
       tracker.start();

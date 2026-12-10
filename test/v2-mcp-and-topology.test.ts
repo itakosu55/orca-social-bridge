@@ -427,7 +427,7 @@ describe('Daemon /mcp telemetry, McpDaemonProxyHandler & OrcaTopologyInspector',
     expect(snap.orca.bots).toEqual([{ id: 'bot-uuid-1', name: 'Router Bot', status: 'active' }]);
     expect(snap.orca.automations[0]?.bot).toBe('Router Bot');
     expect(snap.orca.automations[0]?.triggerType).toBe('webhook');
-    expect(snap.orca.webhooksByBot['Router Bot']?.[0]?.id).toBe('wh_12345');
+    expect(snap.orca.webhooksByBot['bot-uuid-1']?.[0]?.id).toBe('wh_12345');
     expect(snap.warnings.filter((w) => w.code === 'rule_target_missing_vault_webhook')).toHaveLength(0);
     expect(snap.nodes.some((n) => n.id === 'bot:default')).toBe(false);
   });

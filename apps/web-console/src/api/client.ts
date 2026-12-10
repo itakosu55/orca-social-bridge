@@ -4,7 +4,12 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/browser';
-import type { CanonicalEnvelope, RoutingTable, StorageRetentionPolicy } from '@orca-social-bridge/domain';
+import type {
+  BotDirectoryEntry,
+  CanonicalEnvelope,
+  RoutingTable,
+  StorageRetentionPolicy,
+} from '@orca-social-bridge/domain';
 import type {
   AuthProvidersResponse,
   AuthStatusResponse,
@@ -146,7 +151,11 @@ export const api = {
     ),
 
   getMcpClients: () =>
-    apiFetch<{ ok: boolean; clients: McpClientTelemetryRecord[] }>('/v2/mcp/clients'),
+    apiFetch<{
+      ok: boolean;
+      clients: McpClientTelemetryRecord[];
+      botDirectory?: Record<string, BotDirectoryEntry>;
+    }>('/v2/mcp/clients'),
 
   getOutbox: (status?: string, limit = 100) => {
     const params = new URLSearchParams({ limit: String(limit) });
@@ -224,17 +233,25 @@ export const api = {
         ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       }),
     }),
-  updateWebhook: (botId: string, payload: { url?: string; signingSecret?: string }) =>
-    apiFetch<{ ok: boolean; botId: string; webhook: MaskedWebhookItem | null }>(
-      `/v2/webhooks/${encodeURIComponent(botId)}`,
+  updateWebhook: (
+    webhookRef: string,
+    payload: { url?: string; signingSecret?: string; botId?: string },
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      botId: string;
+      webhookRef?: string;
+      webhook: MaskedWebhookItem | null;
+    }>(
+      `/v2/webhooks/${encodeURIComponent(webhookRef)}`,
       {
         method: 'PUT',
         body: JSON.stringify(payload),
       },
     ),
-  testWebhook: (botId: string) =>
-    apiFetch<WebhookTestRecord & { botId: string }>(
-      `/v2/webhooks/${encodeURIComponent(botId)}/test`,
+  testWebhook: (webhookRef: string) =>
+    apiFetch<WebhookTestRecord & { botId: string; webhookRef?: string; botDisplayName?: string }>(
+      `/v2/webhooks/${encodeURIComponent(webhookRef)}/test`,
       {
         method: 'POST',
       },
@@ -333,6 +350,7 @@ export const api = {
       fromBucketHour: string;
       toBucketHour: string | null;
       metrics: MetricsHourlyRecord[];
+      botDirectory?: Record<string, BotDirectoryEntry>;
     }>(`/v2/metrics?${params.toString()}`);
   },
   getAuditEvents: (opts: {
@@ -345,7 +363,12 @@ export const api = {
     if (opts.source) params.set('source', opts.source);
     if (opts.targetBotId) params.set('targetBotId', opts.targetBotId);
     if (opts.eventType) params.set('eventType', opts.eventType);
-    return apiFetch<{ ok: boolean; count: number; events: DeliveryEventRecord[] }>(
+    return apiFetch<{
+      ok: boolean;
+      count: number;
+      events: DeliveryEventRecord[];
+      botDirectory?: Record<string, BotDirectoryEntry>;
+    }>(
       `/v2/audit-events?${params.toString()}`,
     );
   },

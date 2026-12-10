@@ -3,17 +3,26 @@ import { existsSync, statSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  BOT_DIRECTORY_CONFIG_KEY,
   collectVaultWebhookBots,
   DebounceWindow,
   extractDeliverTargetsFromRoutingTable,
+  extractOrcaHookIdFromUrl,
   isValidOptInBotId,
+  parseBotDirectoryConfig,
   parseRoutingTable,
   parseWebhookBotOptInConfig,
+  parseWebhookTargetsConfig,
+  resolveBotDisplayName,
+  resolveCanonicalBotId,
   resolveEffectiveWebhookBotOptIn,
   StorageRetentionPolicySchema,
   WEBHOOK_BOTS_CONFIG_KEY,
+  WEBHOOK_TARGETS_CONFIG_KEY,
+  type BotDirectoryEntry,
   type RoutingTable,
   type ThinTriggerPayload,
+  type WebhookTargetBinding,
 } from '@orca-social-bridge/domain';
 import {
   OptimisticConcurrencyError,
@@ -130,15 +139,6 @@ async function readJsonBody(
   } catch {
     return { ok: false, status: 400, error: 'invalid_json' };
   }
-}
-
-function isValidBotId(botId: string): boolean {
-  const trimmed = botId.trim();
-  return (
-    trimmed.length > 0 &&
-    !trimmed.includes('..') &&
-    /^[a-zA-Z0-9 ._-]{1,64}$/.test(trimmed)
-  );
 }
 
 function safeDecodePathParam(raw: string): string | null {
@@ -605,10 +605,12 @@ export class V2HttpRouter {
       const snap = await this.ctx.manageConfig.getSnapshot();
       const rawTable = snap.entries['routing.table'];
       const routingTable = rawTable ? parseRoutingTable(rawTable) : DEFAULT_ROUTING_TABLE;
+      const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
       sendJson(res, 200, {
         ok: true,
         revisionId: snap.revisionId,
         routingTable,
+        botDirectory,
       });
       return true;
     }
@@ -640,10 +642,12 @@ export class V2HttpRouter {
           summary,
         });
         const reconcileError = await this.finalizeCommittedConfigUpdate();
+        const botDirectory = this.extractBotDirectoryFromEntries(revision.snapshot);
         sendJson(res, 200, {
           ok: true,
           revisionId: revision.revisionId,
           routingTable: parsedTable,
+          botDirectory,
           ...(reconcileError ? { reconcileError } : {}),
         });
       } catch (err) {
@@ -703,8 +707,8 @@ export class V2HttpRouter {
 
     // Webhooks management
     if (path === '/v2/webhooks' && method === 'GET') {
-      const { webhooks, optIn } = await this.buildMaskedWebhooksList();
-      sendJson(res, 200, { ok: true, webhooks, optIn });
+      const { webhooks, optIn, botDirectory } = await this.buildMaskedWebhooksList();
+      sendJson(res, 200, { ok: true, webhooks, optIn, botDirectory });
       return true;
     }
 
@@ -715,7 +719,7 @@ export class V2HttpRouter {
         sendJson(res, 400, { ok: false, error: 'invalid_bot_id' });
         return true;
       }
-      const normalizedBotId = botId.trim();
+      const rawNormalizedBotId = botId.trim();
       const bodyRes = await readJsonBody(req);
       if (!bodyRes.ok) {
         sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
@@ -744,6 +748,9 @@ export class V2HttpRouter {
 
       try {
         const snap = await this.ctx.manageConfig.getSnapshot();
+        const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
+        const webhookTargets = this.extractWebhookTargetsFromEntries(snap.entries);
+        const normalizedBotId = resolveCanonicalBotId(rawNormalizedBotId, botDirectory);
         let ruleTargetBots = new Set<string>();
         let webhookRefToBot = new Map<string, string>();
         const rawTable = snap.entries['routing.table'];
@@ -751,8 +758,10 @@ export class V2HttpRouter {
           try {
             const parsedTable = parseRoutingTable(rawTable);
             const extracted = extractDeliverTargetsFromRoutingTable(parsedTable);
-            ruleTargetBots = extracted.ruleTargetBots;
-            webhookRefToBot = extracted.webhookRefToBot;
+            ruleTargetBots = new Set([...extracted.ruleTargetBots].map((id) => resolveCanonicalBotId(id, botDirectory)));
+            for (const [ref, target] of extracted.webhookRefToBot.entries()) {
+              webhookRefToBot.set(ref, resolveCanonicalBotId(target, botDirectory));
+            }
           } catch {
             // Ignore malformed routing table
           }
@@ -760,6 +769,7 @@ export class V2HttpRouter {
         const { vaultWebhookBots } = collectVaultWebhookBots(
           this.ctx.secretVault.listMetadata(),
           webhookRefToBot,
+          webhookTargets,
         );
         let storedOptIn: unknown = snap.entries[WEBHOOK_BOTS_CONFIG_KEY];
         if (storedOptIn !== undefined && storedOptIn !== null) {
@@ -770,7 +780,7 @@ export class V2HttpRouter {
           vaultWebhookBots,
           ruleTargetBots,
         });
-        const nextSet = new Set(current.optInBotIds);
+        const nextSet = new Set(current.optInBotIds.map((id) => resolveCanonicalBotId(id, botDirectory)));
         if (optedIn) {
           nextSet.add(normalizedBotId);
         } else {
@@ -780,15 +790,17 @@ export class V2HttpRouter {
           version: 1,
           optInBotIds: [...nextSet].sort((a, b) => a.localeCompare(b)),
         });
+        const displayName = resolveBotDisplayName(normalizedBotId, botDirectory);
         const revision = await this.ctx.manageConfig.updateConfig({
           expectedRevision: expectedRevision ?? snap.revisionId,
           patch: { [WEBHOOK_BOTS_CONFIG_KEY]: nextConfig },
-          summary: `${optedIn ? 'Opted in' : 'Opted out'} webhook bot "${normalizedBotId}"`,
+          summary: `${optedIn ? 'Opted in' : 'Opted out'} webhook bot "${displayName}" (${normalizedBotId})`,
         });
         this.ctx.topologyInspector.invalidateCache();
         sendJson(res, 200, {
           ok: true,
           botId: normalizedBotId,
+          botDisplayName: displayName,
           optedIn,
           revisionId: revision.revisionId,
           webhookOptIn: {
@@ -812,35 +824,53 @@ export class V2HttpRouter {
       const normalizedRef = botId.trim();
       const creds = this.ctx.secretVault.resolveWebhookTarget(normalizedRef);
       if (!creds) {
-        sendJson(res, 404, { ok: false, error: `Webhook not configured for bot "${botId}"` });
+        sendJson(res, 404, { ok: false, error: `Webhook not configured for ref "${normalizedRef}"` });
         return true;
       }
+
+      const snap = await this.ctx.manageConfig.getSnapshot();
+      const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
+      const webhookTargets = this.extractWebhookTargetsFromEntries(snap.entries);
+      let resolvedBotId = webhookTargets[normalizedRef]?.botId ?? resolveCanonicalBotId(normalizedRef, botDirectory);
+      if (resolvedBotId === normalizedRef && snap.entries['routing.table']) {
+        try {
+          const table = parseRoutingTable(snap.entries['routing.table']);
+          const mapped = extractDeliverTargetsFromRoutingTable(table).webhookRefToBot.get(normalizedRef);
+          if (mapped) resolvedBotId = resolveCanonicalBotId(mapped, botDirectory);
+        } catch {
+          // Ignore malformed routing table
+        }
+      }
+      const targetBotName = resolveBotDisplayName(resolvedBotId, botDirectory);
 
       const nowMs = this.nowMsFn();
       const testPayload: ThinTriggerPayload = {
         schemaVersion: 2,
         platform: 'system',
         source: 'system',
-        conversationKey: `system:webhook_test:${botId}`,
-        targetBotId: botId,
+        conversationKey: `system:webhook_test:${resolvedBotId}`,
+        targetBotId: resolvedBotId,
+        ...(targetBotName && targetBotName !== resolvedBotId ? { targetBotName } : {}),
         handlingStatus: 'informational',
         requiresReplyDraft: false,
         triggerCount: 0,
         digest: [
           'source: "system"',
-          `target_bot: ${JSON.stringify(botId)}`,
+          `target_bot: ${JSON.stringify(targetBotName || resolvedBotId)}`,
+          `target_bot_id: ${JSON.stringify(resolvedBotId)}`,
+          `webhook_ref: ${JSON.stringify(normalizedRef)}`,
           'event: "webhook_test"',
           `tested_at: ${JSON.stringify(new Date(nowMs).toISOString())}`,
         ].join('\n'),
       };
 
       const deliverRes = await this.liveTestSink.deliver({
-        batchId: `test_${botId}_${nowMs}`,
-        webhookRef: botId,
+        batchId: `test_${normalizedRef}_${nowMs}`,
+        webhookRef: normalizedRef,
         url: creds.url,
         signingSecret: creds.signingSecret,
         payload: testPayload,
-        idempotencyKey: `test_${botId}_${nowMs}`,
+        idempotencyKey: `test_${normalizedRef}_${nowMs}`,
       });
 
       const record: WebhookTestRecord = {
@@ -850,10 +880,12 @@ export class V2HttpRouter {
         ...(deliverRes.error ? { error: deliverRes.error } : {}),
         testedAt: new Date(nowMs).toISOString(),
       };
-      this.webhookTests.set(botId, record);
+      this.webhookTests.set(normalizedRef, record);
 
       sendJson(res, deliverRes.ok ? 200 : 502, {
-        botId,
+        botId: resolvedBotId,
+        webhookRef: normalizedRef,
+        botDisplayName: targetBotName,
         ...record,
       });
       return true;
@@ -861,12 +893,12 @@ export class V2HttpRouter {
 
     const webhookBotMatch = /^\/v2\/webhooks\/([^/]+)$/.exec(path);
     if (webhookBotMatch && method === 'PUT') {
-      const rawBotId = safeDecodePathParam(webhookBotMatch[1]!);
-      if (rawBotId === null || !isValidOptInBotId(rawBotId)) {
+      const rawRef = safeDecodePathParam(webhookBotMatch[1]!);
+      if (rawRef === null || !isValidOptInBotId(rawRef)) {
         sendJson(res, 400, { ok: false, error: 'invalid_bot_id' });
         return true;
       }
-      const botId = rawBotId.trim();
+      const webhookRef = rawRef.trim();
       const bodyRes = await readJsonBody(req);
       if (!bodyRes.ok) {
         sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
@@ -884,10 +916,13 @@ export class V2HttpRouter {
           : typeof obj.secret === 'string'
             ? obj.secret.trim()
             : undefined;
+      const explicitBotId =
+        typeof obj.botId === 'string' && isValidOptInBotId(obj.botId) ? obj.botId.trim() : undefined;
 
+      let extractedHookId: string | null = null;
       if (rawUrl !== undefined) {
         if (rawUrl.length === 0) {
-          this.ctx.secretVault.deleteSecret(webhookUrlSecretKey(botId));
+          this.ctx.secretVault.deleteSecret(webhookUrlSecretKey(webhookRef));
         } else {
           try {
             const parsed = new URL(rawUrl);
@@ -898,13 +933,14 @@ export class V2HttpRouter {
             sendJson(res, 400, { ok: false, error: 'invalid_webhook_url' });
             return true;
           }
-          this.ctx.secretVault.setSecret(webhookUrlSecretKey(botId), rawUrl);
+          extractedHookId = extractOrcaHookIdFromUrl(rawUrl);
+          this.ctx.secretVault.setSecret(webhookUrlSecretKey(webhookRef), rawUrl);
         }
       }
 
       if (rawSecret !== undefined) {
         if (rawSecret.length === 0) {
-          this.ctx.secretVault.deleteSecret(webhookSigningSecretKey(botId));
+          this.ctx.secretVault.deleteSecret(webhookSigningSecretKey(webhookRef));
         } else {
           try {
             decodeWebhookSecret(rawSecret);
@@ -912,17 +948,116 @@ export class V2HttpRouter {
             sendJson(res, 400, { ok: false, error: 'invalid_signing_secret' });
             return true;
           }
-          this.ctx.secretVault.setSecret(webhookSigningSecretKey(botId), rawSecret);
+          this.ctx.secretVault.setSecret(webhookSigningSecretKey(webhookRef), rawSecret);
+        }
+      }
+
+      let metadataSaved = true;
+      let metadataUpdated = false;
+      if (explicitBotId || extractedHookId) {
+        metadataSaved = false;
+        let lastMetadataError: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            const snap = await this.ctx.manageConfig.getSnapshot();
+            const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
+            const existingTargets = this.extractWebhookTargetsFromEntries(snap.entries);
+            const prevBinding = existingTargets[webhookRef];
+            let routingBotId: string | undefined;
+            const rawRouting = snap.entries['routing.table'];
+            if (rawRouting !== undefined) {
+              try {
+                const parsedRouting = parseRoutingTable(rawRouting);
+                routingBotId = extractDeliverTargetsFromRoutingTable(parsedRouting).webhookRefToBot.get(webhookRef);
+              } catch {
+                // Ignore malformed routing.table while computing fallback binding
+              }
+            }
+
+            let resolvedBotId: string | undefined;
+            if (explicitBotId) {
+              resolvedBotId = resolveCanonicalBotId(explicitBotId, botDirectory);
+            } else if (prevBinding?.botId) {
+              resolvedBotId = resolveCanonicalBotId(prevBinding.botId, botDirectory);
+            } else if (routingBotId) {
+              resolvedBotId = resolveCanonicalBotId(routingBotId, botDirectory);
+            } else {
+              const canonFromRef = resolveCanonicalBotId(webhookRef, botDirectory);
+              if (
+                canonFromRef !== webhookRef ||
+                Object.hasOwn(botDirectory, webhookRef)
+              ) {
+                resolvedBotId = canonFromRef;
+              }
+            }
+
+            if (!resolvedBotId) {
+              // No known Bot association yet (e.g. URL-only save for a custom ref before rules/botId).
+              // Avoid fabricating botId = webhookRef; preserve existing routing assignment until set.
+              metadataSaved = true;
+              break;
+            }
+
+            const nowIso = new Date(this.nowMsFn()).toISOString();
+            const nextTargets: Record<string, WebhookTargetBinding> = {
+              ...existingTargets,
+              [webhookRef]: {
+                ...(prevBinding ?? {}),
+                webhookRef,
+                botId: resolvedBotId,
+                ...(extractedHookId
+                  ? { hookId: extractedHookId }
+                  : prevBinding?.hookId
+                    ? { hookId: prevBinding.hookId }
+                    : {}),
+                updatedAt: nowIso,
+              },
+            };
+            await this.ctx.manageConfig.updateConfig({
+              expectedRevision: snap.revisionId,
+              patch: {
+                [WEBHOOK_TARGETS_CONFIG_KEY]: {
+                  version: 1,
+                  targets: nextTargets,
+                },
+              },
+              summary: `Updated webhook target metadata for ref "${webhookRef}"`,
+            });
+            metadataSaved = true;
+            metadataUpdated = true;
+            break;
+          } catch (err) {
+            lastMetadataError = err;
+            if (err instanceof OptimisticConcurrencyError && attempt < 2) {
+              continue;
+            }
+            break;
+          }
+        }
+        if (!metadataSaved) {
+          this.ctx.topologyInspector.invalidateCache();
+          sendJson(res, lastMetadataError instanceof OptimisticConcurrencyError ? 409 : 500, {
+            ok: false,
+            error: 'webhook_target_metadata_save_failed',
+            secretSaved: true,
+            metadataSaved: false,
+            retryable: true,
+            webhookRef,
+          });
+          return true;
         }
       }
 
       this.ctx.topologyInspector.invalidateCache();
       const { webhooks } = await this.buildMaskedWebhooksList();
-      const updated =
-        webhooks.find((w) => w.webhookRef === botId) ??
-        webhooks.find((w) => w.botId === botId) ??
-        null;
-      sendJson(res, 200, { ok: true, botId, webhook: updated });
+      const updated = webhooks.find((w) => w.webhookRef === webhookRef) ?? null;
+      sendJson(res, 200, {
+        ok: true,
+        botId: updated?.botId ?? explicitBotId ?? webhookRef,
+        webhookRef,
+        ...(metadataUpdated ? { metadataSaved: true } : {}),
+        webhook: updated,
+      });
       return true;
     }
 
@@ -948,10 +1083,13 @@ export class V2HttpRouter {
         }
       }
       allBatches.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const snap = await this.ctx.manageConfig.getSnapshot();
+      const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
       sendJson(res, 200, {
         ok: true,
         batches: allBatches.slice(0, limit),
         counts,
+        botDirectory,
       });
       return true;
     }
@@ -1284,12 +1422,15 @@ export class V2HttpRouter {
         fromBucketHour,
         toBucketHour: toBucket,
       });
+      const snap = await this.ctx.manageConfig.getSnapshot();
+      const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
       sendJson(res, 200, {
         ok: true,
         hours,
         fromBucketHour,
         toBucketHour: toBucket ?? null,
         metrics,
+        botDirectory,
       });
       return true;
     }
@@ -1306,14 +1447,21 @@ export class V2HttpRouter {
         eventType: eventTypeRaw as DeliveryEventType | undefined,
         limit,
       });
-      sendJson(res, 200, { ok: true, count: events.length, events });
+      const snap = await this.ctx.manageConfig.getSnapshot();
+      const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
+      sendJson(res, 200, { ok: true, count: events.length, events, botDirectory });
       return true;
     }
 
     // MCP Clients Telemetry
     if (path === '/v2/mcp/clients' && method === 'GET') {
-      const clients = this.ctx.mcpRegistry.listClients();
-      sendJson(res, 200, { ok: true, clients });
+      const snap = await this.ctx.manageConfig.getSnapshot();
+      const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
+      const clients = this.ctx.mcpRegistry.listClients().map((c) => ({
+        ...c,
+        botDisplayName: resolveBotDisplayName(c.botId, botDirectory),
+      }));
+      sendJson(res, 200, { ok: true, clients, botDirectory });
       return true;
     }
 
@@ -1491,10 +1639,42 @@ export class V2HttpRouter {
     }
   }
 
+  private extractBotDirectoryFromEntries(
+    entries: Record<string, unknown>,
+  ): Record<string, BotDirectoryEntry> {
+    const rawDir = entries[BOT_DIRECTORY_CONFIG_KEY];
+    if (rawDir !== undefined && rawDir !== null) {
+      try {
+        return parseBotDirectoryConfig(rawDir).bots;
+      } catch {
+        // Ignore malformed directory
+      }
+    }
+    return {};
+  }
+
+  private extractWebhookTargetsFromEntries(
+    entries: Record<string, unknown>,
+  ): Record<string, WebhookTargetBinding> {
+    const rawTargets = entries[WEBHOOK_TARGETS_CONFIG_KEY];
+    if (rawTargets !== undefined && rawTargets !== null) {
+      try {
+        return parseWebhookTargetsConfig(rawTargets).targets;
+      } catch {
+        // Ignore malformed webhook targets
+      }
+    }
+    return {};
+  }
+
   private async buildMaskedWebhooksList(): Promise<{
     webhooks: Array<{
       botId: string;
+      botDisplayName: string;
       webhookRef: string;
+      hookId?: string;
+      automationId?: string;
+      label?: string;
       optedIn: boolean;
       urlConfigured: boolean;
       maskedUrl: string | null;
@@ -1509,6 +1689,7 @@ export class V2HttpRouter {
       optInBotIds: string[];
       error?: string;
     };
+    botDirectory: Record<string, BotDirectoryEntry>;
   }> {
     const metadata = this.ctx.secretVault.listMetadata();
     const byBot = new Map<
@@ -1562,6 +1743,10 @@ export class V2HttpRouter {
     // Surface every webhookRef referenced in routing rules (including missing non-bot refs such as "google_chat")
     const referencedByBotsMap = new Map<string, Set<string>>();
     const snap = await this.ctx.manageConfig.getSnapshot();
+    const botDirectory = this.extractBotDirectoryFromEntries(snap.entries);
+    const webhookTargets = this.extractWebhookTargetsFromEntries(snap.entries);
+    const canonBot = (id: string) => resolveCanonicalBotId(id, botDirectory);
+
     let ruleTargetBots = new Set<string>();
     let webhookRefToBot = new Map<string, string>();
     const rawTable = snap.entries['routing.table'];
@@ -1569,10 +1754,13 @@ export class V2HttpRouter {
       try {
         const table = parseRoutingTable(rawTable);
         const extracted = extractDeliverTargetsFromRoutingTable(table);
-        ruleTargetBots = extracted.ruleTargetBots;
-        webhookRefToBot = extracted.webhookRefToBot;
+        ruleTargetBots = new Set([...extracted.ruleTargetBots].map(canonBot));
+        for (const [ref, botId] of extracted.webhookRefToBot.entries()) {
+          webhookRefToBot.set(ref, canonBot(botId));
+        }
 
-        const addRuleTarget = (targetBotId: string, webhookRef: string) => {
+        const addRuleTarget = (rawTargetBotId: string, webhookRef: string) => {
+          const targetBotId = canonBot(rawTargetBotId);
           let botSet = referencedByBotsMap.get(webhookRef);
           if (!botSet) {
             botSet = new Set<string>();
@@ -1605,7 +1793,14 @@ export class V2HttpRouter {
       }
     }
 
-    const { vaultWebhookBots } = collectVaultWebhookBots(metadata, webhookRefToBot);
+    for (const [ref, binding] of Object.entries(webhookTargets)) {
+      const resolvedBotId = canonBot(binding.botId);
+      if (!webhookRefToBot.has(ref)) {
+        webhookRefToBot.set(ref, resolvedBotId);
+      }
+    }
+
+    const { vaultWebhookBots } = collectVaultWebhookBots(metadata, webhookRefToBot, webhookTargets);
     let storedOptIn: unknown = snap.entries[WEBHOOK_BOTS_CONFIG_KEY];
     let invalidOptInConfig = false;
     if (storedOptIn !== undefined && storedOptIn !== null) {
@@ -1616,11 +1811,25 @@ export class V2HttpRouter {
         storedOptIn = { version: 1, optInBotIds: [] };
       }
     }
-    const optInState = resolveEffectiveWebhookBotOptIn({
+    const rawOptInState = resolveEffectiveWebhookBotOptIn({
       storedConfig: storedOptIn,
       vaultWebhookBots,
       ruleTargetBots,
     });
+    const canonOptInIds: string[] = [];
+    const seenOptIn = new Set<string>();
+    for (const rawId of rawOptInState.optInBotIds) {
+      const cid = canonBot(rawId);
+      if (!seenOptIn.has(cid)) {
+        seenOptIn.add(cid);
+        canonOptInIds.push(cid);
+      }
+    }
+    const optInState = {
+      explicit: rawOptInState.explicit,
+      optInBotIds: canonOptInIds,
+      optInSet: seenOptIn,
+    };
 
     for (const botId of optInState.optInBotIds) {
       const hasMappedRef = [...webhookRefToBot.entries()].some(
@@ -1639,18 +1848,30 @@ export class V2HttpRouter {
 
     const webhooks = [...byBot.entries()]
       .map(([ref, entry]) => {
-        const resolvedBotId = webhookRefToBot.get(ref) ?? ref;
+        const binding = webhookTargets[ref];
+        const resolvedBotId = binding?.botId
+          ? canonBot(binding.botId)
+          : webhookRefToBot.get(ref) ?? canonBot(ref);
         const refs = referencedByBotsMap.get(ref);
         return {
           botId: resolvedBotId,
+          botDisplayName: resolveBotDisplayName(resolvedBotId, botDirectory),
           webhookRef: ref,
+          ...(binding?.hookId ? { hookId: binding.hookId } : {}),
+          ...(binding?.automationId ? { automationId: binding.automationId } : {}),
+          ...(binding?.label ? { label: binding.label } : {}),
           optedIn: invalidOptInConfig ? false : optInState.optInSet.has(resolvedBotId),
           ...entry,
-          lastTestResult: this.webhookTests.get(ref) ?? this.webhookTests.get(resolvedBotId) ?? null,
+          lastTestResult: this.webhookTests.get(ref) ?? null,
           ...(refs && refs.size > 0 ? { referencedByBots: [...refs].sort() } : {}),
         };
       })
-      .sort((a, b) => a.botId.localeCompare(b.botId) || a.webhookRef.localeCompare(b.webhookRef));
+      .sort(
+        (a, b) =>
+          a.botDisplayName.localeCompare(b.botDisplayName) ||
+          a.botId.localeCompare(b.botId) ||
+          a.webhookRef.localeCompare(b.webhookRef),
+      );
 
     return {
       webhooks,
@@ -1659,6 +1880,7 @@ export class V2HttpRouter {
         optInBotIds: optInState.optInBotIds,
         ...(invalidOptInConfig ? { error: `Invalid "${WEBHOOK_BOTS_CONFIG_KEY}" configuration` } : {}),
       },
+      botDirectory,
     };
   }
 

@@ -271,6 +271,7 @@ export function buildInstallPlan(opts) {
 
   const target = resolveBotTarget(opts);
   const botName = target.botName;
+  const botCliRef = target.botId ?? botName;
   const botDir = target.botDir;
   const promptText = readFileSync(promptTemplatePath, 'utf8').trim();
   const skillDest = join(botDir, 'skills', 'social-reply-assistant', 'SKILL.md');
@@ -278,20 +279,21 @@ export function buildInstallPlan(opts) {
 
   const useLegacyHistoryFlag = Boolean(opts.historyFileExplicit && !opts.dbFileExplicit);
   const dbPath = opts.dbFile ?? resolve(repoRoot, 'data/bridge.sqlite');
+  const mcpBotFlag = target.botId ? ` --bot-id "${target.botId}"` : ` --bot "${botName}"`;
   const mcpCommand = useLegacyHistoryFlag
-    ? `node "${mcpEntryPath}" --history-file "${opts.historyFile}"`
-    : `node "${mcpEntryPath}" --db-file "${dbPath}"`;
+    ? `node "${mcpEntryPath}" --history-file "${opts.historyFile}"${mcpBotFlag}`
+    : `node "${mcpEntryPath}" --db-file "${dbPath}"${mcpBotFlag}`;
   const mcpNormalizedDetail = useLegacyHistoryFlag
-    ? `node ${mcpEntryPath} --history-file ${opts.historyFile}`
-    : `node ${mcpEntryPath} --db-file ${dbPath}`;
-  const mcpCliArgs = ['bot', 'tools', 'add', mcpCommand, '--name', 'orca-social-bridge', '--bot', botName];
+    ? `node ${mcpEntryPath} --history-file ${opts.historyFile}${target.botId ? ` --bot-id ${target.botId}` : ` --bot ${botName}`}`
+    : `node ${mcpEntryPath} --db-file ${dbPath}${target.botId ? ` --bot-id ${target.botId}` : ` --bot ${botName}`}`;
+  const mcpCliArgs = ['bot', 'tools', 'add', mcpCommand, '--name', 'orca-social-bridge', '--bot', botCliRef];
 
   const webhookOnRule = DEFAULT_WEBHOOK_ON_RULE;
   const automationCliArgs = [
     'automations',
     'create',
     '--bot',
-    botName,
+    botCliRef,
     '--name',
     opts.automationName,
     '--on',
@@ -305,6 +307,7 @@ export function buildInstallPlan(opts) {
   return {
     botName,
     botId: target.botId,
+    botCliRef,
     botDir,
     botDirResolvedBy: target.resolvedBy,
     orcaExecutable,
@@ -369,6 +372,16 @@ function runOrcaMutatingCommand(orcaBin, args, execFileSyncFn) {
   }
 }
 
+function isEquivalentMcpDetail(existingDetail, mcpPlan) {
+  if (typeof existingDetail !== 'string') return false;
+  const trimmed = existingDetail.trim();
+  if (trimmed === mcpPlan.normalizedDetail || trimmed === mcpPlan.command) {
+    return true;
+  }
+  const normalizedNode = trimmed.replace(/^(?:"[^"]*"|\S+)node(?:\.exe)?\s+/i, 'node ');
+  return normalizedNode === mcpPlan.normalizedDetail;
+}
+
 export function executeInstall(plan, deps = {}) {
   const execFileSyncFn = deps.execFileSync ?? defaultExecFileSync;
   const fileExistsFn = deps.fileExists ?? existsSync;
@@ -399,19 +412,42 @@ export function executeInstall(plan, deps = {}) {
 
   // 2. 読み取り専用 MCP ツール登録（同一コマンドで登録済みなら冪等にスキップ）
   if (plan.mcp) {
-    const existingTools = queryOrcaJson(orcaBin, ['bot', 'tools', '--bot', plan.botName, '--json'], execFileSyncFn);
+    const cliTarget = plan.botCliRef ?? plan.botId ?? plan.botName;
+    const existingTools = queryOrcaJson(orcaBin, ['bot', 'tools', '--bot', cliTarget, '--json'], execFileSyncFn);
     const ownTools = Array.isArray(existingTools?.result?.own) ? existingTools.result.own : [];
-    const matchedTool = ownTools.find(
-      (t) =>
-        t?.name === plan.mcp.name &&
-        (t?.detail === plan.mcp.normalizedDetail || t?.detail === plan.mcp.command),
-    );
+    const existingTool = ownTools.find((t) => t?.name === plan.mcp.name);
 
-    if (matchedTool) {
+    if (existingTool && isEquivalentMcpDetail(existingTool.detail, plan.mcp)) {
       actions.push({ step: 'mcp', status: 'already-installed', name: plan.mcp.name });
     } else {
-      runOrcaMutatingCommand(orcaBin, plan.mcp.orcaArgs, execFileSyncFn);
-      actions.push({ step: 'mcp', status: 'installed', name: plan.mcp.name });
+      if (existingTool) {
+        runOrcaMutatingCommand(
+          orcaBin,
+          ['bot', 'tools', 'rm', plan.mcp.name, '--bot', cliTarget],
+          execFileSyncFn,
+        );
+      }
+      try {
+        runOrcaMutatingCommand(orcaBin, plan.mcp.orcaArgs, execFileSyncFn);
+      } catch (addErr) {
+        if (existingTool && typeof existingTool.detail === 'string' && existingTool.detail.trim()) {
+          try {
+            runOrcaMutatingCommand(
+              orcaBin,
+              ['bot', 'tools', 'add', existingTool.detail.trim(), '--name', plan.mcp.name, '--bot', cliTarget],
+              execFileSyncFn,
+            );
+          } catch {
+            // Best-effort rollback if restoring the previous registration also fails
+          }
+        }
+        throw addErr;
+      }
+      actions.push({
+        step: 'mcp',
+        status: existingTool ? 'updated' : 'installed',
+        name: plan.mcp.name,
+      });
     }
   }
 

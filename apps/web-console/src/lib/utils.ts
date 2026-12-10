@@ -1,3 +1,4 @@
+import { resolveBotDisplayName, type BotDirectoryEntry } from '@orca-social-bridge/domain';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
@@ -50,4 +51,36 @@ export function formatDateTimeLocal(iso: string | null | undefined): string {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+export function mergeBotDirectories(
+  ...maps: Array<Record<string, BotDirectoryEntry> | undefined | null>
+): Record<string, BotDirectoryEntry> {
+  const merged: Record<string, BotDirectoryEntry> = {};
+  for (const map of maps) {
+    if (!map) continue;
+    for (const [id, entry] of Object.entries(map)) {
+      if (entry && entry.botId) {
+        merged[id] = entry;
+      }
+    }
+  }
+  return merged;
+}
+
+export function formatBotLabel(
+  botId: string | null | undefined,
+  directory?: Record<string, BotDirectoryEntry> | null,
+  fallbackName?: string,
+): string {
+  if (!botId) return fallbackName ?? '—';
+  return resolveBotDisplayName(botId, directory, fallbackName);
+}
+
+export function formatShortBotId(botId: string): string {
+  const trimmed = botId.trim();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(trimmed)) {
+    return trimmed.slice(0, 8);
+  }
+  return trimmed;
 }

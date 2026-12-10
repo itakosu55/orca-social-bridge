@@ -6,10 +6,18 @@ import type { PollerRuntimeState, SecretMetadata } from '@orca-social-bridge/app
 import {
   collectVaultWebhookBots,
   extractDeliverTargetsFromRoutingTable,
+  isUuidString,
+  mergeBotDirectoryEntries,
+  resolveBotDisplayName,
+  resolveCanonicalBotId,
   resolveEffectiveWebhookBotOptIn,
+  type BotDirectoryConfig,
+  type BotDirectoryEntry,
   type RoutingTable,
   type WebhookBotOptInConfig,
+  type WebhookTargetsConfig,
 } from '@orca-social-bridge/domain';
+import type { DiscoveredOrcaBot, DiscoveredOrcaWebhookHook } from '@orca-social-bridge/infra-sqlite';
 import type { ExtensionLiveStatus } from '../adapters/extension-heartbeat.js';
 import type { McpClientTelemetryRecord } from './mcp-registry.js';
 
@@ -60,6 +68,7 @@ export interface OrcaBotInfo {
 export interface OrcaAutomationInfo {
   id: string;
   name?: string;
+  botId?: string;
   bot?: string;
   enabled: boolean;
   triggerType?: string;
@@ -67,17 +76,26 @@ export interface OrcaAutomationInfo {
 
 export interface OrcaWebhookInfo {
   id?: string;
+  botId?: string;
   bot: string;
+  automationId?: string;
   name?: string;
   enabled?: boolean;
   target?: string;
 }
 
 export interface OrcaBotToolsInfo {
+  botId?: string;
   bot: string;
   own: string[];
   inherited: string[];
   problems: string[];
+}
+
+export interface LocalBotHomeInfo {
+  id: string;
+  name: string;
+  folderSlug: string;
 }
 
 export interface AgentMcpServerSummary {
@@ -129,6 +147,7 @@ export interface OrcaTopologySnapshot {
   edges: TopologyEdge[];
   warnings: TopologyWarning[];
   webhookOptIn: TopologyWebhookOptInSummary;
+  botDirectory: Record<string, BotDirectoryEntry>;
   extension: ExtensionLiveStatus | null;
   pollers: PollerRuntimeState[];
   mcpClients: McpClientTelemetryRecord[];
@@ -148,6 +167,7 @@ export interface OrcaTopologySnapshot {
 export interface OrcaTopologyInspectorOptions {
   execRunner?: ExecFileRunner;
   orcaBinary?: string;
+  orcaBotsDir?: string;
   cliTimeoutMs?: number;
   cacheTtlMs?: number;
   agentMcpConfigPath?: string;
@@ -157,6 +177,9 @@ export interface OrcaTopologyInspectorOptions {
   getPollersStatus?: () => Promise<PollerRuntimeState[]> | PollerRuntimeState[];
   getRoutingTable?: () => Promise<RoutingTable> | RoutingTable;
   getWebhookBotOptIn?: () => Promise<WebhookBotOptInConfig | null> | WebhookBotOptInConfig | null;
+  getBotDirectory?: () => Promise<BotDirectoryConfig | null> | BotDirectoryConfig | null;
+  getWebhookTargets?: () => Promise<WebhookTargetsConfig | null> | WebhookTargetsConfig | null;
+  onBotDirectorySync?: (bots: Record<string, BotDirectoryEntry>) => Promise<void> | void;
   getVaultSecretsMetadata?: () => Promise<SecretMetadata[]> | SecretMetadata[];
   getMcpClients?: () => McpClientTelemetryRecord[];
 }
@@ -175,7 +198,6 @@ function sanitizeServerUrlDisplay(rawUrl: unknown): string | null {
   if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return null;
   try {
     const u = new URL(rawUrl.trim());
-    // Strip query string, fragment, and embedded credentials
     return `${u.protocol}//${u.host}${u.pathname}`;
   } catch {
     return null;
@@ -268,6 +290,7 @@ function parseOrcaBots(stdout: string): OrcaBotInfo[] {
 function parseOrcaAutomations(
   stdout: string,
   botNameById: ReadonlyMap<string, string> = new Map(),
+  botIdByName: ReadonlyMap<string, string> = new Map(),
 ): OrcaAutomationInfo[] {
   const parsed = unwrapOrcaResult(tryParseJson(stdout));
   const rawList = Array.isArray(parsed)
@@ -283,16 +306,27 @@ function parseOrcaAutomations(
     const id = typeof obj.id === 'string' ? obj.id : typeof obj.name === 'string' ? obj.name : '';
     if (!id) continue;
     const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : obj.status !== 'disabled';
+
+    let botId: string | undefined;
     let botName: string | undefined;
-    if (typeof obj.bot === 'string') {
-      botName = botNameById.get(obj.bot) ?? obj.bot;
+    if (typeof obj.bot === 'string' && obj.bot.trim()) {
+      const rawBot = obj.bot.trim();
+      if (botNameById.has(rawBot)) {
+        botId = rawBot;
+        botName = botNameById.get(rawBot);
+      } else {
+        botId = botIdByName.get(rawBot);
+        botName = rawBot;
+      }
     } else if (obj.bot && typeof obj.bot === 'object' && !Array.isArray(obj.bot)) {
-      const botId = (obj.bot as { botId?: unknown }).botId;
-      if (typeof botId === 'string' && botId.trim()) {
+      const rawBotId = (obj.bot as { botId?: unknown }).botId;
+      if (typeof rawBotId === 'string' && rawBotId.trim()) {
+        botId = rawBotId.trim();
         botName = botNameById.get(botId) ?? botId;
       }
-    } else if (typeof obj.botId === 'string') {
-      botName = botNameById.get(obj.botId) ?? obj.botId;
+    } else if (typeof obj.botId === 'string' && obj.botId.trim()) {
+      botId = obj.botId.trim();
+      botName = botNameById.get(botId) ?? botId;
     }
 
     let triggerType: string | undefined =
@@ -314,6 +348,7 @@ function parseOrcaAutomations(
     out.push({
       id,
       ...(typeof obj.name === 'string' ? { name: obj.name } : {}),
+      ...(botId ? { botId } : {}),
       ...(botName ? { bot: botName } : {}),
       enabled,
       ...(triggerType ? { triggerType } : {}),
@@ -322,7 +357,11 @@ function parseOrcaAutomations(
   return out;
 }
 
-function parseOrcaWebhooks(bot: string, stdout: string): OrcaWebhookInfo[] {
+function parseOrcaWebhooks(
+  botKey: string,
+  botDisplayName: string,
+  stdout: string,
+): OrcaWebhookInfo[] {
   const parsed = unwrapOrcaResult(tryParseJson(stdout));
   const rawList = Array.isArray(parsed)
     ? parsed
@@ -339,6 +378,10 @@ function parseOrcaWebhooks(bot: string, stdout: string): OrcaWebhookInfo[] {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
     const id = typeof obj.hookId === 'string' ? obj.hookId : typeof obj.id === 'string' ? obj.id : undefined;
+    const automationId =
+      typeof obj.automationId === 'string' && obj.automationId.trim()
+        ? obj.automationId.trim()
+        : undefined;
     const name =
       typeof obj.automationName === 'string'
         ? obj.automationName
@@ -352,8 +395,10 @@ function parseOrcaWebhooks(bot: string, stdout: string): OrcaWebhookInfo[] {
           ? obj.state === 'live'
           : undefined;
     out.push({
-      bot,
+      botId: botKey,
+      bot: botDisplayName,
       ...(id ? { id } : {}),
+      ...(automationId ? { automationId } : {}),
       ...(name ? { name } : {}),
       ...(enabled !== undefined ? { enabled } : {}),
       ...(typeof obj.url === 'string' ? { target: sanitizeServerUrlDisplay(obj.url) ?? 'configured' } : {}),
@@ -362,10 +407,14 @@ function parseOrcaWebhooks(bot: string, stdout: string): OrcaWebhookInfo[] {
   return out;
 }
 
-function parseOrcaBotTools(bot: string, stdout: string): OrcaBotToolsInfo {
+function parseOrcaBotTools(
+  botKey: string,
+  botDisplayName: string,
+  stdout: string,
+): OrcaBotToolsInfo {
   const parsed = unwrapOrcaResult(tryParseJson(stdout));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { bot, own: [], inherited: [], problems: [] };
+    return { botId: botKey, bot: botDisplayName, own: [], inherited: [], problems: [] };
   }
   const obj = parsed as Record<string, unknown>;
   const normalizeList = (raw: unknown): string[] => {
@@ -390,7 +439,8 @@ function parseOrcaBotTools(bot: string, stdout: string): OrcaBotToolsInfo {
   };
 
   return {
-    bot,
+    botId: botKey,
+    bot: botDisplayName,
     own: normalizeList(obj.own),
     inherited: normalizeList(obj.inherited),
     problems: normalizeList(obj.problems),
@@ -398,12 +448,66 @@ function parseOrcaBotTools(bot: string, stdout: string): OrcaBotToolsInfo {
 }
 
 /**
- * Inspects Orca CLI (bots, automations, webhooks, tools), local AI agent MCP config & plugin skills
- * with strict secret redaction, and combines them with live daemon telemetry into a unified topology graph.
+ * Inspects Orca CLI (bots, automations, webhooks, tools), local `~/.orca/bots/<slug>/bot.json`
+ * metadata (read-only fallback), and local AI agent MCP config & plugin skills
+ * with strict secret redaction, combining them with live daemon telemetry into a unified
+ * Bot-UUID-keyed topology graph.
  */
+function canonicalizeMcpClients(
+  clients: ReadonlyArray<McpClientTelemetryRecord>,
+  canonBot: (rawId: string) => string,
+): { list: McpClientTelemetryRecord[]; byBot: Map<string, McpClientTelemetryRecord> } {
+  const byBot = new Map<string, McpClientTelemetryRecord>();
+  for (const client of clients) {
+    if (client.botId === 'unknown') {
+      byBot.set('unknown', structuredClone(client));
+      continue;
+    }
+    const cid = canonBot(client.botId);
+    const prev = byBot.get(cid);
+    if (!prev) {
+      byBot.set(cid, { ...structuredClone(client), botId: cid });
+    } else {
+      const totalCalls = prev.totalCalls + client.totalCalls;
+      const totalErrors = prev.totalErrors + client.totalErrors;
+      const totalLatencyMs = prev.totalLatencyMs + client.totalLatencyMs;
+      const mergedTools = { ...structuredClone(prev.tools) };
+      for (const [toolName, stats] of Object.entries(client.tools ?? {})) {
+        const prevTool = Object.hasOwn(mergedTools, toolName) ? mergedTools[toolName] : undefined;
+        if (!prevTool) {
+          mergedTools[toolName] = { ...stats };
+        } else {
+          mergedTools[toolName] = {
+            calls: prevTool.calls + stats.calls,
+            errors: prevTool.errors + stats.errors,
+            sumLatencyMs: prevTool.sumLatencyMs + stats.sumLatencyMs,
+            lastCalledAt:
+              stats.lastCalledAt > prevTool.lastCalledAt ? stats.lastCalledAt : prevTool.lastCalledAt,
+          };
+        }
+      }
+      byBot.set(cid, {
+        ...prev,
+        totalCalls,
+        totalErrors,
+        totalLatencyMs,
+        avgLatencyMs: totalCalls > 0 ? Math.round(totalLatencyMs / totalCalls) : 0,
+        lastCalledAt:
+          client.lastCalledAt > prev.lastCalledAt ? client.lastCalledAt : prev.lastCalledAt,
+        lastMethod:
+          client.lastCalledAt > prev.lastCalledAt ? client.lastMethod : prev.lastMethod,
+        tools: mergedTools,
+      });
+    }
+  }
+  const list = [...byBot.values()].sort((a, b) => b.lastCalledAt.localeCompare(a.lastCalledAt));
+  return { list, byBot };
+}
+
 export class OrcaTopologyInspector {
   private readonly execRunner: ExecFileRunner;
   private readonly orcaBinary: string;
+  private readonly orcaBotsDir: string;
   private readonly cliTimeoutMs: number;
   private readonly cacheTtlMs: number;
   private readonly agentMcpConfigPath: string;
@@ -416,9 +520,15 @@ export class OrcaTopologyInspector {
   constructor(private readonly options: OrcaTopologyInspectorOptions = {}) {
     this.execRunner = options.execRunner ?? defaultExecFileRunner;
     this.orcaBinary = options.orcaBinary ?? 'orca';
+    const home = homedir();
+    this.orcaBotsDir =
+      options.orcaBotsDir !== undefined
+        ? options.orcaBotsDir
+        : options.execRunner
+          ? ''
+          : join(home, '.orca', 'bots');
     this.cliTimeoutMs = Math.max(500, options.cliTimeoutMs ?? 5_000);
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 60_000);
-    const home = homedir();
     this.agentMcpConfigPath = options.agentMcpConfigPath ?? join(home, '.gemini', 'config', 'mcp_config.json');
     this.agentPluginsDir = options.agentPluginsDir ?? join(home, '.gemini', 'config', 'plugins');
     this.nowMsFn = options.nowMs ?? (() => Date.now());
@@ -427,6 +537,38 @@ export class OrcaTopologyInspector {
   invalidateCache(): void {
     this.cachedAtMs = null;
     this.cachedSnapshot = null;
+  }
+
+  /**
+   * Read-only discovery of local `~/.orca/bots/<slug>/bot.json` (reading ONLY id, name, folderSlug).
+   * Never reads secrets, tokens, or unrelated files.
+   */
+  discoverLocalBotHomes(): LocalBotHomeInfo[] {
+    if (!this.orcaBotsDir || !existsSync(this.orcaBotsDir)) {
+      return [];
+    }
+    const out: LocalBotHomeInfo[] = [];
+    try {
+      const entries = readdirSync(this.orcaBotsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const botJsonPath = join(this.orcaBotsDir, entry.name, 'bot.json');
+        if (!existsSync(botJsonPath)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(botJsonPath, 'utf8')) as Record<string, unknown>;
+          const id = typeof parsed.id === 'string' ? parsed.id.trim() : '';
+          const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+          if (id && name) {
+            out.push({ id, name, folderSlug: entry.name });
+          }
+        } catch {
+          // Ignore malformed bot.json
+        }
+      }
+    } catch {
+      // Ignore unreadable bots directory
+    }
+    return out;
   }
 
   async inspect(options: { refresh?: boolean } = {}): Promise<OrcaTopologySnapshot> {
@@ -440,10 +582,14 @@ export class OrcaTopologyInspector {
       const snapshot = structuredClone(this.cachedSnapshot);
       const liveExtension = this.options.getExtensionStatus?.() ?? null;
       const livePollers = (await this.options.getPollersStatus?.()) ?? snapshot.pollers;
-      const liveMcpClients = this.options.getMcpClients?.() ?? snapshot.mcpClients;
+      const rawMcpClients = this.options.getMcpClients?.() ?? snapshot.mcpClients;
+      const dirForCache = snapshot.botDirectory ?? {};
+      const { list: canonCachedClients } = canonicalizeMcpClients(rawMcpClients, (rawId) =>
+        resolveCanonicalBotId(rawId, dirForCache),
+      );
       snapshot.extension = liveExtension;
       snapshot.pollers = livePollers;
-      snapshot.mcpClients = liveMcpClients;
+      snapshot.mcpClients = canonCachedClients;
       if (liveExtension) {
         const discordNode = snapshot.nodes.find((n) => n.id === 'source:discord');
         if (discordNode) {
@@ -475,20 +621,67 @@ export class OrcaTopologyInspector {
       rules: [],
     };
     const storedOptIn = (await this.options.getWebhookBotOptIn?.()) ?? null;
+    const storedDir = (await this.options.getBotDirectory?.()) ?? null;
+    const webhookTargets = (await this.options.getWebhookTargets?.()) ?? null;
     const secretMeta = (await this.options.getVaultSecretsMetadata?.()) ?? [];
     const mcpClients = this.options.getMcpClients?.() ?? [];
 
+    const localHomes = this.discoverLocalBotHomes();
+    const folderByBotId = new Map(localHomes.map((h) => [h.id, h.folderSlug]));
     const orca = await this.inspectOrcaCli(warnings);
     const agent = this.inspectAgentLocalReadOnly();
     const extension = this.options.getExtensionStatus?.() ?? null;
 
+    const nowIso = new Date(nowMs).toISOString();
+    const observedForDir = orca.available
+      ? orca.bots.map((b) => ({
+          id: b.id,
+          name: b.name,
+          status: b.status,
+          ...(b.id && folderByBotId.has(b.id) ? { folderSlug: folderByBotId.get(b.id) } : {}),
+        }))
+      : localHomes.map((h) => ({
+          id: h.id,
+          name: h.name,
+          folderSlug: h.folderSlug,
+        }));
+
+    const mergedDir = mergeBotDirectoryEntries(
+      storedDir?.bots ?? {},
+      observedForDir,
+      nowIso,
+      { markUnseenMissing: orca.available },
+    );
+    const botDirectory = mergedDir.bots;
+    if (mergedDir.changed && this.options.onBotDirectorySync) {
+      try {
+        await this.options.onBotDirectorySync(botDirectory);
+      } catch {
+        warnings.push({
+          code: 'bot_directory_sync_failed',
+          severity: 'warning',
+          message: 'Failed to persist synced Orca Bot directory; using in-memory topology snapshot.',
+        });
+      }
+    }
+
+    const canonBot = (rawId: string): string => resolveCanonicalBotId(rawId, botDirectory);
+
     // Collect target bots and webhookRef -> targetBotId correlations from Smart Router rules
-    const { ruleTargetBots, webhookRefToBot } = extractDeliverTargetsFromRoutingTable(routingTable);
+    const { ruleTargetBots: rawRuleTargetBots, webhookRefToBot: rawWebhookRefToBot } =
+      extractDeliverTargetsFromRoutingTable(routingTable);
+
+    const ruleTargetBots = new Set<string>([...rawRuleTargetBots].map(canonBot));
+    const webhookRefToBot = new Map<string, string>();
+    for (const [ref, botId] of rawWebhookRefToBot.entries()) {
+      webhookRefToBot.set(ref, canonBot(botId));
+    }
+
     const requiredWebhookRefs = new Map<string, { targetBotId: string; ruleName: string }>();
     for (const rule of routingTable.rules) {
       if (rule.enabled && rule.action.type === 'deliver' && !requiredWebhookRefs.has(rule.action.webhookRef)) {
         requiredWebhookRefs.set(rule.action.webhookRef, {
-          targetBotId: rule.action.targetBotId,
+          targetBotId: canonBot(rule.action.targetBotId),
           ruleName: rule.name,
         });
       }
@@ -498,13 +691,17 @@ export class OrcaTopologyInspector {
       !requiredWebhookRefs.has(routingTable.defaultAction.webhookRef)
     ) {
       requiredWebhookRefs.set(routingTable.defaultAction.webhookRef, {
-        targetBotId: routingTable.defaultAction.targetBotId,
+        targetBotId: canonBot(routingTable.defaultAction.targetBotId),
         ruleName: 'Default Fallback Action',
       });
     }
 
-    // Collect configured Vault webhooks (`webhook.<ref>.url`), correlated to targetBotId
-    const { vaultWebhookBots, vaultSecretBots } = collectVaultWebhookBots(secretMeta, webhookRefToBot);
+    // Collect configured Vault webhooks (`webhook.<ref>.url`), correlated to canonical targetBotId
+    const { vaultWebhookBots: rawVaultBots, vaultSecretBots: rawVaultSecretBots } =
+      collectVaultWebhookBots(secretMeta, webhookRefToBot, webhookTargets?.targets ?? {});
+    const vaultWebhookBots = new Set<string>([...rawVaultBots].map(canonBot));
+    const vaultSecretBots = new Set<string>([...rawVaultSecretBots].map(canonBot));
+
     const vaultWebhookRefs = new Set<string>();
     for (const meta of secretMeta) {
       const m = /^webhook\.(.+)\.url$/.exec(meta.key);
@@ -514,36 +711,84 @@ export class OrcaTopologyInspector {
     }
 
     // Resolve explicit opt-in or legacy auto-inheritance from Vault + routing rules
-    const optInState = resolveEffectiveWebhookBotOptIn({
+    const rawOptInState = resolveEffectiveWebhookBotOptIn({
       storedConfig: storedOptIn,
       vaultWebhookBots,
       ruleTargetBots,
     });
+    const canonicalOptInIds: string[] = [];
+    const seenOptIn = new Set<string>();
+    for (const rawId of rawOptInState.optInBotIds) {
+      const cid = canonBot(rawId);
+      if (!seenOptIn.has(cid)) {
+        seenOptIn.add(cid);
+        canonicalOptInIds.push(cid);
+      }
+    }
+    const optInState: TopologyWebhookOptInSummary & { optInSet: Set<string> } = {
+      explicit: rawOptInState.explicit,
+      optInBotIds: canonicalOptInIds,
+      optInSet: seenOptIn,
+    };
 
-    // Build unified bot set before drift evaluation
+    const { list: normalizedMcpClients, byBot: mcpClientByBot } = canonicalizeMcpClients(
+      mcpClients,
+      canonBot,
+    );
+
+    const orcaBotByKey = new Map<string, OrcaBotInfo>();
+    const orcaWebhooksByCanonId = new Map<string, OrcaWebhookInfo[]>();
+    const orcaToolsByCanonId = new Map<string, OrcaBotToolsInfo>();
+    for (const b of orca.bots) {
+      const rawKey = b.id ?? b.name;
+      const canonKey = canonBot(rawKey);
+      orcaBotByKey.set(canonKey, b);
+      if (Object.hasOwn(orca.webhooksByBot, rawKey)) {
+        const prev = orcaWebhooksByCanonId.get(canonKey) ?? [];
+        orcaWebhooksByCanonId.set(canonKey, [...prev, ...(orca.webhooksByBot[rawKey] ?? [])]);
+      }
+      if (Object.hasOwn(orca.toolsByBot, rawKey)) {
+        orcaToolsByCanonId.set(canonKey, orca.toolsByBot[rawKey]!);
+      }
+    }
+
+    // Build unified bot set keyed by canonical ID (`bot.id` UUID when available, else name)
     const allBots = new Set<string>([
-      ...orca.bots.map((b) => b.name),
+      ...orca.bots.map((b) => canonBot(b.id ?? b.name)),
       ...optInState.optInBotIds,
       ...vaultWebhookBots,
       ...ruleTargetBots,
       ...orca.automations
-        .filter((a) => Boolean(a.bot) && a.triggerType === 'webhook')
-        .map((a) => a.bot!),
-      ...mcpClients.map((c) => c.botId).filter((b) => b !== 'unknown'),
+        .filter((a) => Boolean(a.botId ?? a.bot) && a.triggerType === 'webhook')
+        .map((a) => canonBot(a.botId ?? a.bot!)),
+      ...mcpClientByBot.keys(),
     ]);
 
-    // Drift detection (opt-in aware)
+    // Drift detection (opt-in aware, keyed by canonical Bot ID, display-name resolved in messages)
     for (const botId of allBots) {
+      const orcaBot = orcaBotByKey.get(botId);
+      const displayName = resolveBotDisplayName(botId, botDirectory, orcaBot?.name);
       const isOptedIn = optInState.optInSet.has(botId);
       const hasVaultUrl = vaultWebhookBots.has(botId);
       const isRuleTarget = ruleTargetBots.has(botId);
-      const orcaHooks = Object.hasOwn(orca.webhooksByBot, botId) ? orca.webhooksByBot[botId]! : [];
-      const botAutomations = orca.automations.filter((a) => a.bot === botId);
+      const orcaHooks = orcaWebhooksByCanonId.get(botId) ?? [];
+      const botAutomations = orca.automations.filter(
+        (a) => canonBot(a.botId ?? a.bot ?? '') === botId,
+      );
       const botWebhookAutomations = botAutomations.filter((a) => a.triggerType === 'webhook');
       const hasOrcaWebhook = orcaHooks.length > 0 || botWebhookAutomations.length > 0;
-      const clientStats = mcpClients.find((c) => c.botId === botId);
+      const clientStats = mcpClientByBot.get(botId);
 
       if (isOptedIn) {
+        if (orca.available && !orcaBot && isUuidString(botId)) {
+          warnings.push({
+            code: 'opted_in_bot_missing_in_orca',
+            severity: 'error',
+            message: `Opted-in bot "${displayName}" (${botId}) was not found in Orca.`,
+            entityId: botId,
+          });
+        }
+
         let emittedMissingRuleRef = false;
         for (const [webhookRef, info] of requiredWebhookRefs.entries()) {
           if (info.targetBotId === botId && !vaultWebhookRefs.has(webhookRef)) {
@@ -551,7 +796,7 @@ export class OrcaTopologyInspector {
             warnings.push({
               code: 'rule_target_missing_vault_webhook',
               severity: 'warning',
-              message: `Routing rule "${info.ruleName}" targets bot "${info.targetBotId}" via webhookRef "${webhookRef}", but no webhook URL is configured in Vault for "${webhookRef}".`,
+              message: `Routing rule "${info.ruleName}" targets bot "${displayName}" via webhookRef "${webhookRef}", but no webhook URL is configured in Vault for "${webhookRef}".`,
               entityId: info.targetBotId,
             });
           }
@@ -560,7 +805,7 @@ export class OrcaTopologyInspector {
           warnings.push({
             code: 'rule_target_missing_vault_webhook',
             severity: 'warning',
-            message: `Routing rule targets bot "${botId}", but no webhook URL is configured in Vault.`,
+            message: `Routing rule targets bot "${displayName}", but no webhook URL is configured in Vault.`,
             entityId: botId,
           });
         } else if (!emittedMissingRuleRef && !hasVaultUrl) {
@@ -569,13 +814,13 @@ export class OrcaTopologyInspector {
               ? {
                   code: 'opted_in_bot_missing_vault_webhook',
                   severity: 'warning',
-                  message: `Opted-in bot "${botId}" has an Orca webhook, but no webhook URL is configured in Daemon Vault.`,
+                  message: `Opted-in bot "${displayName}" has an Orca webhook, but no webhook URL is configured in Daemon Vault.`,
                   entityId: botId,
                 }
               : {
                   code: 'opted_in_bot_missing_webhook',
                   severity: 'warning',
-                  message: `Opted-in bot "${botId}" has no webhook configured in Daemon Vault or Orca.`,
+                  message: `Opted-in bot "${displayName}" has no webhook configured in Daemon Vault or Orca.`,
                   entityId: botId,
                 },
           );
@@ -586,7 +831,7 @@ export class OrcaTopologyInspector {
             warnings.push({
               code: 'vault_webhook_missing_orca_automation',
               severity: 'warning',
-              message: `Daemon has a webhook configured for opted-in bot "${botId}", but no webhook automation was found in Orca.`,
+              message: `Daemon has a webhook configured for opted-in bot "${displayName}", but no webhook automation was found in Orca.`,
               entityId: botId,
             });
           } else if (
@@ -596,7 +841,7 @@ export class OrcaTopologyInspector {
             warnings.push({
               code: 'webhook_target_automation_disabled',
               severity: 'warning',
-              message: `Daemon has a webhook configured for bot "${botId}", but its Orca automation(s) are disabled.`,
+              message: `Daemon has a webhook configured for bot "${displayName}", but its Orca automation(s) are disabled.`,
               entityId: botId,
             });
           }
@@ -606,14 +851,14 @@ export class OrcaTopologyInspector {
           warnings.push({
             code: 'rule_target_not_opted_in',
             severity: 'error',
-            message: `Routing rule targets bot "${botId}", which is not opted in for Webhook delivery.`,
+            message: `Routing rule targets bot "${displayName}", which is not opted in for Webhook delivery.`,
             entityId: botId,
           });
           if (!hasVaultUrl) {
             warnings.push({
               code: 'rule_target_missing_vault_webhook',
               severity: 'warning',
-              message: `Routing rule targets bot "${botId}", but no webhook URL is configured in Vault.`,
+              message: `Routing rule targets bot "${displayName}", but no webhook URL is configured in Vault.`,
               entityId: botId,
             });
           }
@@ -624,27 +869,27 @@ export class OrcaTopologyInspector {
             code: 'orca_webhook_bot_not_opted_in',
             severity: 'warning',
             message: hasVaultUrl
-              ? `Bot "${botId}" has a webhook in Orca and Daemon Vault, but Webhook opt-in is disabled.`
-              : `Bot "${botId}" has an Orca webhook automation, but is not opted in on Daemon (opt-in candidate).`,
+              ? `Bot "${displayName}" has a webhook in Orca and Daemon Vault, but Webhook opt-in is disabled.`
+              : `Bot "${displayName}" has an Orca webhook automation, but is not opted in on Daemon (opt-in candidate).`,
             entityId: botId,
           });
         } else if (hasVaultUrl) {
           warnings.push({
             code: 'vault_webhook_bot_opted_out',
             severity: 'info',
-            message: `Bot "${botId}" has a webhook URL stored in Daemon Vault, but Webhook opt-in is OFF.`,
+            message: `Bot "${displayName}" has a webhook URL stored in Daemon Vault, but Webhook opt-in is OFF.`,
             entityId: botId,
           });
         }
       }
 
       const isRelevantToBridge = isOptedIn || hasOrcaWebhook || isRuleTarget || Boolean(clientStats);
-      const toolsInfo = Object.hasOwn(orca.toolsByBot, botId) ? orca.toolsByBot[botId] : undefined;
+      const toolsInfo = orcaToolsByCanonId.get(botId);
       if (isRelevantToBridge && toolsInfo && toolsInfo.problems.length > 0) {
         warnings.push({
           code: 'bot_mcp_tool_problem',
           severity: 'warning',
-          message: `Bot "${botId}" reported MCP tool problem(s): ${toolsInfo.problems.join('; ')}`,
+          message: `Bot "${displayName}" reported MCP tool problem(s): ${toolsInfo.problems.join('; ')}`,
           entityId: botId,
         });
       }
@@ -715,17 +960,25 @@ export class OrcaTopologyInspector {
       edges.push({ from: nodeId, to: 'router:smart', kind: 'ingests', label: 'poll' });
     }
 
-    // Bots
-    for (const botId of [...allBots].sort((a, b) => a.localeCompare(b))) {
-      const orcaBot = orca.bots.find((b) => b.name === botId);
-      const clientStats = mcpClients.find((c) => c.botId === botId);
+    // Bots (keyed by canonical botId, labeled by resolved display name)
+    const sortedBots = [...allBots].sort((a, b) => {
+      const nameA = resolveBotDisplayName(a, botDirectory, orcaBotByKey.get(a)?.name);
+      const nameB = resolveBotDisplayName(b, botDirectory, orcaBotByKey.get(b)?.name);
+      return nameA.localeCompare(nameB) || a.localeCompare(b);
+    });
+
+    for (const botId of sortedBots) {
+      const orcaBot = orcaBotByKey.get(botId);
+      const dirEntry = botDirectory[botId];
+      const displayName = resolveBotDisplayName(botId, botDirectory, orcaBot?.name);
+      const clientStats = mcpClientByBot.get(botId);
       const isOptedIn = optInState.optInSet.has(botId);
       const hasVaultUrl = vaultWebhookBots.has(botId);
       const hasVaultSecret = vaultSecretBots.has(botId);
       const isRuleTarget = ruleTargetBots.has(botId);
-      const orcaHooks = Object.hasOwn(orca.webhooksByBot, botId) ? orca.webhooksByBot[botId]! : [];
+      const orcaHooks = orcaWebhooksByCanonId.get(botId) ?? [];
       const botWebhookAutomations = orca.automations.filter(
-        (a) => a.bot === botId && a.triggerType === 'webhook',
+        (a) => canonBot(a.botId ?? a.bot ?? '') === botId && a.triggerType === 'webhook',
       );
       const hasOrcaWebhook = orcaHooks.length > 0 || botWebhookAutomations.length > 0;
       const hasEnabledOrcaWebhook =
@@ -744,19 +997,24 @@ export class OrcaTopologyInspector {
       addNode({
         id: `bot:${botId}`,
         kind: 'bot',
-        label: botId,
+        label: displayName,
         status:
           orcaBot?.status ??
-          (isOptedIn
-            ? hasVaultUrl
-              ? 'configured'
-              : 'opted_in'
-            : isRuleTarget
-              ? 'misconfigured'
-              : hasVaultUrl
-                ? 'opted_out'
-                : 'referenced'),
+          (dirEntry?.status === 'missing_in_orca'
+            ? 'missing_in_orca'
+            : isOptedIn
+              ? hasVaultUrl
+                ? 'configured'
+                : 'opted_in'
+              : isRuleTarget
+                ? 'misconfigured'
+                : hasVaultUrl
+                  ? 'opted_out'
+                  : 'referenced'),
         meta: {
+          botId,
+          displayName,
+          ...(dirEntry ? { aliases: dirEntry.aliases, folderSlug: dirEntry.folderSlug } : {}),
           optedIn: isOptedIn,
           optInExplicit: optInState.explicit,
           vaultWebhookConfigured: hasVaultUrl,
@@ -802,6 +1060,15 @@ export class OrcaTopologyInspector {
       });
     }
 
+    const canonicalWebhooksByBot: Record<string, OrcaWebhookInfo[]> = {};
+    for (const [k, hooks] of orcaWebhooksByCanonId.entries()) {
+      canonicalWebhooksByBot[k] = hooks;
+    }
+    const canonicalToolsByBot: Record<string, OrcaBotToolsInfo> = {};
+    for (const [k, tools] of orcaToolsByCanonId.entries()) {
+      canonicalToolsByBot[k] = tools;
+    }
+
     const finalNowMs = this.nowMsFn();
     const snapshot: OrcaTopologySnapshot = {
       inspectedAt: new Date(finalNowMs).toISOString(),
@@ -813,10 +1080,15 @@ export class OrcaTopologyInspector {
         explicit: optInState.explicit,
         optInBotIds: optInState.optInBotIds,
       },
+      botDirectory,
       extension,
       pollers,
-      mcpClients,
-      orca,
+      mcpClients: normalizedMcpClients,
+      orca: {
+        ...orca,
+        webhooksByBot: canonicalWebhooksByBot,
+        toolsByBot: canonicalToolsByBot,
+      },
       agent,
     };
 
@@ -827,7 +1099,7 @@ export class OrcaTopologyInspector {
 
   private async inspectOrcaCli(warnings: TopologyWarning[]): Promise<OrcaTopologySnapshot['orca']> {
     const botsRes = await this.runOrca(['bot', 'list', '--json']);
-    if (botsRes.exitCode !== 0 && botsRes.stdout.trim().length === 0) {
+    if (botsRes.exitCode !== 0 || botsRes.stdout.trim().length === 0) {
       warnings.push({
         code: 'orca_cli_unavailable',
         severity: 'info',
@@ -844,25 +1116,40 @@ export class OrcaTopologyInspector {
 
     const bots = parseOrcaBots(botsRes.stdout);
     const botNameById = new Map<string, string>();
+    const botIdByName = new Map<string, string>();
     for (const b of bots) {
       if (b.id) {
         botNameById.set(b.id, b.name);
+        botIdByName.set(b.name, b.id);
       }
     }
     const autoRes = await this.runOrca(['automations', 'list', '--json']);
-    const automations = autoRes.exitCode === 0 ? parseOrcaAutomations(autoRes.stdout, botNameById) : [];
+    const automations =
+      autoRes.exitCode === 0 ? parseOrcaAutomations(autoRes.stdout, botNameById, botIdByName) : [];
 
     const webhooksByBot: Record<string, OrcaWebhookInfo[]> = {};
     const toolsByBot: Record<string, OrcaBotToolsInfo> = {};
 
-    for (const bot of bots) {
-      const whRes = await this.runOrca(['webhooks', 'list', '--bot', bot.name, '--json']);
-      webhooksByBot[bot.name] = whRes.exitCode === 0 ? parseOrcaWebhooks(bot.name, whRes.stdout) : [];
-
-      const toolsRes = await this.runOrca(['bot', 'tools', '--bot', bot.name, '--json']);
-      toolsByBot[bot.name] = toolsRes.exitCode === 0
-        ? parseOrcaBotTools(bot.name, toolsRes.stdout)
-        : { bot: bot.name, own: [], inherited: [], problems: [] };
+    const perBotResults = await Promise.all(
+      bots.map(async (bot) => {
+        const botKey = bot.id ?? bot.name;
+        const [whRes, toolsRes] = await Promise.all([
+          this.runOrca(['webhooks', 'list', '--bot', botKey, '--json']),
+          this.runOrca(['bot', 'tools', '--bot', botKey, '--json']),
+        ]);
+        return {
+          botKey,
+          webhooks: whRes.exitCode === 0 ? parseOrcaWebhooks(botKey, bot.name, whRes.stdout) : [],
+          tools:
+            toolsRes.exitCode === 0
+              ? parseOrcaBotTools(botKey, bot.name, toolsRes.stdout)
+              : { botId: botKey, bot: bot.name, own: [], inherited: [], problems: [] },
+        };
+      }),
+    );
+    for (const entry of perBotResults) {
+      webhooksByBot[entry.botKey] = entry.webhooks;
+      toolsByBot[entry.botKey] = entry.tools;
     }
 
     return {
@@ -871,6 +1158,88 @@ export class OrcaTopologyInspector {
       automations,
       webhooksByBot,
       toolsByBot,
+    };
+  }
+
+  /**
+   * Discovers Orca Bots (ID, name, folderSlug) and their registered webhook hooks (`wh_...`)
+   * for startup canonicalization (`bot_id_canonical_v1`).
+   */
+  async discoverBotsWithWebhooks(): Promise<{
+    orcaCliAvailable: boolean;
+    partialDiscovery: boolean;
+    bots: DiscoveredOrcaBot[];
+  }> {
+    const localHomes = this.discoverLocalBotHomes();
+    const folderById = new Map(localHomes.map((h) => [h.id, h.folderSlug]));
+
+    const botsRes = await this.runOrca(['bot', 'list', '--json']);
+    if (botsRes.exitCode !== 0 || botsRes.stdout.trim().length === 0) {
+      return {
+        orcaCliAvailable: false,
+        partialDiscovery: true,
+        bots: localHomes.map((h) => ({
+          id: h.id,
+          name: h.name,
+          folderSlug: h.folderSlug,
+          hooks: [],
+        })),
+      };
+    }
+
+    const parsedBots = parseOrcaBots(botsRes.stdout);
+    const localIdsByName = new Map<string, string[]>();
+    for (const h of localHomes) {
+      const list = localIdsByName.get(h.name) ?? [];
+      list.push(h.id);
+      localIdsByName.set(h.name, list);
+    }
+
+    let allWebhooksSucceeded = true;
+    const out = (
+      await Promise.all(
+        parsedBots.map(async (bot): Promise<DiscoveredOrcaBot | null> => {
+          let botId = bot.id?.trim();
+          if (!botId) {
+            const localMatches = localIdsByName.get(bot.name.trim()) ?? [];
+            if (localMatches.length === 1) {
+              botId = localMatches[0];
+            }
+          }
+          if (!botId) {
+            allWebhooksSucceeded = false;
+            return null;
+          }
+          const whRes = await this.runOrca(['webhooks', 'list', '--bot', botId, '--json']);
+          const parsedJson = whRes.exitCode === 0 ? tryParseJson(whRes.stdout) : null;
+          if (whRes.exitCode !== 0 || parsedJson === null) {
+            allWebhooksSucceeded = false;
+          }
+          const parsedHooks = parsedJson !== null ? parseOrcaWebhooks(botId, bot.name, whRes.stdout) : [];
+          const hooks: DiscoveredOrcaWebhookHook[] = [];
+          for (const h of parsedHooks) {
+            if (!h.id) continue;
+            hooks.push({
+              hookId: h.id,
+              ...(h.automationId ? { automationId: h.automationId } : {}),
+              ...(h.name ? { automationName: h.name } : {}),
+            });
+          }
+          return {
+            id: botId,
+            name: bot.name,
+            ...(bot.status ? { status: bot.status } : {}),
+            ...(folderById.has(botId) ? { folderSlug: folderById.get(botId) } : {}),
+            hooks,
+          };
+        }),
+      )
+    ).filter((b): b is DiscoveredOrcaBot => b !== null);
+
+    return {
+      orcaCliAvailable: true,
+      partialDiscovery: !allWebhooksSucceeded,
+      bots: out,
     };
   }
 
@@ -900,7 +1269,7 @@ export class OrcaTopologyInspector {
 
   /**
    * Matches webhook URL hookIds (`wh_...`) against live `orca webhooks list` to resolve
-   * target Orca Bot names dynamically without hardcoding personal bot identifiers.
+   * immutable target Orca Bot IDs (`bot.id ?? bot.name`) dynamically without hardcoding bot names.
    */
   async resolveBotMappingForWebhookUrls(
     urlsBySource: Partial<Record<'discord' | 'google_chat' | 'gmail' | 'cle', string | undefined>>,
@@ -925,14 +1294,15 @@ export class OrcaTopologyInspector {
     }
     const bots = parseOrcaBots(botsRes.stdout);
     for (const bot of bots) {
-      const whRes = await this.runOrca(['webhooks', 'list', '--bot', bot.name, '--json']);
+      const botKey = bot.id ?? bot.name;
+      const whRes = await this.runOrca(['webhooks', 'list', '--bot', botKey, '--json']);
       if (whRes.exitCode !== 0) continue;
-      const hooks = parseOrcaWebhooks(bot.name, whRes.stdout);
+      const hooks = parseOrcaWebhooks(botKey, bot.name, whRes.stdout);
       for (const hook of hooks) {
         if (!hook.id) continue;
         const src = hookIdToSource.get(hook.id);
         if (src && !mapping[src]) {
-          mapping[src] = bot.name;
+          mapping[src] = botKey;
         }
       }
     }

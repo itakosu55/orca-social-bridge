@@ -40,9 +40,10 @@ const bridgeDaemonUrl =
   process.env.ORCA_BRIDGE_DAEMON_URL ||
   DEFAULT_BRIDGE_DAEMON_URL;
 const botId =
+  getArgValue(args, '--bot-id') ??
   getArgValue(args, '--bot') ??
-  process.env.ORCA_BOT_NAME ??
   process.env.ORCA_BOT_ID ??
+  process.env.ORCA_BOT_NAME ??
   'unknown';
 const explicitDbFile = getArgValue(args, '--db-file') ?? process.env.DB_FILE;
 const explicitHistoryFile = getArgValue(args, '--history-file') ?? process.env.HISTORY_FILE;

@@ -24,6 +24,7 @@ export interface ThinTriggerPayload {
   source: string;
   conversationKey: string;
   targetBotId: string;
+  targetBotName?: string;
   handlingStatus: HandlingStatus;
   requiresReplyDraft: boolean;
   triggerCount: number;
@@ -32,6 +33,7 @@ export interface ThinTriggerPayload {
 
 export interface BuildThinTriggerOptions {
   targetBotId?: string;
+  targetBotName?: string;
   maxDigestChars?: number;
   nowMs?: number;
   recentContext?: ThinTriggerContextItem[];
@@ -275,6 +277,7 @@ export function buildThinTriggerPayload(
     Math.max(128, options.maxDigestChars ?? DEFAULT_MAX_DIGEST_CHARS),
   );
   const targetBotId = options.targetBotId ?? windowState.targetBotId;
+  const targetBotName = options.targetBotName?.trim();
   const untrustedNote = options.untrustedNote ?? DEFAULT_UNTRUSTED_DATA_NOTE;
 
   const triggerTexts = windowState.envelopes.map((env) => stripControlChars(extractBestEnvelopeText(env)));
@@ -301,6 +304,7 @@ export function buildThinTriggerPayload(
     source: windowState.source,
     conversationKey: windowState.conversationKey,
     targetBotId,
+    ...(targetBotName && targetBotName !== targetBotId ? { targetBotName } : {}),
     handlingStatus: windowState.handlingStatus,
     requiresReplyDraft: windowState.requiresReplyDraft,
     triggerCount: windowState.envelopes.length,
