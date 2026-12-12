@@ -1,8 +1,8 @@
 import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SCHEMA_VERSION,
@@ -11,11 +11,13 @@ import {
 } from '@orca-social-bridge/core';
 import {
   createSqliteDataProvider,
+  DEFAULT_MCP_SERVER_ICONS,
   DEFAULT_SUPPORTED_PROTOCOL_VERSIONS,
   McpHistoryServer,
   READ_ONLY_MCP_TOOL_NAMES,
   READ_ONLY_MCP_TOOLS,
   type McpDataProvider,
+  type McpServerInfo,
 } from '@orca-social-bridge/orca-sink';
 import {
   CloudflareAccessJwtVerifier,
@@ -245,14 +247,79 @@ describe('McpHistoryServer Read-Only allowlist, localPath stripping, size cap & 
       supportedProtocolVersions: DEFAULT_SUPPORTED_PROTOCOL_VERSIONS,
     });
 
-    // 1. Protocol version negotiation
+    // 1. Protocol version negotiation & serverInfo metadata (title, websiteUrl, icons)
     const initKnown = await roServer.handleMessage({
       jsonrpc: '2.0',
       id: 1,
       method: 'initialize',
       params: { protocolVersion: '2025-06-18' },
     });
-    expect((initKnown?.result as { protocolVersion: string }).protocolVersion).toBe('2025-06-18');
+    const initResult = initKnown?.result as {
+      protocolVersion: string;
+      serverInfo: McpServerInfo;
+    };
+    expect(initResult.protocolVersion).toBe('2025-06-18');
+    expect(initResult.serverInfo).toMatchObject({
+      name: 'orca-social-bridge-mcp',
+      version: '0.2.0',
+      title: 'Orca Social Bridge',
+      websiteUrl: 'https://github.com/itakosu55/orca-social-bridge',
+    });
+    expect(initResult.serverInfo.icons).toHaveLength(2);
+
+    const pngIcon = initResult.serverInfo.icons!.find((i) => i.mimeType === 'image/png');
+    const svgIcon = initResult.serverInfo.icons!.find((i) => i.mimeType === 'image/svg+xml');
+    expect(pngIcon).toBeDefined();
+    expect(pngIcon!.sizes).toEqual(['128x128']);
+    expect(pngIcon!.src.startsWith('data:image/png;base64,')).toBe(true);
+    const decodedPng = Buffer.from(
+      pngIcon!.src.slice('data:image/png;base64,'.length),
+      'base64',
+    );
+    expect([...decodedPng.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(
+      decodedPng.equals(readFileSync(resolve('apps/browser-extension/icons/icon-128.png'))),
+    ).toBe(true);
+
+    expect(svgIcon).toBeDefined();
+    expect(svgIcon!.sizes).toEqual(['any']);
+    expect(svgIcon!.src.startsWith('data:image/svg+xml;base64,')).toBe(true);
+    const decodedSvg = Buffer.from(
+      svgIcon!.src.slice('data:image/svg+xml;base64,'.length),
+      'base64',
+    );
+    expect(decodedSvg.toString('utf8')).toContain('<svg');
+    expect(decodedSvg.toString('utf8')).toContain('</svg>');
+    expect(decodedSvg.equals(readFileSync(resolve('assets/brand/logo-compact.svg')))).toBe(true);
+
+    // Custom serverInfo & icons overrides
+    const customServer = new McpHistoryServer(providerWithSync, {
+      serverInfo: {
+        name: 'custom-bridge',
+        title: 'Custom Bridge',
+        websiteUrl: 'https://mcp.itakosu55.com',
+      },
+      icons: [DEFAULT_MCP_SERVER_ICONS[1]!],
+    });
+    const customInit = await customServer.handleMessage({
+      jsonrpc: '2.0',
+      id: 100,
+      method: 'initialize',
+    });
+    expect((customInit?.result as { serverInfo: McpServerInfo }).serverInfo).toMatchObject({
+      name: 'custom-bridge',
+      title: 'Custom Bridge',
+      websiteUrl: 'https://mcp.itakosu55.com',
+      icons: [{ mimeType: 'image/svg+xml', sizes: ['any'] }],
+    });
+
+    const noIconServer = new McpHistoryServer(providerWithSync, { icons: [] });
+    const noIconInit = await noIconServer.handleMessage({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'initialize',
+    });
+    expect((noIconInit?.result as { serverInfo: McpServerInfo }).serverInfo.icons).toBeUndefined();
 
     const initUnknown = await roServer.handleMessage({
       jsonrpc: '2.0',
@@ -923,6 +990,15 @@ describe('createBridgeServer + Remote Read-Only MCP HTTP integration', () => {
     expect(originRes.status).toBe(200);
     expect(originRes.headers.get('access-control-allow-origin')).toBeNull();
     expect(originRes.headers.get('set-cookie')).toBeNull();
+    const originJson = (await originRes.json()) as {
+      result: { serverInfo: McpServerInfo };
+    };
+    expect(originJson.result.serverInfo).toMatchObject({
+      name: 'orca-social-bridge-mcp',
+      title: 'Orca Social Bridge',
+      websiteUrl: 'https://github.com/itakosu55/orca-social-bridge',
+    });
+    expect(originJson.result.serverInfo.icons).toHaveLength(2);
 
     // notifications/initialized -> 202
     const notifRes = await fetch(remoteUrl, {

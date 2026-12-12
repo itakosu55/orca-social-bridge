@@ -34,6 +34,21 @@ import {
   type SpaceSummary,
 } from '@orca-social-bridge/core';
 import { UNTRUSTED_DATA_NOTE } from './webhook-client.js';
+import {
+  DEFAULT_MCP_SERVER_ICONS,
+  type McpServerIcon,
+} from './brand-icons.js';
+
+export const DEFAULT_MCP_SERVER_TITLE = 'Orca Social Bridge';
+export const DEFAULT_MCP_SERVER_WEBSITE_URL = 'https://github.com/itakosu55/orca-social-bridge';
+
+export interface McpServerInfo {
+  name: string;
+  version: string;
+  title?: string;
+  websiteUrl?: string;
+  icons?: McpServerIcon[];
+}
 
 export interface RecentMessagesResult {
   messages: NormalizedMessageEvent[];
@@ -1832,6 +1847,10 @@ export interface McpHistoryServerOptions {
   maxResponseBytes?: number;
   /** Optional ordered list of supported MCP protocolVersion values for `initialize` negotiation. */
   supportedProtocolVersions?: readonly string[];
+  /** Optional overrides for `initialize` `serverInfo` metadata (`name`, `version`, `title`, `websiteUrl`, `icons`). */
+  serverInfo?: Partial<McpServerInfo>;
+  /** Optional shorthand override for `serverInfo.icons` (takes precedence over `serverInfo.icons`). */
+  icons?: readonly McpServerIcon[];
 }
 
 export class McpHistoryServer implements McpJsonRpcHandler {
@@ -1908,6 +1927,25 @@ export class McpHistoryServer implements McpJsonRpcHandler {
       } else {
         negotiatedVersion = rawRequestedVersion ?? SUPPORTED_PROTOCOL_VERSION;
       }
+      const baseIcons =
+        this.options.icons ?? this.options.serverInfo?.icons ?? DEFAULT_MCP_SERVER_ICONS;
+      const resolvedIcons = baseIcons.map((icon) => ({
+        ...icon,
+        sizes: [...icon.sizes],
+      }));
+      const title = this.options.serverInfo?.title ?? DEFAULT_MCP_SERVER_TITLE;
+      const websiteUrl = this.options.serverInfo?.websiteUrl ?? DEFAULT_MCP_SERVER_WEBSITE_URL;
+      const serverInfo: McpServerInfo = {
+        name:
+          this.options.serverInfo?.name ??
+          (effectiveProfile === 'reviewer'
+            ? 'orca-social-bridge-mcp-reviewer'
+            : 'orca-social-bridge-mcp'),
+        version: this.options.serverInfo?.version ?? '0.2.0',
+        ...(title ? { title } : {}),
+        ...(websiteUrl ? { websiteUrl } : {}),
+        ...(resolvedIcons.length > 0 ? { icons: resolvedIcons } : {}),
+      };
       return {
         jsonrpc: '2.0',
         id,
@@ -1916,10 +1954,7 @@ export class McpHistoryServer implements McpJsonRpcHandler {
           capabilities: {
             tools: {},
           },
-          serverInfo: {
-            name: effectiveProfile === 'reviewer' ? 'orca-social-bridge-mcp-reviewer' : 'orca-social-bridge-mcp',
-            version: '0.2.0',
-          },
+          serverInfo,
         },
       };
     }

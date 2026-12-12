@@ -75,7 +75,15 @@ describe('orca-sink: 読み取り専用 MCP サーバー (JSON-RPC / stdio)', ()
     });
     expect(initRes?.result).toMatchObject({
       protocolVersion: '2024-11-05',
-      serverInfo: { name: 'orca-social-bridge-mcp' },
+      serverInfo: {
+        name: 'orca-social-bridge-mcp',
+        title: 'Orca Social Bridge',
+        websiteUrl: 'https://github.com/itakosu55/orca-social-bridge',
+        icons: [
+          { mimeType: 'image/png', sizes: ['128x128'] },
+          { mimeType: 'image/svg+xml', sizes: ['any'] },
+        ],
+      },
     });
 
     // tools/list: 読み取り専用 11 ツール公開（送信・削除系ツールが存在しないこと）
