@@ -152,7 +152,6 @@ import {
   OrcaTopologyInspector,
   type OrcaTopologyInspectorOptions,
 } from './v2/orca-topology-inspector.js';
-import { LocalWebSecurityMiddleware } from './v2/security-middleware.js';
 import { SseBroadcastHub } from './v2/sse-hub.js';
 import { StaticSpaHandler } from './v2/static-spa-handler.js';
 import { V2HttpRouter } from './v2/v2-http-router.js';
@@ -171,6 +170,13 @@ import {
   createGoogleChatWebhookServer,
   type GoogleChatWebhookServerHandle,
 } from './google-chat-webhook-server.js';
+import { ConfigError } from './config.js';
+import type { CloudflareAccessJwks } from './cloudflare-access-jwt.js';
+import {
+  createRemoteMcpServer,
+  type RemoteMcpServerHandle,
+} from './remote-mcp-server.js';
+import { LocalWebSecurityMiddleware, timingSafeCompareStrings } from './v2/security-middleware.js';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB（REST 50件 + ディレクトリ同期バッチ対応）
 const BRIDGE_VERSION = '0.3.0';
@@ -314,6 +320,8 @@ export interface BridgeServerDeps {
   webConsoleDistDir?: string;
   launchCleReauth?: CleReauthLauncher;
   launchGoogleOAuthReauth?: GoogleOAuthReauthLauncher;
+  remoteMcpJwksFetch?: typeof fetch;
+  remoteMcpJwksProvider?: () => Promise<CloudflareAccessJwks>;
 }
 
 export interface IngestSummary {
@@ -373,6 +381,7 @@ export interface BridgeServerHandle {
   readonly tracker: PendingTracker;
   readonly attachmentManager: AttachmentManager;
   readonly googleChatWebhook: GoogleChatWebhookServerHandle | null;
+  readonly remoteMcp: RemoteMcpServerHandle | null;
   readonly googleChatPoller: GoogleChatPoller | null;
   readonly gmailPoller: GmailPoller | null;
   readonly cleSync: CleSyncService | null;
@@ -394,6 +403,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const gcPollerConfig = config.googleChatPoller;
   const gmailPollerConfig = config.gmailPoller;
   const cleConfig = config.cle;
+  const remoteMcpConfig = config.remoteMcp;
   const secretRedactions = [
     ...extractSecretValuesForRedaction(config.orcaWebhookSecret),
     ...(gcConfig?.pathSecret ? [gcConfig.pathSecret] : []),
@@ -406,6 +416,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     ...extractSecretValuesForRedaction(gmailPollerConfig?.orcaWebhookSecret),
     ...(cleConfig?.orcaWebhookUrl ? [cleConfig.orcaWebhookUrl] : []),
     ...extractSecretValuesForRedaction(cleConfig?.orcaWebhookSecret),
+    ...(remoteMcpConfig?.gatewayToken ? [remoteMcpConfig.gatewayToken] : []),
   ];
   const logger =
     deps.logger ??
@@ -1082,6 +1093,40 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       return rawBotId;
     }
   });
+
+  // Dedicated Read-Only Remote MCP listener (:48733) — completely isolated from :48731 and syncCleNow
+  if (
+    remoteMcpConfig?.enabled &&
+    remoteMcpConfig.authMode === 'gateway_token' &&
+    remoteMcpConfig.gatewayToken &&
+    timingSafeCompareStrings(remoteMcpConfig.gatewayToken.trim(), config.bridgeToken.trim())
+  ) {
+    throw new ConfigError(
+      'セキュリティポリシーにより REMOTE_MCP_GATEWAY_TOKEN に BRIDGE_TOKEN と同じ値は使用できません',
+    );
+  }
+  const remoteMcp = remoteMcpConfig?.enabled
+    ? createRemoteMcpServer({
+        host: remoteMcpConfig.host,
+        port: remoteMcpConfig.port,
+        authMode: remoteMcpConfig.authMode,
+        cfAccessTeamDomain: remoteMcpConfig.cfAccessTeamDomain,
+        cfAccessAud: remoteMcpConfig.cfAccessAud,
+        allowedEmails: remoteMcpConfig.allowedEmails,
+        jwksCacheTtlMs: remoteMcpConfig.jwksCacheTtlMs,
+        jwksFetch: deps.remoteMcpJwksFetch,
+        jwksProvider: deps.remoteMcpJwksProvider,
+        gatewayToken: remoteMcpConfig.gatewayToken,
+        allowedHosts: remoteMcpConfig.allowedHosts,
+        maxResponseBytes: remoteMcpConfig.maxResponseBytes,
+        rateLimitMaxRequests: remoteMcpConfig.rateLimitPerMin,
+        dataProvider: createSqliteDataProvider(store),
+        mcpRegistry: v2McpRegistry,
+        sseHub: v2SseHub,
+        nowMs: v2NowMs,
+        logger,
+      })
+    : null;
 
   const resolvedAuthStateFile =
     deps.authStateFile !== undefined ? deps.authStateFile : (config.authStateFile ?? null);
@@ -2592,6 +2637,19 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             pingEnqueuedMessages: 0,
             pingErrors: 0,
           },
+      remoteMcp: remoteMcp
+        ? remoteMcp.getStats()
+        : {
+            enabled: false,
+            host: remoteMcpConfig?.host ?? '127.0.0.1',
+            port: remoteMcpConfig?.port ?? 48733,
+            authMode: remoteMcpConfig?.authMode ?? 'cloudflare_access',
+            totalRequests: 0,
+            authRejected: 0,
+            rateLimited: 0,
+            toolCalls: 0,
+            toolErrors: 0,
+          },
       googleChatPoller: googleChatV2Active
         ? {
             ...baseGoogleChatPoller,
@@ -3443,6 +3501,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     tracker,
     attachmentManager,
     googleChatWebhook,
+    remoteMcp,
     googleChatPoller,
     gmailPoller,
     cleSync,
@@ -3585,6 +3644,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         if (googleChatWebhook) {
           await googleChatWebhook.start();
         }
+        if (remoteMcp) {
+          await remoteMcp.start();
+        }
         if (googleChatPoller && !isV2SourceActive('google_chat')) {
           if (gcPollerConfig && !existsSync(gcPollerConfig.oauthTokenFile)) {
             logger.warn(
@@ -3621,6 +3683,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
         }
         if (googleChatWebhook) {
           await googleChatWebhook.stop();
+        }
+        if (remoteMcp) {
+          await remoteMcp.stop();
         }
         tracker.stop();
         await tracker.whenIdle();
@@ -3691,6 +3756,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       }
       if (googleChatWebhook) {
         await googleChatWebhook.stop();
+      }
+      if (remoteMcp) {
+        await remoteMcp.stop();
       }
       tracker.stop();
       await tracker.whenIdle();

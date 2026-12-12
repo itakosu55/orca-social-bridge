@@ -18,6 +18,8 @@ export * from './google-chat-pending-queue.js';
 export * from './google-chat-poller.js';
 export * from './google-chat-reply-checker.js';
 export * from './google-chat-webhook-server.js';
+export * from './cloudflare-access-jwt.js';
+export * from './remote-mcp-server.js';
 export * from './gmail-mime.js';
 export * from './gmail-oauth.js';
 export * from './gmail-poller.js';
@@ -74,6 +76,13 @@ async function main(): Promise<void> {
     const gcSecret = config.googleChatWebhook.orcaWebhookSecret ?? config.orcaWebhookSecret;
     handle.logger.info(
       `Google Chat 外部 Webhook リスナーを起動しました (http://${gcDisplayHost}:${gcStats.port}, dryRun=${config.dryRun || !gcUrl}, webhookSigned=${gcSecret.length > 0}, bodyTokenConfigured=${Boolean(config.googleChatWebhook.bodyToken)}, precheckEnabled=${gcStats.precheckEnabled}, pingEnabled=${gcStats.pingEnabled}, debounceMs=${config.googleChatWebhook.debounceMs}, maxWaitMs=${config.googleChatWebhook.maxWaitMs})`,
+    );
+  }
+
+  if (handle.remoteMcp && config.remoteMcp?.enabled) {
+    const rmStats = handle.remoteMcp.getStats();
+    handle.logger.info(
+      `Remote Read-Only MCP リスナーを起動しました (http://${rmStats.host}:${rmStats.port}/mcp, authMode=${rmStats.authMode}, allowedHosts=${config.remoteMcp.allowedHosts.length}, allowedEmails=${config.remoteMcp.allowedEmails.length}, maxResponseBytes=${config.remoteMcp.maxResponseBytes}, rateLimitPerMin=${config.remoteMcp.rateLimitPerMin})`,
     );
   }
 

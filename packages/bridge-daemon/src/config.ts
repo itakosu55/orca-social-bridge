@@ -140,6 +140,24 @@ export interface CleIntegrationConfig {
   baseUrl: string;
 }
 
+export type RemoteMcpAuthMode = 'cloudflare_access' | 'gateway_token';
+
+export interface RemoteMcpConfig {
+  enabled: boolean;
+  /** ループバックアドレスのみ許可（127.0.0.1 固定） */
+  host: '127.0.0.1';
+  port: number;
+  authMode: RemoteMcpAuthMode;
+  cfAccessTeamDomain?: string;
+  cfAccessAud?: string;
+  allowedEmails: string[];
+  gatewayToken?: string;
+  allowedHosts: string[];
+  maxResponseBytes: number;
+  rateLimitPerMin: number;
+  jwksCacheTtlMs: number;
+}
+
 export interface BridgeDaemonConfig {
   /** セキュリティ上 127.0.0.1 に固定 */
   host: '127.0.0.1';
@@ -224,6 +242,8 @@ export interface BridgeDaemonConfig {
   allowedOrigins?: string[];
   /** v2 Extension heartbeat staleness threshold in ms (default 45,000) */
   extensionHeartbeatStalenessMs?: number;
+  /** Read-Only Remote MCP 専用リスナー設定（既定 OFF・ポート完全分離） */
+  remoteMcp?: RemoteMcpConfig;
 }
 
 /**
@@ -311,6 +331,49 @@ function parseGoogleChatWebhookHost(value: string | undefined): string {
     );
   }
   return normalized;
+}
+
+function parseRemoteMcpHost(value: string | undefined): '127.0.0.1' {
+  const raw = (value ?? '127.0.0.1').trim();
+  if (raw !== '127.0.0.1') {
+    throw new ConfigError(
+      `セキュリティポリシーにより REMOTE_MCP_HOST は 127.0.0.1 のみ許可されています（指定値: ${raw}）`,
+    );
+  }
+  return '127.0.0.1';
+}
+
+function parseRemoteMcpAuthMode(value: string | undefined): RemoteMcpAuthMode {
+  const lower = (value ?? 'cloudflare_access').trim().toLowerCase();
+  if (lower === 'cloudflare_access' || lower === 'gateway_token') {
+    return lower;
+  }
+  throw new ConfigError(
+    `REMOTE_MCP_AUTH_MODE は 'cloudflare_access' または 'gateway_token' で指定してください: ${value}`,
+  );
+}
+
+function normalizeTeamDomainForConfig(rawDomain: string): string {
+  const trimmed = rawDomain.trim();
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new ConfigError(`REMOTE_MCP_CF_ACCESS_TEAM_DOMAIN の形式が不正です: ${trimmed}`);
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.port !== '' ||
+    (parsed.pathname !== '/' && parsed.pathname !== '') ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    throw new ConfigError(`REMOTE_MCP_CF_ACCESS_TEAM_DOMAIN の形式が不正です: ${trimmed}`);
+  }
+  return parsed.hostname.toLowerCase();
 }
 
 function parseReactionCancelScope(value: string | undefined): ReactionCancelScope {
@@ -890,6 +953,93 @@ export function loadBridgeConfig(
     ),
   );
 
+  // Read-Only Remote MCP 専用リスナー設定（既定 OFF・ループバック限定・ポート完全分離）
+  const remoteMcpEnabled = parseBool(merged.REMOTE_MCP_ENABLED, false);
+  const remoteMcpHost = parseRemoteMcpHost(merged.REMOTE_MCP_HOST);
+  const remoteMcpPort = parseNonNegInt(merged.REMOTE_MCP_PORT, 48733, 'REMOTE_MCP_PORT');
+  if (remoteMcpPort > 65535) {
+    throw new ConfigError(`REMOTE_MCP_PORT の範囲が不正です: ${remoteMcpPort}`);
+  }
+  if (remoteMcpEnabled && remoteMcpPort !== 0) {
+    if (remoteMcpPort === port) {
+      throw new ConfigError(
+        `REMOTE_MCP_PORT (${remoteMcpPort}) はメインの PORT (${port}) と重複できません`,
+      );
+    }
+    if (googleChatWebhookEnabled && googleChatWebhookPort !== 0 && remoteMcpPort === googleChatWebhookPort) {
+      throw new ConfigError(
+        `REMOTE_MCP_PORT (${remoteMcpPort}) は GOOGLE_CHAT_WEBHOOK_PORT (${googleChatWebhookPort}) と重複できません`,
+      );
+    }
+  }
+
+  const remoteMcpAuthMode = parseRemoteMcpAuthMode(merged.REMOTE_MCP_AUTH_MODE);
+  const rawTeamDomain = (merged.REMOTE_MCP_CF_ACCESS_TEAM_DOMAIN ?? '').trim();
+  const remoteMcpCfAccessTeamDomain = rawTeamDomain
+    ? normalizeTeamDomainForConfig(rawTeamDomain)
+    : undefined;
+  const remoteMcpCfAccessAud = (merged.REMOTE_MCP_CF_ACCESS_AUD ?? '').trim() || undefined;
+  const remoteMcpAllowedEmails = parseCsvList(merged.REMOTE_MCP_ALLOWED_EMAILS).map((e) =>
+    e.toLowerCase(),
+  );
+  const remoteMcpGatewayToken = (merged.REMOTE_MCP_GATEWAY_TOKEN ?? '').trim() || undefined;
+  const remoteMcpAllowedHosts = parseCsvList(merged.REMOTE_MCP_ALLOWED_HOSTS);
+  const remoteMcpMaxResponseBytes = Math.max(
+    1024,
+    parseNonNegInt(
+      merged.REMOTE_MCP_MAX_RESPONSE_BYTES,
+      262_144,
+      'REMOTE_MCP_MAX_RESPONSE_BYTES',
+    ),
+  );
+  const remoteMcpRateLimitPerMin = Math.max(
+    1,
+    parseNonNegInt(
+      merged.REMOTE_MCP_RATE_LIMIT_PER_MIN,
+      120,
+      'REMOTE_MCP_RATE_LIMIT_PER_MIN',
+    ),
+  );
+  const remoteMcpJwksCacheTtlMs = Math.max(
+    1000,
+    parseNonNegInt(
+      merged.REMOTE_MCP_JWKS_CACHE_TTL_MS,
+      600_000,
+      'REMOTE_MCP_JWKS_CACHE_TTL_MS',
+    ),
+  );
+
+  if (remoteMcpEnabled) {
+    if (remoteMcpAuthMode === 'cloudflare_access') {
+      if (!remoteMcpCfAccessTeamDomain) {
+        throw new ConfigError(
+          'REMOTE_MCP_ENABLED=true (cloudflare_access) の場合は REMOTE_MCP_CF_ACCESS_TEAM_DOMAIN を設定してください',
+        );
+      }
+      if (!remoteMcpCfAccessAud) {
+        throw new ConfigError(
+          'REMOTE_MCP_ENABLED=true (cloudflare_access) の場合は REMOTE_MCP_CF_ACCESS_AUD を設定してください',
+        );
+      }
+      if (remoteMcpAllowedEmails.length === 0) {
+        throw new ConfigError(
+          'REMOTE_MCP_ENABLED=true (cloudflare_access) の場合は REMOTE_MCP_ALLOWED_EMAILS に 1 件以上のメールアドレスを設定してください',
+        );
+      }
+    } else if (remoteMcpAuthMode === 'gateway_token') {
+      if (!remoteMcpGatewayToken || remoteMcpGatewayToken.length < 16) {
+        throw new ConfigError(
+          'REMOTE_MCP_ENABLED=true (gateway_token) の場合は REMOTE_MCP_GATEWAY_TOKEN に 16 文字以上のシークレットを設定してください',
+        );
+      }
+      if (remoteMcpGatewayToken === bridgeToken) {
+        throw new ConfigError(
+          'セキュリティポリシーにより REMOTE_MCP_GATEWAY_TOKEN に BRIDGE_TOKEN と同じ値は使用できません',
+        );
+      }
+    }
+  }
+
   return {
     host: '127.0.0.1',
     port,
@@ -1018,5 +1168,19 @@ export function loadBridgeConfig(
     allowedHosts,
     allowedOrigins,
     extensionHeartbeatStalenessMs,
+    remoteMcp: {
+      enabled: remoteMcpEnabled,
+      host: remoteMcpHost,
+      port: remoteMcpPort,
+      authMode: remoteMcpAuthMode,
+      ...(remoteMcpCfAccessTeamDomain ? { cfAccessTeamDomain: remoteMcpCfAccessTeamDomain } : {}),
+      ...(remoteMcpCfAccessAud ? { cfAccessAud: remoteMcpCfAccessAud } : {}),
+      allowedEmails: remoteMcpAllowedEmails,
+      ...(remoteMcpGatewayToken ? { gatewayToken: remoteMcpGatewayToken } : {}),
+      allowedHosts: remoteMcpAllowedHosts,
+      maxResponseBytes: remoteMcpMaxResponseBytes,
+      rateLimitPerMin: remoteMcpRateLimitPerMin,
+      jwksCacheTtlMs: remoteMcpJwksCacheTtlMs,
+    },
   };
 }

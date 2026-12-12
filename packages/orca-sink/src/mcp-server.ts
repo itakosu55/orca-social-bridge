@@ -11,6 +11,7 @@ import {
   LocalHistoryStore,
   parseSearchQuery,
   resolveMentionsInText,
+  safeTruncate,
   SqliteHistoryStore,
   type ActiveConversationSummary,
   type ChannelCoverageReport,
@@ -1337,6 +1338,21 @@ export const MCP_TOOLS = [
 
 export const MCP_READONLY_EXTERNAL_TOOLS = MCP_TOOLS.filter((tool) => tool.name !== 'sync_cle_now');
 
+export const READ_ONLY_MCP_TOOLS = MCP_READONLY_EXTERNAL_TOOLS;
+
+export const READ_ONLY_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(
+  READ_ONLY_MCP_TOOLS.map((tool) => tool.name),
+);
+
+export const DEFAULT_REMOTE_MCP_MAX_RESPONSE_BYTES = 262_144;
+
+export const DEFAULT_SUPPORTED_PROTOCOL_VERSIONS = [
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+] as const;
+
 export const MCP_REVIEW_TOOLS = [
   {
     name: 'review_begin',
@@ -1483,6 +1499,314 @@ export function isToolAllowedInProfile(toolName: string, profile: McpToolProfile
 const REVIEW_TOOL_NAMES: ReadonlySet<string> = new Set(MCP_REVIEW_TOOLS.map((t) => t.name));
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
+const PRIMARY_ARRAY_KEYS = [
+  'messages',
+  'results',
+  'conversations',
+  'assignments',
+  'courses',
+  'spaces',
+] as const;
+
+function stripLocalPathsRecursive(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripLocalPathsRecursive(item));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === 'localPath') {
+        continue;
+      }
+      out[k] = stripLocalPathsRecursive(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function truncateStringsRecursive(value: unknown, maxChars: number): unknown {
+  if (typeof value === 'string') {
+    return safeTruncate(value, maxChars);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => truncateStringsRecursive(item, maxChars));
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = truncateStringsRecursive(v, maxChars);
+    }
+    return out;
+  }
+  return value;
+}
+
+function buildToolCallRpcResponse(
+  id: string | number | null,
+  payload: Record<string, unknown>,
+): JsonRpcResponse {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            {
+              note: UNTRUSTED_DATA_NOTE,
+              ...payload,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+    },
+  };
+}
+
+function measureRpcBytes(rpc: JsonRpcResponse): number {
+  return Buffer.byteLength(JSON.stringify(rpc), 'utf8');
+}
+
+function extractMessageId(item: unknown): string | null {
+  if (!item || typeof item !== 'object') return null;
+  const msg = (item as { message?: unknown }).message;
+  if (msg && typeof msg === 'object' && typeof (msg as { id?: unknown }).id === 'string') {
+    return (msg as { id: string }).id;
+  }
+  if (typeof (item as { id?: unknown }).id === 'string') {
+    return (item as { id: string }).id;
+  }
+  return null;
+}
+
+function applyTruncationMetadata(
+  payload: Record<string, unknown>,
+  omittedCount: number,
+  opts?: {
+    toolName?: string;
+    trimmedArrayKey?: string;
+    keptArr?: unknown[];
+    preservedNextAfterMessageId?: string | null;
+  },
+): Record<string, unknown> {
+  const keptLength = opts?.keptArr?.length;
+  const next: Record<string, unknown> = {
+    ...payload,
+    truncated: true,
+    omittedCount,
+  };
+  if (opts?.trimmedArrayKey && keptLength !== undefined && typeof next.count === 'number') {
+    next.count = keptLength;
+  }
+  if (
+    opts?.trimmedArrayKey === 'results' &&
+    next.queryMeta &&
+    typeof next.queryMeta === 'object' &&
+    !Array.isArray(next.queryMeta)
+  ) {
+    next.queryMeta = {
+      ...(next.queryMeta as Record<string, unknown>),
+      returnedCount: keptLength ?? 0,
+      hasMore: true,
+    };
+  }
+  if (
+    opts?.toolName === 'get_messages_in_range' &&
+    opts?.trimmedArrayKey === 'messages' &&
+    omittedCount > 0 &&
+    keptLength !== undefined &&
+    keptLength > 0
+  ) {
+    const lastId =
+      opts.preservedNextAfterMessageId ??
+      (opts.keptArr ? extractMessageId(opts.keptArr[opts.keptArr.length - 1]) : null);
+    if (lastId) {
+      next.hasMore = true;
+      next.nextAfterMessageId = lastId;
+    }
+  }
+  return next;
+}
+
+function fitToolCallResponseToLimit(
+  id: string | number | null,
+  toolName: string,
+  resultData: Record<string, unknown>,
+  maxResponseBytes: number,
+): JsonRpcResponse {
+  const initial = buildToolCallRpcResponse(id, resultData);
+  if (measureRpcBytes(initial) <= maxResponseBytes) {
+    return initial;
+  }
+
+  let working = structuredClone(resultData);
+  let totalOmitted = 0;
+  const keepNewestSlice = toolName === 'get_recent_messages';
+
+  // 1. Primary array trimming (keep newest tail for get_recent_messages, oldest head for range/other tools)
+  for (const key of PRIMARY_ARRAY_KEYS) {
+    const val = working[key];
+    if (!Array.isArray(val) || val.length === 0) continue;
+
+    const origArr = val;
+    const sliceArray = (count: number): unknown[] =>
+      keepNewestSlice && key === 'messages'
+        ? origArr.slice(origArr.length - count)
+        : origArr.slice(0, count);
+
+    let lo = 0;
+    let hi = origArr.length;
+    let bestKeep = 0;
+
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const omitted = origArr.length - mid;
+      const keptArr = sliceArray(mid);
+      const candidate = applyTruncationMetadata(
+        { ...working, [key]: keptArr },
+        totalOmitted + omitted,
+        { toolName, trimmedArrayKey: key, keptArr },
+      );
+      if (measureRpcBytes(buildToolCallRpcResponse(id, candidate)) <= maxResponseBytes) {
+        bestKeep = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    // If even 1 item didn't fit unmodified, try keeping 1 item with string truncation
+    if (bestKeep === 0 && origArr.length > 0) {
+      const targetSingleItem =
+        keepNewestSlice && key === 'messages' ? origArr[origArr.length - 1] : origArr[0];
+      const preservedSingleId = extractMessageId(targetSingleItem);
+      for (const strLimit of [2000, 800, 300, 120]) {
+        const shrunkItem = truncateStringsRecursive(targetSingleItem, strLimit);
+        const omitted = origArr.length - 1;
+        const keptArr = [shrunkItem];
+        const candidate = applyTruncationMetadata(
+          { ...working, [key]: keptArr },
+          totalOmitted + omitted,
+          {
+            toolName,
+            trimmedArrayKey: key,
+            keptArr,
+            preservedNextAfterMessageId: preservedSingleId,
+          },
+        );
+        const rpc = buildToolCallRpcResponse(id, candidate);
+        if (measureRpcBytes(rpc) <= maxResponseBytes) {
+          return rpc;
+        }
+      }
+
+      if (toolName === 'get_messages_in_range' && key === 'messages') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: 'get_messages_in_range response exceeded maxResponseBytes before any message could fit; narrow the time range (after/before) or lower limit.',
+              },
+            ],
+          },
+        };
+      }
+    }
+
+    const keptArr = sliceArray(bestKeep);
+    totalOmitted += origArr.length - bestKeep;
+    working = applyTruncationMetadata(
+      { ...working, [key]: keptArr },
+      totalOmitted,
+      { toolName, trimmedArrayKey: key, keptArr },
+    );
+    const rpcAfterPrimary = buildToolCallRpcResponse(id, working);
+    if (measureRpcBytes(rpcAfterPrimary) <= maxResponseBytes) {
+      return rpcAfterPrimary;
+    }
+  }
+
+  // 2. Context arrays (`before` trims oldest from head; `after` trims newest from tail)
+  if (Array.isArray(working.before) || Array.isArray(working.after)) {
+    const beforeArr = Array.isArray(working.before) ? working.before : [];
+    const afterArr = Array.isArray(working.after) ? working.after : [];
+    const totalCtx = beforeArr.length + afterArr.length;
+
+    let lo = 0;
+    let hi = totalCtx;
+    let bestKeep = 0;
+
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const keepBefore = Math.min(beforeArr.length, Math.ceil(mid / 2));
+      const keepAfter = Math.min(afterArr.length, mid - keepBefore);
+      const remBefore = Math.min(beforeArr.length, mid - keepAfter);
+      const omitted = totalCtx - (remBefore + keepAfter);
+      const candidate = applyTruncationMetadata(
+        {
+          ...working,
+          before: beforeArr.slice(beforeArr.length - remBefore),
+          after: afterArr.slice(0, keepAfter),
+        },
+        totalOmitted + omitted,
+      );
+      if (measureRpcBytes(buildToolCallRpcResponse(id, candidate)) <= maxResponseBytes) {
+        bestKeep = remBefore + keepAfter;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    const keepBefore = Math.min(beforeArr.length, Math.ceil(bestKeep / 2));
+    const keepAfter = Math.min(afterArr.length, bestKeep - keepBefore);
+    const remBefore = Math.min(beforeArr.length, bestKeep - keepAfter);
+    totalOmitted += totalCtx - (remBefore + keepAfter);
+    working = applyTruncationMetadata(
+      {
+        ...working,
+        before: beforeArr.slice(beforeArr.length - remBefore),
+        after: afterArr.slice(0, keepAfter),
+      },
+      totalOmitted,
+    );
+    const rpcAfterCtx = buildToolCallRpcResponse(id, working);
+    if (measureRpcBytes(rpcAfterCtx) <= maxResponseBytes) {
+      return rpcAfterCtx;
+    }
+  }
+
+  // 3. Fallback: progressively safeTruncate oversized strings across remaining payload fields
+  const preservedNextAfterMessageId =
+    typeof working.nextAfterMessageId === 'string' ? working.nextAfterMessageId : null;
+  for (const maxChars of [4000, 2000, 1000, 500, 200, 80, 32]) {
+    const truncated = truncateStringsRecursive(working, maxChars) as Record<string, unknown>;
+    if (preservedNextAfterMessageId) {
+      truncated.nextAfterMessageId = preservedNextAfterMessageId;
+    }
+    const candidate = applyTruncationMetadata(truncated, totalOmitted);
+    const rpc = buildToolCallRpcResponse(id, candidate);
+    if (measureRpcBytes(rpc) <= maxResponseBytes) {
+      return rpc;
+    }
+  }
+
+  return buildToolCallRpcResponse(
+    id,
+    applyTruncationMetadata(
+      { truncatedReason: 'response_exceeded_max_bytes' },
+      totalOmitted,
+    ),
+  );
+}
 
 function optString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
@@ -1500,13 +1824,39 @@ export interface McpHistoryServerOptions {
   cleSyncClient?: CleSyncRpcClientOptions;
   toolProfile?: McpToolProfile;
   defaultBotId?: string;
+  /** Optional allowlist of tool names exposed by tools/list and callable via tools/call. */
+  allowedTools?: ReadonlySet<string> | readonly string[];
+  /** When true, recursively strips host filesystem `localPath` fields from tool outputs. */
+  stripLocalPaths?: boolean;
+  /** Optional maximum serialized JSON-RPC response size in UTF-8 bytes (e.g. 262144 for external MCP). */
+  maxResponseBytes?: number;
+  /** Optional ordered list of supported MCP protocolVersion values for `initialize` negotiation. */
+  supportedProtocolVersions?: readonly string[];
 }
 
 export class McpHistoryServer implements McpJsonRpcHandler {
+  private readonly allowedToolSet: ReadonlySet<string> | null;
+  private readonly stripLocalPaths: boolean;
+  private readonly maxResponseBytes: number | null;
+  private readonly supportedProtocolVersions: readonly string[] | null;
+
   constructor(
     private readonly provider: McpDataProvider,
     private readonly options: McpHistoryServerOptions = {},
-  ) {}
+  ) {
+    this.allowedToolSet = options.allowedTools ? new Set(options.allowedTools) : null;
+    this.stripLocalPaths = options.stripLocalPaths === true;
+    this.maxResponseBytes =
+      typeof options.maxResponseBytes === 'number' &&
+      Number.isFinite(options.maxResponseBytes) &&
+      options.maxResponseBytes > 0
+        ? Math.floor(options.maxResponseBytes)
+        : null;
+    this.supportedProtocolVersions =
+      options.supportedProtocolVersions && options.supportedProtocolVersions.length > 0
+        ? options.supportedProtocolVersions.map((v) => v.trim()).filter(Boolean)
+        : null;
+  }
 
   private resolveEffectiveProfile(requestCtx?: McpRequestContext): McpToolProfile {
     const serverProfile: McpToolProfile = this.options.toolProfile ?? 'standard_reader';
@@ -1545,15 +1895,24 @@ export class McpHistoryServer implements McpJsonRpcHandler {
     const effectiveProfile = this.resolveEffectiveProfile(requestCtx);
 
     if (req.method === 'initialize') {
-      const requestedVersion =
-        typeof req.params?.protocolVersion === 'string'
-          ? req.params.protocolVersion
-          : SUPPORTED_PROTOCOL_VERSION;
+      const rawRequestedVersion =
+        typeof req.params?.protocolVersion === 'string' && req.params.protocolVersion.trim().length > 0
+          ? req.params.protocolVersion.trim()
+          : undefined;
+      let negotiatedVersion: string;
+      if (this.supportedProtocolVersions && this.supportedProtocolVersions.length > 0) {
+        negotiatedVersion =
+          rawRequestedVersion && this.supportedProtocolVersions.includes(rawRequestedVersion)
+            ? rawRequestedVersion
+            : this.supportedProtocolVersions[0]!;
+      } else {
+        negotiatedVersion = rawRequestedVersion ?? SUPPORTED_PROTOCOL_VERSION;
+      }
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: requestedVersion,
+          protocolVersion: negotiatedVersion,
           capabilities: {
             tools: {},
           },
@@ -1570,11 +1929,15 @@ export class McpHistoryServer implements McpJsonRpcHandler {
     }
 
     if (req.method === 'tools/list') {
+      const profileTools = getMcpToolsForProfile(effectiveProfile);
+      const tools = this.allowedToolSet
+        ? profileTools.filter((tool) => this.allowedToolSet!.has(tool.name))
+        : profileTools;
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          tools: getMcpToolsForProfile(effectiveProfile),
+          tools,
         },
       };
     }
@@ -1587,32 +1950,28 @@ export class McpHistoryServer implements McpJsonRpcHandler {
           ? (params.arguments as Record<string, unknown>)
           : {};
 
+      if (this.allowedToolSet && !this.allowedToolSet.has(toolName)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32601, message: `Tool not found or not allowed: ${toolName}` },
+        };
+      }
+
       try {
         if (!isToolAllowedInProfile(toolName, effectiveProfile)) {
           throw new Error(
             `この MCP プロファイル (${effectiveProfile}) ではツール "${toolName}" は許可されていません`,
           );
         }
-        const resultData = await this.executeTool(toolName, args, requestCtx);
-        return {
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(
-                  {
-                    note: UNTRUSTED_DATA_NOTE,
-                    ...resultData,
-                  },
-                  null,
-                  2,
-                ),
-              },
-            ],
-          },
-        };
+        let resultData = await this.executeTool(toolName, args, requestCtx);
+        if (this.stripLocalPaths) {
+          resultData = stripLocalPathsRecursive(resultData) as Record<string, unknown>;
+        }
+        if (this.maxResponseBytes !== null) {
+          return fitToolCallResponseToLimit(id, toolName, resultData, this.maxResponseBytes);
+        }
+        return buildToolCallRpcResponse(id, resultData);
       } catch (err) {
         return {
           jsonrpc: '2.0',
