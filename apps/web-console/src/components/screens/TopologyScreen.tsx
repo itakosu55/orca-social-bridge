@@ -287,6 +287,12 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
     queryFn: () => api.getStoragePolicies(),
   });
 
+  const reviewStatusQuery = useQuery({
+    queryKey: ['review-status'],
+    queryFn: () => api.getReviewStatus(),
+    refetchInterval: 30_000,
+  });
+
   const refreshMutation = useMutation({
     mutationFn: () => api.getTopology(true),
     onSuccess: (data) => {
@@ -1138,6 +1144,8 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
       const excluded = info?.excluded ?? !optedIn;
       const botWarnings = (topo?.warnings ?? []).filter((w) => w.entityId === sel.botId);
       const toolsInfo = topo?.orca.toolsByBot[sel.botId];
+      const reviewBots = Array.isArray(reviewStatusQuery.data?.bots) ? reviewStatusQuery.data.bots : [];
+      const reviewBot = reviewBots.find((b) => b.botId === sel.botId);
       return (
         <div className="space-y-3 text-xs">
           <div className="flex items-center justify-between gap-2">
@@ -1223,6 +1231,36 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
               <div className="font-semibold">Orca Bot Tools</div>
               <div className="text-muted-foreground break-words">
                 Own: {toolsInfo.own.join(', ') || '—'} · Inherited: {toolsInfo.inherited.join(', ') || '—'}
+              </div>
+            </div>
+          )}
+          {reviewBot && (
+            <div className="space-y-1.5 pt-2 border-t border-border">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">日次振り返りカーソル ({reviewBot.role})</span>
+                <Badge variant={reviewBot.isStale24h ? 'err' : 'ok'}>
+                  {reviewBot.isStale24h ? '24h 超滞留' : '正常'}
+                </Badge>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                <div className="rounded bg-muted/50 px-2 py-1">
+                  Tier 1/2/3 未処理:{' '}
+                  <span className="font-mono font-semibold tabular-nums">
+                    {reviewBot.pendingTier1Count} / {reviewBot.pendingTier2Count} / {reviewBot.pendingTier3Count}
+                  </span>
+                </div>
+                <div className="rounded bg-muted/50 px-2 py-1">
+                  未振り返り通数:{' '}
+                  <span className="font-mono font-semibold tabular-nums">
+                    {reviewBot.pendingMessagesCount}
+                  </span>
+                </div>
+                <div className="rounded bg-muted/50 px-2 py-1 col-span-2">
+                  最終成功:{' '}
+                  <span className="font-mono tabular-nums">
+                    {reviewBot.lastSuccessfulAt ? formatDateTimeLocal(reviewBot.lastSuccessfulAt) : '未実行'}
+                  </span>
+                </div>
               </div>
             </div>
           )}
@@ -1400,6 +1438,63 @@ export function TopologyScreen({ onNavigateTab }: TopologyScreenProps) {
           </CardContent>
         </Card>
       </div>
+
+      {/* Daily Review Cursor Status Strip */}
+      {Array.isArray(reviewStatusQuery.data?.bots) && reviewStatusQuery.data.bots.length > 0 && (
+        <Card data-testid="review-status-summary">
+          <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2">
+            <div className="min-w-0">
+              <CardTitle className="text-sm">日次振り返りカーソル状態 (深夜 /mcp/review)</CardTitle>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                {reviewStatusQuery.data?.windowCheck?.windowLabel ?? '03:30-06:30 JST'} ·{' '}
+                {reviewStatusQuery.data?.windowCheck?.allowed ? '実行ウィンドウ解放中' : '日中は自動ロック中'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant={reviewStatusQuery.data?.windowCheck?.allowed ? 'ok' : 'default'}>
+                {reviewStatusQuery.data?.windowCheck?.allowed
+                  ? reviewStatusQuery.data?.windowCheck?.reason === 'temporary_unlock'
+                    ? '一時ロック解除中'
+                    : '実行可能ウィンドウ'
+                  : `ロック (${reviewStatusQuery.data?.windowCheck?.currentJstHHMM ?? '--:--'} JST)`}
+              </Badge>
+              <Button size="sm" variant="outline" onClick={() => onNavigateTab('config')}>
+                振り返り設定
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => onNavigateTab('metrics')}>
+                バッチ履歴
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            {reviewStatusQuery.data.bots.map((rb) => (
+              <div
+                key={rb.botId}
+                className={cn(
+                  'rounded-lg border p-2.5 text-xs space-y-1.5 min-w-0',
+                  rb.isStale24h ? 'border-red-500/60 bg-red-500/5' : 'border-border bg-background/60',
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold truncate">{rb.botDisplayName}</span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {rb.isStale24h && <Badge variant="err">24h滞留</Badge>}
+                    <Badge variant={rb.pendingTier1Count > 0 ? 'warn' : 'ok'}>
+                      T1:{rb.pendingTier1Count} / T2:{rb.pendingTier2Count}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground tabular-nums">
+                  <span>未処理: {rb.pendingMessagesCount}件 (T3:{rb.pendingTier3Count})</span>
+                  <span>
+                    最終成功: {rb.lastSuccessfulAt ? formatRelativeAge(rb.lastSuccessfulAt, nowMs) : '未実行'}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Drift Warnings Banner */}
       {(topology?.warnings.length ?? 0) > 0 && (

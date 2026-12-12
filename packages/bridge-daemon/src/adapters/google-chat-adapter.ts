@@ -96,6 +96,8 @@ export interface GoogleChatV2AdapterOptions {
   includeMentionAll?: boolean;
   pollWindowMs?: number;
   maxSpaces?: number;
+  maxSpacesPages?: number;
+  maxMessagesPagesPerSpace?: number;
   apiBaseUrl?: string;
   requestTimeoutMs?: number;
   fetch?: typeof fetch;
@@ -128,6 +130,8 @@ export class GoogleChatV2Adapter implements PollableSourceAdapterPort {
   private readonly includeMentionAll: boolean;
   private readonly pollWindowMs: number;
   private readonly maxSpaces: number;
+  private readonly maxSpacesPages: number;
+  private readonly maxMessagesPagesPerSpace: number;
   private readonly apiBaseUrl: string;
   private readonly requestTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
@@ -144,7 +148,9 @@ export class GoogleChatV2Adapter implements PollableSourceAdapterPort {
     this.ownerEmail = normalizeOwnerEmail(options.ownerEmail);
     this.includeMentionAll = options.includeMentionAll ?? true;
     this.pollWindowMs = Math.max(60_000, options.pollWindowMs ?? 7_200_000);
-    this.maxSpaces = Math.max(1, options.maxSpaces ?? 20);
+    this.maxSpaces = Math.max(1, options.maxSpaces ?? 100);
+    this.maxSpacesPages = Math.max(1, options.maxSpacesPages ?? 5);
+    this.maxMessagesPagesPerSpace = Math.max(1, options.maxMessagesPagesPerSpace ?? 5);
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_CHAT_API_BASE_URL).replace(/\/+$/, '');
     this.requestTimeoutMs = Math.max(1_000, options.requestTimeoutMs ?? 10_000);
     this.fetchFn = options.fetch ?? globalThis.fetch;
@@ -354,29 +360,52 @@ export class GoogleChatV2Adapter implements PollableSourceAdapterPort {
     accessToken: string,
     windowStartMs: number,
   ): Promise<GoogleChatSpaceItem[]> {
-    const url = new URL(`${this.apiBaseUrl}/spaces`);
-    url.searchParams.set('pageSize', '100');
-    const res = await this.fetchFn(url.toString(), {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-        accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
-    });
-    if (!res.ok) {
-      throw new Error(`Google Chat spaces.list HTTP ${res.status}`);
-    }
-    const data = (await res.json()) as { spaces?: GoogleChatSpaceItem[] };
-    const spaces = Array.isArray(data.spaces) ? data.spaces : [];
-    const active = spaces
-      .filter((s) => typeof s.name === 'string' && SPACE_RESOURCE_PATTERN.test(s.name))
-      .filter((s) => {
-        if (!s.lastActiveTime) return true;
-        const ms = Date.parse(s.lastActiveTime);
-        return !Number.isFinite(ms) || ms >= windowStartMs;
+    const collected: GoogleChatSpaceItem[] = [];
+    let pageToken: string | undefined;
+
+    for (let page = 0; page < this.maxSpacesPages; page += 1) {
+      const url = new URL(`${this.apiBaseUrl}/spaces`);
+      url.searchParams.set('pageSize', '100');
+      if (pageToken) {
+        url.searchParams.set('pageToken', pageToken);
+      }
+      const res = await this.fetchFn(url.toString(), {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
       });
-    return active.slice(0, this.maxSpaces);
+      if (!res.ok) {
+        throw new Error(`Google Chat spaces.list HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as { spaces?: GoogleChatSpaceItem[]; nextPageToken?: string };
+      if (Array.isArray(data.spaces)) {
+        collected.push(...data.spaces);
+      }
+      if (!data.nextPageToken) {
+        break;
+      }
+      pageToken = data.nextPageToken;
+    }
+
+    const candidates: Array<{ space: GoogleChatSpaceItem; sortMs: number }> = [];
+    for (const s of collected) {
+      if (typeof s.name !== 'string' || !SPACE_RESOURCE_PATTERN.test(s.name)) continue;
+      if (!s.lastActiveTime) {
+        // Keep spaces/DMs without lastActiveTime, sorted after timestamped active spaces
+        candidates.push({ space: s, sortMs: 0 });
+        continue;
+      }
+      const ms = Date.parse(s.lastActiveTime);
+      if (!Number.isFinite(ms) || ms >= windowStartMs) {
+        candidates.push({ space: s, sortMs: Number.isFinite(ms) ? ms : 0 });
+      }
+    }
+
+    candidates.sort((a, b) => b.sortMs - a.sortMs);
+    return candidates.slice(0, this.maxSpaces).map((c) => c.space);
   }
 
   private async listSpaceMessages(
@@ -384,23 +413,39 @@ export class GoogleChatV2Adapter implements PollableSourceAdapterPort {
     spaceName: string,
     windowStartIso: string,
   ): Promise<GoogleChatMessageItem[]> {
-    const url = new URL(`${this.apiBaseUrl}/${spaceName}/messages`);
-    url.searchParams.set('filter', `createTime > "${windowStartIso}"`);
-    url.searchParams.set('orderBy', 'createTime asc');
-    url.searchParams.set('pageSize', '100');
-    const res = await this.fetchFn(url.toString(), {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-        accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
-    });
-    if (res.status === 404) return [];
-    if (!res.ok) {
-      throw new Error(`Google Chat spaces.messages.list HTTP ${res.status}`);
+    const collected: GoogleChatMessageItem[] = [];
+    let pageToken: string | undefined;
+
+    for (let page = 0; page < this.maxMessagesPagesPerSpace; page += 1) {
+      const url = new URL(`${this.apiBaseUrl}/${spaceName}/messages`);
+      url.searchParams.set('filter', `createTime > "${windowStartIso}"`);
+      url.searchParams.set('orderBy', 'createTime asc');
+      url.searchParams.set('pageSize', '100');
+      if (pageToken) {
+        url.searchParams.set('pageToken', pageToken);
+      }
+      const res = await this.fetchFn(url.toString(), {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
+      });
+      if (res.status === 404) break;
+      if (!res.ok) {
+        throw new Error(`Google Chat spaces.messages.list HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as { messages?: GoogleChatMessageItem[]; nextPageToken?: string };
+      if (Array.isArray(data.messages)) {
+        collected.push(...data.messages);
+      }
+      if (!data.nextPageToken) {
+        break;
+      }
+      pageToken = data.nextPageToken;
     }
-    const data = (await res.json()) as { messages?: GoogleChatMessageItem[] };
-    return Array.isArray(data.messages) ? data.messages : [];
+
+    return collected;
   }
 }

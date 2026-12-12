@@ -44,6 +44,44 @@ export interface RecentMessagesResult {
   };
 }
 
+export type McpToolProfile = 'readonly_external' | 'standard_reader' | 'reviewer';
+
+export interface McpRequestContext {
+  botId?: string;
+  role?: McpToolProfile;
+  manualOverride?: boolean;
+}
+
+export interface ReviewBeginToolArgs {
+  botId: string;
+  platforms?: Array<'discord' | 'gmail' | 'google_chat' | 'cle'>;
+  maxTier1InlineMessages?: number;
+  includeTier2Digest?: boolean;
+  manualOverride?: boolean;
+}
+
+export interface ReviewReadThreadToolArgs {
+  botId: string;
+  batchId: string;
+  conversationKey: string;
+  afterRowid?: number;
+  limit?: number;
+}
+
+export interface ReviewCommitToolArgs {
+  botId: string;
+  batchId: string;
+  defaultTier2Decision?: 'reviewed' | 'skipped' | 'deferred';
+  defaultTier2Reason?: string;
+  decisions?: Array<{
+    conversationKey: string;
+    status: 'reviewed' | 'skipped' | 'deferred';
+    reason?: string;
+  }>;
+  note?: string;
+  manualOverride?: boolean;
+}
+
 export interface McpDataProvider {
   listConversations(opts?: {
     platform?: string;
@@ -82,6 +120,10 @@ export interface McpDataProvider {
     force?: boolean;
     suppressWebhook?: boolean;
   }): Promise<Record<string, unknown>>;
+  reviewBegin?(args: ReviewBeginToolArgs): Promise<Record<string, unknown>>;
+  reviewReadThread?(args: ReviewReadThreadToolArgs): Promise<Record<string, unknown>>;
+  reviewCommit?(args: ReviewCommitToolArgs): Promise<Record<string, unknown>>;
+  reviewStatus?(opts?: { botId?: string }): Promise<Record<string, unknown>>;
 }
 
 export const DEFAULT_BRIDGE_DAEMON_URL = 'http://127.0.0.1:48731';
@@ -1293,6 +1335,153 @@ export const MCP_TOOLS = [
   },
 ] as const;
 
+export const MCP_READONLY_EXTERNAL_TOOLS = MCP_TOOLS.filter((tool) => tool.name !== 'sync_cle_now');
+
+export const MCP_REVIEW_TOOLS = [
+  {
+    name: 'review_begin',
+    description:
+      '【深夜振り返り専用 (--role reviewer / /mcp/review)】Bot の SQLite 既読カーソルから未振り返りの新規・遅延メッセージを決定論的 3 段階（Tier 1 必読全文・Tier 2 高密度 YAML ダイジェスト・Tier 3 自動スキップ）でバッチ開始します。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        platforms: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['discord', 'gmail', 'google_chat', 'cle'],
+          },
+          description: '対象プラットフォームの絞り込み（省略時は Bot スコープ内の全プラットフォーム）',
+        },
+        maxTier1InlineMessages: {
+          type: 'number',
+          description: 'Tier 1 会話あたり初回レスポンスにインライン展開する最大メッセージ数（10〜200、既定 40）',
+        },
+        includeTier2Digest: {
+          type: 'boolean',
+          description: 'Tier 2 高密度 YAML ダイジェストを含めるか（既定 true）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'review_read_thread',
+    description:
+      '【深夜振り返り専用】review_begin で開いたバッチ内の会話（Tier 2 詳細確認や Tier 1 次ページ）を読み込み、サーバー側の閲覧済みフラグを更新します。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batchId: {
+          type: 'string',
+          description: 'review_begin が返却した batchId',
+        },
+        conversationKey: {
+          type: 'string',
+          description: '読み込む会話キー',
+        },
+        afterRowid: {
+          type: 'number',
+          description: 'ページネーション時の続き開始 rowid（nextAfterRowid を指定）',
+        },
+        limit: {
+          type: 'number',
+          description: '取得する最大メッセージ件数（既定 80、最大 200）',
+        },
+      },
+      required: ['batchId', 'conversationKey'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'review_commit',
+    description:
+      '【深夜振り返り専用】review_begin バッチを確定し、閲覧済み会話・Tier 2 判定・Tier 3 自動スキップ分のみ SQLite 既読カーソルを安全に前進させます。未閲覧の Tier 1 や次ページ未読会話は前進を拒否します。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batchId: {
+          type: 'string',
+          description: 'review_begin が返却した batchId',
+        },
+        defaultTier2Decision: {
+          type: 'string',
+          enum: ['reviewed', 'skipped', 'deferred'],
+          description: 'decisions に個別指定がない Tier 2 会話の既定判定（既定 reviewed）',
+        },
+        defaultTier2Reason: {
+          type: 'string',
+          description: 'defaultTier2Decision の理由（例: tier2_digest_checked）',
+        },
+        decisions: {
+          type: 'array',
+          description: '会話ごとの明示判定（Tier 1 を deferred/skipped にする場合や Tier 2 個別理由指定）',
+          items: {
+            type: 'object',
+            properties: {
+              conversationKey: { type: 'string' },
+              status: {
+                type: 'string',
+                enum: ['reviewed', 'skipped', 'deferred'],
+              },
+              reason: { type: 'string' },
+            },
+            required: ['conversationKey', 'status'],
+            additionalProperties: false,
+          },
+        },
+        note: {
+          type: 'string',
+          description: '今回の振り返りサマリメモ',
+        },
+      },
+      required: ['batchId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'review_status',
+    description:
+      '【深夜振り返り専用】各 Bot の未振り返り残件数・最終成功日時・24h 超滞留アラート・アクティブバッチ状況を照会します。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        botId: {
+          type: 'string',
+          description: '特定 Bot のみ照会する場合の Bot UUID（省略時は全 Bot または自 Bot）',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+] as const;
+
+export const MCP_REVIEWER_TOOLS = [...MCP_TOOLS, ...MCP_REVIEW_TOOLS] as const;
+
+const PROFILE_RANK: Record<McpToolProfile, number> = {
+  readonly_external: 0,
+  standard_reader: 1,
+  reviewer: 2,
+};
+
+export function getMcpToolsForProfile(profile: McpToolProfile) {
+  if (profile === 'readonly_external') return MCP_READONLY_EXTERNAL_TOOLS;
+  if (profile === 'reviewer') return MCP_REVIEWER_TOOLS;
+  return MCP_TOOLS;
+}
+
+const TOOL_NAMES_BY_PROFILE: Record<McpToolProfile, ReadonlySet<string>> = {
+  readonly_external: new Set(MCP_READONLY_EXTERNAL_TOOLS.map((t) => t.name)),
+  standard_reader: new Set(MCP_TOOLS.map((t) => t.name)),
+  reviewer: new Set(MCP_REVIEWER_TOOLS.map((t) => t.name)),
+};
+
+export function isToolAllowedInProfile(toolName: string, profile: McpToolProfile): boolean {
+  return TOOL_NAMES_BY_PROFILE[profile].has(toolName);
+}
+
+const REVIEW_TOOL_NAMES: ReadonlySet<string> = new Set(MCP_REVIEW_TOOLS.map((t) => t.name));
+
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
 
 function optString(value: unknown): string | undefined {
@@ -1309,15 +1498,25 @@ function optInt(value: unknown, fallback: number): number {
 
 export interface McpHistoryServerOptions {
   cleSyncClient?: CleSyncRpcClientOptions;
+  toolProfile?: McpToolProfile;
+  defaultBotId?: string;
 }
 
-export class McpHistoryServer {
+export class McpHistoryServer implements McpJsonRpcHandler {
   constructor(
     private readonly provider: McpDataProvider,
     private readonly options: McpHistoryServerOptions = {},
   ) {}
 
-  async handleMessage(raw: unknown): Promise<JsonRpcResponse | null> {
+  private resolveEffectiveProfile(requestCtx?: McpRequestContext): McpToolProfile {
+    const serverProfile: McpToolProfile = this.options.toolProfile ?? 'standard_reader';
+    const requestedProfile = requestCtx?.role;
+    if (!requestedProfile) return serverProfile;
+    // Never allow per-request context to escalate beyond the server's configured profile
+    return PROFILE_RANK[requestedProfile] <= PROFILE_RANK[serverProfile] ? requestedProfile : serverProfile;
+  }
+
+  async handleMessage(raw: unknown, requestCtx?: McpRequestContext): Promise<JsonRpcResponse | null> {
     if (!raw || typeof raw !== 'object') {
       return {
         jsonrpc: '2.0',
@@ -1343,6 +1542,8 @@ export class McpHistoryServer {
       return null;
     }
 
+    const effectiveProfile = this.resolveEffectiveProfile(requestCtx);
+
     if (req.method === 'initialize') {
       const requestedVersion =
         typeof req.params?.protocolVersion === 'string'
@@ -1357,7 +1558,7 @@ export class McpHistoryServer {
             tools: {},
           },
           serverInfo: {
-            name: 'orca-social-bridge-mcp',
+            name: effectiveProfile === 'reviewer' ? 'orca-social-bridge-mcp-reviewer' : 'orca-social-bridge-mcp',
             version: '0.2.0',
           },
         },
@@ -1373,7 +1574,7 @@ export class McpHistoryServer {
         jsonrpc: '2.0',
         id,
         result: {
-          tools: MCP_TOOLS,
+          tools: getMcpToolsForProfile(effectiveProfile),
         },
       };
     }
@@ -1387,7 +1588,12 @@ export class McpHistoryServer {
           : {};
 
       try {
-        const resultData = await this.executeTool(toolName, args);
+        if (!isToolAllowedInProfile(toolName, effectiveProfile)) {
+          throw new Error(
+            `この MCP プロファイル (${effectiveProfile}) ではツール "${toolName}" は許可されていません`,
+          );
+        }
+        const resultData = await this.executeTool(toolName, args, requestCtx);
         return {
           jsonrpc: '2.0',
           id,
@@ -1446,7 +1652,11 @@ export class McpHistoryServer {
     throw new Error('conversationKey または channelId が必須です');
   }
 
-  private async executeTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async executeTool(
+    name: string,
+    args: Record<string, unknown>,
+    requestCtx?: McpRequestContext,
+  ): Promise<Record<string, unknown>> {
     if (name === 'list_conversations') {
       const platform = optString(args.platform);
       const scope =
@@ -1651,25 +1861,136 @@ export class McpHistoryServer {
       );
     }
 
+    if (REVIEW_TOOL_NAMES.has(name)) {
+      const resolvedBotId = (requestCtx?.botId ?? this.options.defaultBotId ?? '').trim();
+      const assertBotBound = (): string => {
+        if (!resolvedBotId || resolvedBotId === 'unknown') {
+          throw new Error('review_* ツールには有効な --bot <uuid> が必須です');
+        }
+        return resolvedBotId;
+      };
+
+      if (name === 'review_begin') {
+        if (!this.provider.reviewBegin) {
+          throw new Error(
+            'review_begin は Daemon 停止中の Read-Only フォールバックでは利用できません。bridge-daemon (/mcp/review) に接続してください。',
+          );
+        }
+        const botId = assertBotBound();
+        const rawPlatforms = Array.isArray(args.platforms)
+          ? args.platforms.filter(
+              (p): p is 'discord' | 'gmail' | 'google_chat' | 'cle' =>
+                p === 'discord' || p === 'gmail' || p === 'google_chat' || p === 'cle',
+            )
+          : undefined;
+        return this.provider.reviewBegin({
+          botId,
+          ...(rawPlatforms && rawPlatforms.length > 0 ? { platforms: rawPlatforms } : {}),
+          ...(typeof args.maxTier1InlineMessages === 'number'
+            ? { maxTier1InlineMessages: optInt(args.maxTier1InlineMessages, 40) }
+            : {}),
+          ...(typeof args.includeTier2Digest === 'boolean'
+            ? { includeTier2Digest: args.includeTier2Digest }
+            : {}),
+          ...(requestCtx?.manualOverride ? { manualOverride: true } : {}),
+        });
+      }
+
+      if (name === 'review_read_thread') {
+        if (!this.provider.reviewReadThread) {
+          throw new Error(
+            'review_read_thread は Daemon 停止中の Read-Only フォールバックでは利用できません。bridge-daemon (/mcp/review) に接続してください。',
+          );
+        }
+        const botId = assertBotBound();
+        const batchId = optString(args.batchId);
+        const conversationKey = optString(args.conversationKey);
+        if (!batchId || !conversationKey) {
+          throw new Error('batchId と conversationKey は必須です');
+        }
+        return this.provider.reviewReadThread({
+          botId,
+          batchId,
+          conversationKey,
+          ...(typeof args.afterRowid === 'number' ? { afterRowid: optInt(args.afterRowid, 0) } : {}),
+          ...(typeof args.limit === 'number' ? { limit: optInt(args.limit, 80) } : {}),
+        });
+      }
+
+      if (name === 'review_commit') {
+        if (!this.provider.reviewCommit) {
+          throw new Error(
+            'review_commit は Daemon 停止中の Read-Only フォールバックでは利用できません。bridge-daemon (/mcp/review) に接続してください。',
+          );
+        }
+        const botId = assertBotBound();
+        const batchId = optString(args.batchId);
+        if (!batchId) {
+          throw new Error('batchId は必須です');
+        }
+        const rawDefaultT2 = optString(args.defaultTier2Decision);
+        const defaultTier2Decision =
+          rawDefaultT2 === 'reviewed' || rawDefaultT2 === 'skipped' || rawDefaultT2 === 'deferred'
+            ? rawDefaultT2
+            : undefined;
+        const decisions = Array.isArray(args.decisions)
+          ? args.decisions
+              .filter((d): d is Record<string, unknown> => Boolean(d) && typeof d === 'object')
+              .map((d) => {
+                const ck = optString(d.conversationKey);
+                const st = optString(d.status);
+                if (!ck || (st !== 'reviewed' && st !== 'skipped' && st !== 'deferred')) {
+                  throw new Error('decisions の各要素には conversationKey と有効な status が必要です');
+                }
+                return {
+                  conversationKey: ck,
+                  status: st as 'reviewed' | 'skipped' | 'deferred',
+                  ...(optString(d.reason) ? { reason: optString(d.reason) } : {}),
+                };
+              })
+          : undefined;
+        return this.provider.reviewCommit({
+          botId,
+          batchId,
+          defaultTier2Decision,
+          defaultTier2Reason: optString(args.defaultTier2Reason),
+          decisions,
+          note: optString(args.note),
+          ...(requestCtx?.manualOverride ? { manualOverride: true } : {}),
+        });
+      }
+
+      if (name === 'review_status') {
+        if (!this.provider.reviewStatus) {
+          throw new Error(
+            'review_status は Daemon 停止中の Read-Only フォールバックでは利用できません。bridge-daemon (/mcp/review) に接続してください。',
+          );
+        }
+        const targetBotId = optString(args.botId) ?? (resolvedBotId && resolvedBotId !== 'unknown' ? resolvedBotId : undefined);
+        return this.provider.reviewStatus({ botId: targetBotId });
+      }
+    }
+
     throw new Error(`未定義のツールです: ${name}`);
   }
 }
 
 export interface McpJsonRpcHandler {
-  handleMessage(raw: unknown): Promise<JsonRpcResponse | null>;
+  handleMessage(raw: unknown, requestCtx?: McpRequestContext): Promise<JsonRpcResponse | null>;
 }
 
 export interface McpDaemonProxyOptions {
   daemonUrl: string;
   token: string;
   botId?: string;
+  role?: McpToolProfile;
   fallbackServer?: McpJsonRpcHandler;
   fetch?: typeof fetch;
   timeoutMs?: number;
 }
 
 /**
- * Thin JSON-RPC proxy forwarding MCP stdio requests to the local Daemon's `POST /mcp?bot=<botId>`
+ * Thin JSON-RPC proxy forwarding MCP stdio requests to the local Daemon's `/mcp` or `/mcp/review`
  * endpoint so all Bot MCP calls are centrally metered, falling back to local read-only SQLite
  * only when the Daemon is unreachable.
  */
@@ -1677,6 +1998,7 @@ export class McpDaemonProxyHandler implements McpJsonRpcHandler {
   private readonly baseUrl: string;
   private readonly token: string;
   private readonly botId: string;
+  private readonly role: McpToolProfile;
   private readonly fallbackServer?: McpJsonRpcHandler;
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
@@ -1688,6 +2010,7 @@ export class McpDaemonProxyHandler implements McpJsonRpcHandler {
     this.baseUrl = options.daemonUrl.replace(/\/+$/, '');
     this.token = options.token.trim();
     this.botId = options.botId?.trim() || 'unknown';
+    this.role = options.role ?? 'standard_reader';
     this.fallbackServer = options.fallbackServer;
     this.fetchFn = options.fetch ?? fetch;
     this.timeoutMs = Math.max(500, options.timeoutMs ?? 15_000);
@@ -1696,7 +2019,7 @@ export class McpDaemonProxyHandler implements McpJsonRpcHandler {
   async handleMessage(raw: unknown): Promise<JsonRpcResponse | null> {
     if (!this.token) {
       if (this.fallbackServer) {
-        return this.fallbackServer.handleMessage(raw);
+        return this.fallbackServer.handleMessage(raw, { botId: this.botId, role: this.role });
       }
       return {
         jsonrpc: '2.0',
@@ -1705,7 +2028,8 @@ export class McpDaemonProxyHandler implements McpJsonRpcHandler {
       };
     }
 
-    const endpoint = `${this.baseUrl}/mcp?bot=${encodeURIComponent(this.botId)}`;
+    const endpointPath = this.role === 'reviewer' ? '/mcp/review' : '/mcp';
+    const endpoint = `${this.baseUrl}${endpointPath}?bot=${encodeURIComponent(this.botId)}`;
     try {
       const res = await this.fetchFn(endpoint, {
         method: 'POST',
@@ -1737,22 +2061,22 @@ export class McpDaemonProxyHandler implements McpJsonRpcHandler {
       }
 
       if ((res.status === 404 || res.status >= 500) && this.fallbackServer) {
-        return this.fallbackServer.handleMessage(raw);
+        return this.fallbackServer.handleMessage(raw, { botId: this.botId, role: this.role });
       }
 
       return {
         jsonrpc: '2.0',
         id: raw && typeof raw === 'object' && 'id' in raw ? ((raw as { id?: string | number | null }).id ?? null) : null,
-        error: { code: -32603, message: `Daemon /mcp returned HTTP ${res.status}` },
+        error: { code: -32603, message: `Daemon ${endpointPath} returned HTTP ${res.status}` },
       };
     } catch {
       if (this.fallbackServer) {
-        return this.fallbackServer.handleMessage(raw);
+        return this.fallbackServer.handleMessage(raw, { botId: this.botId, role: this.role });
       }
       return {
         jsonrpc: '2.0',
         id: raw && typeof raw === 'object' && 'id' in raw ? ((raw as { id?: string | number | null }).id ?? null) : null,
-        error: { code: -32603, message: 'Daemon /mcp unreachable and no fallback available' },
+        error: { code: -32603, message: `Daemon ${endpointPath} unreachable and no fallback available` },
       };
     }
   }

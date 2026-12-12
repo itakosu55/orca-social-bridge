@@ -10,12 +10,14 @@ import {
   extractOrcaHookIdFromUrl,
   isValidOptInBotId,
   parseBotDirectoryConfig,
+  parseReviewConfig,
   parseRoutingTable,
   parseWebhookBotOptInConfig,
   parseWebhookTargetsConfig,
   resolveBotDisplayName,
   resolveCanonicalBotId,
   resolveEffectiveWebhookBotOptIn,
+  REVIEW_CONFIG_KEY,
   StorageRetentionPolicySchema,
   WEBHOOK_BOTS_CONFIG_KEY,
   WEBHOOK_TARGETS_CONFIG_KEY,
@@ -25,8 +27,10 @@ import {
   type WebhookTargetBinding,
 } from '@orca-social-bridge/domain';
 import {
+  DailyReviewService,
   OptimisticConcurrencyError,
   PollingScheduler,
+  ReviewGuardError,
   SecretLeakageError,
   toBucketHour,
   type DeliveryEventType,
@@ -49,7 +53,8 @@ import {
   webhookUrlSecretKey,
   type FileSecretVault,
 } from '@orca-social-bridge/infra-sqlite';
-import { decodeWebhookSecret, McpHistoryServer } from '@orca-social-bridge/orca-sink';
+import type { CrawlPolicy, SqliteHistoryStore } from '@orca-social-bridge/core';
+import { decodeWebhookSecret, McpHistoryServer, type McpToolProfile } from '@orca-social-bridge/orca-sink';
 import type { ExtensionHeartbeatTracker } from '../adapters/extension-heartbeat.js';
 import type { SourceManifestRegistry } from '../adapters/manifest-registry.js';
 import type { AuthLifecycleManager } from './auth-lifecycle.js';
@@ -77,6 +82,7 @@ export interface V2HttpContext {
   pollingScheduler: PollingScheduler;
   extensionHeartbeat: ExtensionHeartbeatTracker;
   mcpHistoryServer: McpHistoryServer;
+  mcpReviewerServer?: McpHistoryServer;
   mcpRegistry: McpClientRegistry;
   topologyInspector: OrcaTopologyInspector;
   sseHub: SseBroadcastHub;
@@ -85,6 +91,8 @@ export interface V2HttpContext {
   flushOutboxUseCase: FlushDueOutboxUseCase;
   replayOutboxUseCase: ReplayOutboxBatchUseCase;
   reconcileOutboxRoutingUseCase?: ReconcileOutboxRoutingUseCase;
+  dailyReviewService?: DailyReviewService;
+  historyStore?: SqliteHistoryStore;
   db?: DatabaseSync;
   dbFile?: string | null;
   commRepo?: UnifiedSqliteCommunicationRepository;
@@ -180,7 +188,7 @@ export class V2HttpRouter {
     // 1. Handle CORS preflight without wildcard CORS
     if (
       method === 'OPTIONS' &&
-      (path.startsWith('/v2/') || path === '/mcp' || path === '/v1/extension/heartbeat')
+      (path.startsWith('/v2/') || path === '/mcp' || path === '/mcp/review' || path === '/v1/extension/heartbeat')
     ) {
       res.writeHead(204, this.ctx.security.getCorsPreflightHeaders(req));
       res.end();
@@ -335,8 +343,9 @@ export class V2HttpRouter {
     const isV1Heartbeat = path === '/v1/extension/heartbeat';
     const isV2Route = path.startsWith('/v2/');
     const isMcpRoute = path === '/mcp';
+    const isMcpReviewRoute = path === '/mcp/review';
 
-    if (!isV1Heartbeat && !isV2Route && !isMcpRoute) {
+    if (!isV1Heartbeat && !isV2Route && !isMcpRoute && !isMcpReviewRoute) {
       return false;
     }
 
@@ -388,13 +397,13 @@ export class V2HttpRouter {
       return true;
     }
 
-    // Daemon-hosted /mcp JSON-RPC 2.0 endpoint
-    if (isMcpRoute) {
+    // Daemon-hosted /mcp (reader) & /mcp/review (reviewer) JSON-RPC 2.0 endpoints
+    if (isMcpRoute || isMcpReviewRoute) {
       if (method !== 'POST') {
         sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
         return true;
       }
-      await this.handleMcpPost(req, res, url);
+      await this.handleMcpPost(req, res, url, isMcpReviewRoute ? 'reviewer' : 'standard_reader');
       return true;
     }
 
@@ -1545,11 +1554,326 @@ export class V2HttpRouter {
       return true;
     }
 
+    // Daily Review Cursor Management & Audit APIs
+    if (path.startsWith('/v2/review/')) {
+      return this.handleReviewRoute(req, res, url, method, path);
+    }
+
     sendJson(res, 404, { ok: false, error: 'not_found' });
     return true;
   }
 
-  private async handleMcpPost(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  private async handleReviewRoute(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    method: string,
+    path: string,
+  ): Promise<boolean> {
+    if (path === '/v2/review/crawl-policy') {
+      if (!this.ctx.historyStore) {
+        sendJson(res, 503, { ok: false, error: 'history_store_unavailable' });
+        return true;
+      }
+      if (method === 'GET') {
+        const platform = url.searchParams.get('platform')?.trim() || undefined;
+        const query = url.searchParams.get('query')?.trim() || undefined;
+        const limitRaw = Number(url.searchParams.get('limit') ?? '250');
+        const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 250;
+        const spaces = this.ctx.historyStore.listSpaces({ platform, query });
+        const conversations = this.ctx.historyStore.listConversations({ platform, query, limit });
+        sendJson(res, 200, { ok: true, spaces, conversations });
+        return true;
+      }
+      if (method === 'PUT') {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+          return true;
+        }
+        if (!bodyRes.value || typeof bodyRes.value !== 'object' || Array.isArray(bodyRes.value)) {
+          sendJson(res, 400, { ok: false, error: 'expected_object_body' });
+          return true;
+        }
+        const obj = bodyRes.value as Record<string, unknown>;
+        const targetType = typeof obj.targetType === 'string' ? obj.targetType : '';
+        const rawPolicy = typeof obj.policy === 'string' ? obj.policy : '';
+        if (rawPolicy !== 'default' && rawPolicy !== 'priority' && rawPolicy !== 'excluded') {
+          sendJson(res, 400, { ok: false, error: 'invalid_crawl_policy' });
+          return true;
+        }
+        const policy = rawPolicy as CrawlPolicy;
+
+        if (targetType === 'space') {
+          const platform = typeof obj.platform === 'string' && obj.platform.trim() ? obj.platform.trim() : 'discord';
+          const spaceId = typeof obj.spaceId === 'string' ? obj.spaceId.trim() : '';
+          if (!spaceId) {
+            sendJson(res, 400, { ok: false, error: 'spaceId_required' });
+            return true;
+          }
+          this.ctx.historyStore.setSpaceCrawlPolicy(platform, spaceId, policy);
+          this.ctx.sseHub.broadcast('config', {
+            kind: 'crawl_policy_updated',
+            targetType: 'space',
+            platform,
+            spaceId,
+            policy,
+          });
+          sendJson(res, 200, { ok: true, targetType: 'space', platform, spaceId, policy });
+          return true;
+        }
+
+        if (targetType === 'conversation') {
+          const conversationKey =
+            typeof obj.conversationKey === 'string' ? obj.conversationKey.trim() : '';
+          if (!conversationKey) {
+            sendJson(res, 400, { ok: false, error: 'conversationKey_required' });
+            return true;
+          }
+          const updated = this.ctx.historyStore.setConversationCrawlPolicy(conversationKey, policy);
+          if (!updated) {
+            sendJson(res, 404, { ok: false, error: 'conversation_not_found' });
+            return true;
+          }
+          this.ctx.sseHub.broadcast('config', {
+            kind: 'crawl_policy_updated',
+            targetType: 'conversation',
+            conversationKey,
+            policy,
+          });
+          sendJson(res, 200, { ok: true, targetType: 'conversation', conversationKey, policy });
+          return true;
+        }
+
+        sendJson(res, 400, { ok: false, error: 'invalid_target_type' });
+        return true;
+      }
+      sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      return true;
+    }
+
+    const reviewService = this.ctx.dailyReviewService;
+    if (!reviewService) {
+      sendJson(res, 503, { ok: false, error: 'daily_review_service_unavailable' });
+      return true;
+    }
+
+    try {
+      if (path === '/v2/review/status' && method === 'GET') {
+        const botId = url.searchParams.get('botId')?.trim() || undefined;
+        const status = await reviewService.getStatus(botId);
+        sendJson(res, 200, { ok: true, ...status });
+        return true;
+      }
+
+      if (path === '/v2/review/cursors' && method === 'GET') {
+        const limitRaw = Number(url.searchParams.get('limit') ?? '100');
+        const offsetRaw = Number(url.searchParams.get('offset') ?? '0');
+        const onlyPendingRaw = url.searchParams.get('onlyPending');
+        const onlyPending = onlyPendingRaw === '1' || onlyPendingRaw === 'true';
+        const statusFilter = url.searchParams.get('status')?.trim() || undefined;
+        const searchFilter = url.searchParams.get('search')?.trim().toLowerCase() || '';
+        const resCursors = await reviewService.listCursors({
+          botId: url.searchParams.get('botId')?.trim() || undefined,
+          platform: url.searchParams.get('platform')?.trim() || undefined,
+          onlyPending,
+          limit:
+            statusFilter || searchFilter
+              ? 500
+              : Number.isFinite(limitRaw) && limitRaw > 0
+                ? Math.min(500, Math.floor(limitRaw))
+                : 100,
+          offset:
+            statusFilter || searchFilter
+              ? 0
+              : Number.isFinite(offsetRaw) && offsetRaw >= 0
+                ? Math.floor(offsetRaw)
+                : 0,
+        });
+        let filtered = resCursors.cursors;
+        if (statusFilter) {
+          filtered = filtered.filter((c) => c.lastStatus === statusFilter);
+        }
+        if (searchFilter) {
+          filtered = filtered.filter(
+            (c) =>
+              c.conversationKey.toLowerCase().includes(searchFilter) ||
+              (c.spaceName ?? '').toLowerCase().includes(searchFilter) ||
+              (c.channelName ?? '').toLowerCase().includes(searchFilter),
+          );
+        }
+        const safeLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(500, Math.floor(limitRaw)) : 100;
+        const safeOffset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+        const paged = statusFilter || searchFilter ? filtered.slice(safeOffset, safeOffset + safeLimit) : filtered;
+        sendJson(res, 200, {
+          ok: true,
+          total: statusFilter || searchFilter ? filtered.length : resCursors.total,
+          cursors: paged,
+        });
+        return true;
+      }
+
+      if (path === '/v2/review/batches' && method === 'GET') {
+        const limitRaw = Number(url.searchParams.get('limit') ?? '30');
+        const statusParam = url.searchParams.get('status')?.trim();
+        const validStatus =
+          statusParam === 'in_progress' ||
+          statusParam === 'committed' ||
+          statusParam === 'aborted' ||
+          statusParam === 'expired'
+            ? statusParam
+            : undefined;
+        const batches = reviewService.listBatches({
+          botId: url.searchParams.get('botId')?.trim() || undefined,
+          status: validStatus,
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.floor(limitRaw)) : 30,
+        });
+        sendJson(res, 200, { ok: true, total: batches.length, batches });
+        return true;
+      }
+
+      const batchDetailMatch = /^\/v2\/review\/batches\/([^/]+)$/.exec(path);
+      if (batchDetailMatch && method === 'GET') {
+        const batchId = decodeURIComponent(batchDetailMatch[1]!);
+        const detail = reviewService.getBatchDetail(batchId);
+        if (!detail) {
+          sendJson(res, 404, { ok: false, error: 'review_batch_not_found' });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, ...detail });
+        return true;
+      }
+
+      if (path === '/v2/review/bootstrap' && method === 'POST') {
+        const bodyRes = await readJsonBody(req, true);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+          return true;
+        }
+        const obj =
+          bodyRes.value && typeof bodyRes.value === 'object' && !Array.isArray(bodyRes.value)
+            ? (bodyRes.value as Record<string, unknown>)
+            : {};
+        const botIds = Array.isArray(obj.botIds)
+          ? obj.botIds.filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+          : undefined;
+        const cutoffIso = typeof obj.cutoffIso === 'string' ? obj.cutoffIso : undefined;
+        const overwriteExisting =
+          typeof obj.overwriteExisting === 'boolean' ? obj.overwriteExisting : true;
+        const result = await reviewService.bootstrap({ botIds, cutoffIso, overwriteExisting });
+        this.ctx.sseHub.broadcast('review', {
+          type: 'review.bootstrapped',
+          cutoffIso: result.cutoffIso,
+          bootstrapRowid: result.bootstrapRowid,
+          botIds: result.botsInitialized.map((b) => b.botId),
+        });
+        sendJson(res, 200, { ok: true, result });
+        return true;
+      }
+
+      if (path === '/v2/review/reset' && method === 'POST') {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+          return true;
+        }
+        if (!bodyRes.value || typeof bodyRes.value !== 'object' || Array.isArray(bodyRes.value)) {
+          sendJson(res, 400, { ok: false, error: 'expected_object_body' });
+          return true;
+        }
+        const obj = bodyRes.value as Record<string, unknown>;
+        const botId = typeof obj.botId === 'string' ? obj.botId.trim() : '';
+        const sinceIso = typeof obj.sinceIso === 'string' ? obj.sinceIso.trim() : '';
+        const conversationKey =
+          typeof obj.conversationKey === 'string' && obj.conversationKey.trim()
+            ? obj.conversationKey.trim()
+            : undefined;
+        if (!botId || !sinceIso) {
+          sendJson(res, 400, { ok: false, error: 'botId_and_sinceIso_required' });
+          return true;
+        }
+        const result = await reviewService.resetCursors({
+          botId,
+          conversationKey,
+          sinceIso,
+        });
+        sendJson(res, 200, { ok: true, result });
+        return true;
+      }
+
+      if (path === '/v2/review/config' && method === 'GET') {
+        const cfg = await reviewService.getConfigWithRevision();
+        sendJson(res, 200, { ok: true, ...cfg });
+        return true;
+      }
+
+      if (path === '/v2/review/config' && method === 'PUT') {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, { ok: false, error: bodyRes.error });
+          return true;
+        }
+        if (!bodyRes.value || typeof bodyRes.value !== 'object' || Array.isArray(bodyRes.value)) {
+          sendJson(res, 400, { ok: false, error: 'expected_object_body' });
+          return true;
+        }
+        const obj = bodyRes.value as Record<string, unknown>;
+        const rawConfig = obj.config !== undefined ? obj.config : obj;
+        const expectedRevision =
+          typeof obj.expectedRevision === 'number' ? obj.expectedRevision : undefined;
+        const summary =
+          typeof obj.summary === 'string' && obj.summary.trim().length > 0
+            ? obj.summary.trim()
+            : 'Updated review.config';
+        const parsed = parseReviewConfig(rawConfig);
+        const revision = await this.ctx.manageConfig.updateConfig({
+          expectedRevision,
+          patch: { [REVIEW_CONFIG_KEY]: parsed },
+          summary,
+        });
+        this.ctx.sseHub.broadcast('review', {
+          type: 'review.config_updated',
+          revisionId: revision.revisionId,
+          summary,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          revisionId: revision.revisionId,
+          config: parsed,
+          isDefault: false,
+        });
+        return true;
+      }
+    } catch (err) {
+      if (err instanceof ReviewGuardError) {
+        sendJson(res, err.httpStatus, { ok: false, error: err.code, message: err.message });
+        return true;
+      }
+      this.sendConfigError(res, err);
+      return true;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'not_found' });
+    return true;
+  }
+
+  private async handleMcpPost(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    profile: McpToolProfile,
+  ): Promise<void> {
+    const mcpServer =
+      profile === 'reviewer' ? this.ctx.mcpReviewerServer : this.ctx.mcpHistoryServer;
+    if (!mcpServer) {
+      sendJson(res, 503, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32000, message: `MCP server for profile "${profile}" is not available` },
+      });
+      return;
+    }
+
     const bodyRes = await readJsonBody(req);
     if (!bodyRes.ok) {
       sendJson(res, bodyRes.status, {
@@ -1562,7 +1886,17 @@ export class V2HttpRouter {
 
     const queryBot = url.searchParams.get('bot')?.trim();
     const headerBot = typeof req.headers['x-orca-bot'] === 'string' ? req.headers['x-orca-bot'].trim() : '';
-    const botId = queryBot || headerBot || 'unknown';
+    const rawBotId = queryBot || headerBot || 'unknown';
+    let canonicalBotId = rawBotId;
+    if (rawBotId !== 'unknown') {
+      try {
+        const snap = await this.ctx.manageConfig.getSnapshot();
+        const botDir = this.extractBotDirectoryFromEntries(snap.entries);
+        canonicalBotId = resolveCanonicalBotId(rawBotId, botDir);
+      } catch {
+        canonicalBotId = rawBotId;
+      }
+    }
 
     const raw = bodyRes.value;
     const method =
@@ -1570,7 +1904,8 @@ export class V2HttpRouter {
         ? (raw as { method: string }).method
         : 'unknown';
 
-    this.ctx.mcpRegistry.recordRequest(botId, method);
+    this.ctx.mcpRegistry.recordRequest(canonicalBotId, method);
+    const requestCtx = { botId: canonicalBotId, role: profile };
 
     if (method === 'tools/call') {
       const params =
@@ -1579,21 +1914,22 @@ export class V2HttpRouter {
           : {};
       const toolName = typeof params.name === 'string' ? params.name : 'unknown';
       const startMs = this.nowMsFn();
-      const rpcResponse = await this.ctx.mcpHistoryServer.handleMessage(raw);
+      const rpcResponse = await mcpServer.handleMessage(raw, requestCtx);
       const latencyMs = Math.max(0, this.nowMsFn() - startMs);
       const resultObj = rpcResponse?.result as { isError?: unknown } | undefined;
       const isError = Boolean(rpcResponse?.error || resultObj?.isError);
 
       await this.ctx.mcpRegistry.recordToolCall({
-        botId,
+        botId: canonicalBotId,
         toolName,
         latencyMs,
         isError,
       });
       this.ctx.sseHub.broadcast('metrics', {
         pipeline: 'mcp',
-        botId,
+        botId: canonicalBotId,
         toolName,
+        profile,
         latencyMs,
         isError,
       });
@@ -1607,7 +1943,7 @@ export class V2HttpRouter {
       return;
     }
 
-    const rpcResponse = await this.ctx.mcpHistoryServer.handleMessage(raw);
+    const rpcResponse = await mcpServer.handleMessage(raw, requestCtx);
     if (!rpcResponse) {
       res.writeHead(202);
       res.end();

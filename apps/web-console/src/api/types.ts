@@ -399,3 +399,131 @@ export interface DeliveryEventRecord {
   detail: Record<string, unknown>;
   createdAt: string;
 }
+
+export interface ReviewWindowCheck {
+  allowed: boolean;
+  reason: 'window_disabled' | 'temporary_unlock' | 'within_jst_window' | 'outside_jst_window';
+  currentJstHHMM: string;
+  windowLabel: string;
+  temporaryUnlockUntil: string | null;
+}
+
+export interface ReviewBatchRecord {
+  batchId: string;
+  botId: string;
+  status: 'in_progress' | 'committed' | 'aborted' | 'expired';
+  snapshotMaxRowid: number;
+  startedAt: string;
+  expiresAt: string;
+  committedAt: string | null;
+  totalConversations: number;
+  tier1Count: number;
+  tier2Count: number;
+  tier3SkippedCount: number;
+  cleAssignmentsCount: number;
+  summary: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface ReviewBatchItemRecord {
+  batchId: string;
+  conversationKey: string;
+  platform: string;
+  tier: 'tier1' | 'tier2' | 'tier3';
+  fromRowid: number;
+  toRowid: number;
+  messageCount: number;
+  fromEffectiveTs: string | null;
+  toEffectiveTs: string | null;
+  deliveredInline: boolean;
+  viewedDetail: boolean;
+  hasUnreadPages: boolean;
+  commitStatus: 'pending' | 'reviewed' | 'skipped' | 'tier3_auto_skipped' | 'deferred';
+  skipReason: string | null;
+  triageReason: string;
+  updatedAt: string;
+  spaceName?: string | null;
+  channelName?: string | null;
+}
+
+export interface ReviewBotStatusSummary {
+  botId: string;
+  botDisplayName: string;
+  role: 'domain' | 'inbox_catchall';
+  bootstrapRowid: number;
+  bootstrapAt: string;
+  lastSuccessfulBatchId: string | null;
+  lastSuccessfulAt: string | null;
+  lastCleAssignmentsSyncAt: string | null;
+  pendingTier1Count: number;
+  pendingTier2Count: number;
+  pendingTier3Count: number;
+  pendingMessagesCount: number;
+  pendingByPlatform: Record<string, number>;
+  oldestPendingEffectiveTs: string | null;
+  isStale24h: boolean;
+  activeBatch: ReviewBatchRecord | null;
+  lastBatch: ReviewBatchRecord | null;
+}
+
+export interface ReviewConfig {
+  version: 1;
+  enabled: boolean;
+  allowedBotIds: string[];
+  scheduleWindowJst: {
+    enabled: boolean;
+    startMinutesJst: number;
+    endMinutesJst: number;
+    temporaryUnlockUntil?: string | null;
+  };
+  maxTier1InlineMessagesDefault: number;
+  tier2MaxDigestCharsPerConv: number;
+  tier2MaxPreviewMessages: number;
+  suspiciousBulkSkipThreshold: number;
+  blockSuspiciousBulkSkip: boolean;
+  batchTtlMinutes: number;
+  staleAlertHours: number;
+  botScopes: Record<string, unknown>;
+}
+
+export interface ReviewCursorRecord {
+  botId: string;
+  conversationKey: string;
+  platform: string;
+  lastReviewedRowid: number;
+  lastReviewedCapturedAt: string | null;
+  lastReviewedEffectiveTs: string | null;
+  lastReviewedMessageId: string | null;
+  lastBatchId: string | null;
+  lastStatus: string;
+  skipReason: string | null;
+  reviewedAt: string;
+  updatedAt: string;
+  scope?: string;
+  spaceId?: string | null;
+  spaceName?: string | null;
+  channelName?: string | null;
+  effectiveCrawlPolicy?: 'default' | 'priority' | 'excluded';
+  pendingCount?: number;
+  oldestPendingEffectiveTs?: string | null;
+}
+
+export interface ReviewCrawlPolicySpace {
+  platform: string;
+  spaceId: string;
+  name: string;
+  crawlPolicy: 'default' | 'priority' | 'excluded';
+  updatedAt: string;
+}
+
+export interface ReviewCrawlPolicyConversation {
+  conversationKey: string;
+  platform: string;
+  scope: string;
+  spaceId: string | null;
+  spaceName: string | null;
+  channelId: string | null;
+  channelName: string | null;
+  crawlPolicy: 'default' | 'priority' | 'excluded';
+  lastCapturedAt: string;
+}

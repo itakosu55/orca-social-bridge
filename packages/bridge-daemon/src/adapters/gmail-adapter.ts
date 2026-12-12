@@ -67,8 +67,15 @@ interface GmailHistoryResponse {
     id?: string;
     messagesAdded?: Array<{ message?: { id?: string; threadId?: string } }>;
     labelsAdded?: Array<{ message?: { id?: string; threadId?: string }; labelIds?: string[] }>;
+    labelsRemoved?: Array<{ message?: { id?: string; threadId?: string }; labelIds?: string[] }>;
   }>;
+  nextPageToken?: string;
   historyId?: string;
+}
+
+interface GmailMessageListResponse {
+  messages?: Array<{ id?: string; threadId?: string }>;
+  nextPageToken?: string;
 }
 
 export interface GmailV2AdapterOptions {
@@ -80,6 +87,8 @@ export interface GmailV2AdapterOptions {
   immediateLabels?: readonly string[];
   cleNotificationSenders?: readonly string[];
   maxBodyChars?: number;
+  maxHistoryPages?: number;
+  maxBackfillPages?: number;
   apiBaseUrl?: string;
   requestTimeoutMs?: number;
   fetch?: typeof fetch;
@@ -119,6 +128,8 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
   private readonly immediateLabelSet: Set<string>;
   private readonly cleSenderSet: Set<string>;
   private readonly maxBodyChars: number;
+  private readonly maxHistoryPages: number;
+  private readonly maxBackfillPages: number;
   private readonly apiBaseUrl: string;
   private readonly requestTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
@@ -145,6 +156,8 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
         .filter(Boolean),
     );
     this.maxBodyChars = Math.max(256, options.maxBodyChars ?? DEFAULT_GMAIL_BODY_MAX_CHARS);
+    this.maxHistoryPages = Math.max(1, options.maxHistoryPages ?? 10);
+    this.maxBackfillPages = Math.max(1, options.maxBackfillPages ?? 5);
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_GMAIL_API_BASE_URL).replace(/\/+$/, '');
     this.requestTimeoutMs = Math.max(1_000, options.requestTimeoutMs ?? 10_000);
     this.fetchFn = options.fetch ?? globalThis.fetch;
@@ -193,26 +206,34 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
 
       const labelNameById = await this.fetchLabelsMap(accessToken);
       const historyRes = await this.fetchHistory(accessToken, currentHistoryId);
-      if (historyRes.expired) {
-        this.consecutiveFailures = 0;
-        this.lastError = null;
-        return {
-          envelopes: [],
-          nextCursor: {
-            historyId: profile.historyId ?? currentHistoryId,
-            reinitializedAt: new Date(nowMs).toISOString(),
-          },
-          fetchedCount: 0,
-        };
-      }
-
       const candidateIds = new Set<string>();
-      for (const rec of historyRes.records) {
-        for (const item of rec.messagesAdded ?? []) {
-          if (item.message?.id) candidateIds.add(item.message.id);
+      let reinitializedAt: string | undefined;
+
+      if (historyRes.expired) {
+        const lastSyncMs =
+          typeof cursor.lastSyncIso === 'string' ? Date.parse(cursor.lastSyncIso) : Number.NaN;
+        const sinceMs = Number.isFinite(lastSyncMs)
+          ? Math.max(0, lastSyncMs - 3_600_000)
+          : Math.max(0, nowMs - 86_400_000);
+        const backfillIds = await this.fetchRecentMessageIdsFallback(
+          accessToken,
+          Math.floor(sinceMs / 1000),
+        );
+        for (const id of backfillIds) {
+          candidateIds.add(id);
         }
-        for (const item of rec.labelsAdded ?? []) {
-          if (item.message?.id) candidateIds.add(item.message.id);
+        reinitializedAt = new Date(nowMs).toISOString();
+      } else {
+        for (const rec of historyRes.records) {
+          for (const item of rec.messagesAdded ?? []) {
+            if (item.message?.id) candidateIds.add(item.message.id);
+          }
+          for (const item of rec.labelsAdded ?? []) {
+            if (item.message?.id) candidateIds.add(item.message.id);
+          }
+          for (const item of rec.labelsRemoved ?? []) {
+            if (item.message?.id) candidateIds.add(item.message.id);
+          }
         }
       }
 
@@ -384,6 +405,7 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
         nextCursor: {
           historyId: historyRes.nextHistoryId ?? profile.historyId ?? currentHistoryId,
           lastSyncIso: new Date(nowMs).toISOString(),
+          ...(reinitializedAt ? { reinitializedAt } : {}),
         },
         fetchedCount: envelopes.length,
       };
@@ -456,24 +478,82 @@ export class GmailV2Adapter implements PollableSourceAdapterPort {
     accessToken: string,
     startHistoryId: string,
   ): Promise<{ expired: boolean; records: NonNullable<GmailHistoryResponse['history']>; nextHistoryId?: string }> {
-    const params = new URLSearchParams({
-      startHistoryId,
-      maxResults: '100',
-    });
-    params.append('historyTypes', 'messageAdded');
-    params.append('historyTypes', 'labelAdded');
-    const res = await this.fetchJson<GmailHistoryResponse>(
-      accessToken,
-      `/users/me/history?${params.toString()}`,
-    );
-    if (res.status === 404) {
-      return { expired: true, records: [] };
+    const records: NonNullable<GmailHistoryResponse['history']> = [];
+    let pageToken: string | undefined;
+    let nextHistoryId: string | undefined;
+
+    for (let page = 0; page < this.maxHistoryPages; page += 1) {
+      const params = new URLSearchParams({
+        startHistoryId,
+        maxResults: '100',
+      });
+      params.append('historyTypes', 'messageAdded');
+      params.append('historyTypes', 'labelAdded');
+      params.append('historyTypes', 'labelRemoved');
+      if (pageToken) {
+        params.set('pageToken', pageToken);
+      }
+
+      const res = await this.fetchJson<GmailHistoryResponse>(
+        accessToken,
+        `/users/me/history?${params.toString()}`,
+      );
+      if (res.status === 404) {
+        return { expired: true, records: [] };
+      }
+      if (Array.isArray(res.data?.history)) {
+        records.push(...res.data.history);
+      }
+      if (res.data?.historyId) {
+        nextHistoryId = res.data.historyId;
+      }
+      if (!res.data?.nextPageToken) {
+        break;
+      }
+      pageToken = res.data.nextPageToken;
     }
+
     return {
       expired: false,
-      records: res.data?.history ?? [],
-      nextHistoryId: res.data?.historyId,
+      records,
+      nextHistoryId,
     };
+  }
+
+  private async fetchRecentMessageIdsFallback(
+    accessToken: string,
+    afterEpochSec: number,
+  ): Promise<string[]> {
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    let pageToken: string | undefined;
+    const query = `after:${Math.max(0, Math.floor(afterEpochSec))} -in:trash -in:spam -in:draft`;
+
+    for (let page = 0; page < this.maxBackfillPages; page += 1) {
+      const params = new URLSearchParams({
+        q: query,
+        maxResults: '100',
+      });
+      if (pageToken) {
+        params.set('pageToken', pageToken);
+      }
+      const res = await this.fetchJson<GmailMessageListResponse>(
+        accessToken,
+        `/users/me/messages?${params.toString()}`,
+      );
+      for (const item of res.data?.messages ?? []) {
+        if (item.id && !seen.has(item.id)) {
+          seen.add(item.id);
+          ids.push(item.id);
+        }
+      }
+      if (!res.data?.nextPageToken) {
+        break;
+      }
+      pageToken = res.data.nextPageToken;
+    }
+
+    return ids;
   }
 
   private async fetchMessageFull(

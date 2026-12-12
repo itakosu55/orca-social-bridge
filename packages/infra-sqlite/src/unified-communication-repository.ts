@@ -182,6 +182,26 @@ export class UnifiedSqliteCommunicationRepository implements CommunicationReposi
     const toStore = isMetadataOnly ? redactEnvelopeForMetadataOnly(validated) : validated;
     const res = this.baseRepo.saveEnvelope(toStore);
 
+    if (!res.inserted && validated.source === 'gmail') {
+      const existing = this.baseRepo.getEnvelopeByItemKey(validated.source, validated.itemKey);
+      if (existing) {
+        const metaChanged =
+          JSON.stringify(existing.tags) !== JSON.stringify(toStore.tags) ||
+          JSON.stringify(existing.signals) !== JSON.stringify(toStore.signals) ||
+          JSON.stringify(existing.traits) !== JSON.stringify(toStore.traits);
+        if (metaChanged) {
+          const merged = {
+            ...toStore,
+            timestamps: {
+              ...toStore.timestamps,
+              capturedAt: existing.timestamps.capturedAt,
+            },
+          };
+          this.baseRepo.updateEnvelopeJson(validated.source, validated.itemKey, merged);
+        }
+      }
+    }
+
     if (res.inserted && !saveOptions.skipHistoryMirror && this.options.historyStore) {
       if (validated.source === 'discord') {
         const existsInV1 = this.options.db

@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const V2_CONTROL_PLANE_SCHEMA_VERSION = 1;
+export const V2_CONTROL_PLANE_SCHEMA_VERSION = 2;
 
 const V2_DDL_STATEMENTS = `
 CREATE TABLE IF NOT EXISTS v2_migrations (
@@ -112,6 +112,78 @@ CREATE TABLE IF NOT EXISTS v2_metrics_hourly (
   sum_latency_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (bucket_hour, pipeline, metric, target_bot_id)
 );
+
+CREATE TABLE IF NOT EXISTS v2_review_bot_states (
+  bot_id TEXT PRIMARY KEY,
+  bootstrap_rowid INTEGER NOT NULL DEFAULT 0,
+  bootstrap_at TEXT NOT NULL,
+  last_successful_batch_id TEXT,
+  last_successful_at TEXT,
+  last_cle_assignments_sync_at TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS v2_review_cursors (
+  bot_id TEXT NOT NULL,
+  conversation_key TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  last_reviewed_rowid INTEGER NOT NULL DEFAULT 0,
+  last_reviewed_captured_at TEXT,
+  last_reviewed_effective_ts TEXT,
+  last_reviewed_message_id TEXT,
+  last_batch_id TEXT,
+  last_status TEXT NOT NULL DEFAULT 'reviewed',
+  skip_reason TEXT,
+  reviewed_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (bot_id, conversation_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_v2_review_cursors_bot_platform
+  ON v2_review_cursors(bot_id, platform, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS v2_review_batches (
+  batch_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  snapshot_max_rowid INTEGER NOT NULL,
+  started_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  committed_at TEXT,
+  total_conversations INTEGER NOT NULL DEFAULT 0,
+  tier1_count INTEGER NOT NULL DEFAULT 0,
+  tier2_count INTEGER NOT NULL DEFAULT 0,
+  tier3_skipped_count INTEGER NOT NULL DEFAULT 0,
+  cle_assignments_count INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_v2_review_batches_bot_status
+  ON v2_review_batches(bot_id, status, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS v2_review_batch_items (
+  batch_id TEXT NOT NULL REFERENCES v2_review_batches(batch_id) ON DELETE CASCADE,
+  conversation_key TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  tier INTEGER NOT NULL,
+  from_rowid INTEGER NOT NULL,
+  to_rowid INTEGER NOT NULL,
+  message_count INTEGER NOT NULL,
+  from_effective_ts TEXT,
+  to_effective_ts TEXT,
+  delivered_inline INTEGER NOT NULL DEFAULT 0,
+  viewed_detail INTEGER NOT NULL DEFAULT 0,
+  has_unread_pages INTEGER NOT NULL DEFAULT 0,
+  commit_status TEXT NOT NULL DEFAULT 'pending',
+  skip_reason TEXT,
+  triage_reason TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (batch_id, conversation_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_v2_review_batch_items_conv
+  ON v2_review_batch_items(conversation_key, updated_at DESC);
 `;
 
 /**

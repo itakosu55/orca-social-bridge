@@ -104,6 +104,148 @@ export function ConfigAuthScreen({ authStatus, onAuthStatusChange }: ConfigAuthS
     },
   });
 
+  const reviewConfigQuery = useQuery({
+    queryKey: ['review-config'],
+    queryFn: () => api.getReviewConfig(),
+  });
+  const reviewStatusQuery = useQuery({
+    queryKey: ['review-status'],
+    queryFn: () => api.getReviewStatus(),
+  });
+  const [crawlSearch, setCrawlSearch] = React.useState('');
+  const [crawlPlatform, setCrawlPlatform] = React.useState('');
+  const crawlPolicyQuery = useQuery({
+    queryKey: ['review-crawl-policy', crawlPlatform, crawlSearch],
+    queryFn: () =>
+      api.getReviewCrawlPolicy({
+        platform: crawlPlatform || undefined,
+        query: crawlSearch.trim() || undefined,
+        limit: 120,
+      }),
+  });
+
+  const [reviewEnabled, setReviewEnabled] = React.useState(true);
+  const [windowEnabled, setWindowEnabled] = React.useState(true);
+  const [windowStartMin, setWindowStartMin] = React.useState(210);
+  const [windowEndMin, setWindowEndMin] = React.useState(390);
+  const [blockBulkSkip, setBlockBulkSkip] = React.useState(true);
+  const [resetBotId, setResetBotId] = React.useState('');
+  const [resetConvKey, setResetConvKey] = React.useState('');
+  const [resetSinceIso, setResetSinceIso] = React.useState(() =>
+    new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+  );
+
+  React.useEffect(() => {
+    const cfg = reviewConfigQuery.data?.config;
+    if (!cfg) return;
+    setReviewEnabled(Boolean(cfg.enabled));
+    setWindowEnabled(Boolean(cfg.scheduleWindowJst?.enabled ?? true));
+    setWindowStartMin(cfg.scheduleWindowJst?.startMinutesJst ?? 210);
+    setWindowEndMin(cfg.scheduleWindowJst?.endMinutesJst ?? 390);
+    setBlockBulkSkip(Boolean(cfg.blockSuspiciousBulkSkip ?? true));
+    if (!resetBotId && Array.isArray(cfg.allowedBotIds) && cfg.allowedBotIds.length > 0) {
+      setResetBotId(cfg.allowedBotIds[0]!);
+    }
+  }, [reviewConfigQuery.data, resetBotId]);
+
+  const updateReviewConfigMutation = useMutation({
+    mutationFn: (opts: { temporaryUnlockMinutes?: number; summary: string }) => {
+      const base = reviewConfigQuery.data?.config;
+      if (!base) throw new Error('review.config がまだ読み込まれていません');
+      const temporaryUnlockUntil = opts.temporaryUnlockMinutes
+        ? new Date(Date.now() + opts.temporaryUnlockMinutes * 60_000).toISOString()
+        : base.scheduleWindowJst?.temporaryUnlockUntil ?? null;
+      return api.updateReviewConfig({
+        expectedRevision: reviewConfigQuery.data?.revisionId,
+        summary: opts.summary,
+        config: {
+          ...base,
+          enabled: reviewEnabled,
+          blockSuspiciousBulkSkip: blockBulkSkip,
+          scheduleWindowJst: {
+            ...base.scheduleWindowJst,
+            enabled: windowEnabled,
+            startMinutesJst: Math.max(0, Math.min(1439, Number(windowStartMin) || 210)),
+            endMinutesJst: Math.max(0, Math.min(1439, Number(windowEndMin) || 390)),
+            temporaryUnlockUntil,
+          },
+        },
+      });
+    },
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['review-config'] });
+      void queryClient.invalidateQueries({ queryKey: ['review-status'] });
+      void queryClient.invalidateQueries({ queryKey: ['config-revisions'] });
+      pushToast({ title: `振り返り設定を保存しました (rev #${res.revisionId})`, tone: 'success' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: '振り返り設定の保存に失敗しました',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const bootstrapReviewMutation = useMutation({
+    mutationFn: () => api.bootstrapReview({ overwriteExisting: true }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['review-status'] });
+      void queryClient.invalidateQueries({ queryKey: ['review-cursors'] });
+      pushToast({
+        title: `直近 04:00 JST で再ブートストラップしました (rowid=${res.result.bootstrapRowid})`,
+        tone: 'success',
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'ブートストラップ失敗',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const resetReviewMutation = useMutation({
+    mutationFn: () =>
+      api.resetReviewCursors({
+        botId: resetBotId,
+        conversationKey: resetConvKey.trim() || undefined,
+        sinceIso: resetSinceIso.trim(),
+      }),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ['review-status'] });
+      void queryClient.invalidateQueries({ queryKey: ['review-cursors'] });
+      pushToast({
+        title: `カーソルを ${res.result.targetRowid} へリセットしました (${res.result.affectedCursors} 件)`,
+        tone: 'success',
+      });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'カーソルリセット失敗',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
+  const updateCrawlPolicyMutation = useMutation({
+    mutationFn: api.updateReviewCrawlPolicy,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['review-crawl-policy'] });
+      void queryClient.invalidateQueries({ queryKey: ['review-status'] });
+      pushToast({ title: 'Crawl Policy (Tier 優先度) を更新しました', tone: 'success' });
+    },
+    onError: (err) => {
+      pushToast({
+        title: 'Crawl Policy 更新失敗',
+        description: err instanceof Error ? err.message : undefined,
+        tone: 'error',
+      });
+    },
+  });
+
   const form = useForm<RuntimeConfigFormValues>({
     resolver: zodResolver(RuntimeConfigSchema),
     defaultValues: {
@@ -957,6 +1099,247 @@ export function ConfigAuthScreen({ authStatus, onAuthStatusChange }: ConfigAuthS
               </table>
             </div>
           )}
+        </CardContent>
+      </Card>
+
+      {/* Daily Review Cursor Configuration & Reset */}
+      <Card data-testid="daily-review-config-card">
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
+            <CardTitle className="flex items-center gap-2">
+              <Wrench className="h-4 w-4 text-primary shrink-0" />
+              日次振り返りカーソル & JST ロック設定 (<code className="font-mono">review.config</code>)
+            </CardTitle>
+            <CardDescription className="mt-1 break-words">
+              深夜 03:30〜06:30 JST 時間帯ロック、Gmail 自動配信スキップ、初回ブートストラップ、任意時刻へのカーソル巻き戻しを管理します。
+            </CardDescription>
+          </div>
+          {reviewStatusQuery.data?.windowCheck && (
+            <Badge variant={reviewStatusQuery.data.windowCheck.allowed ? 'ok' : 'default'}>
+              {reviewStatusQuery.data.windowCheck.windowLabel} ·{' '}
+              {reviewStatusQuery.data.windowCheck.allowed ? '実行許可' : '日中ロック中'}
+            </Badge>
+          )}
+        </CardHeader>
+        <CardContent className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <label className="flex items-center justify-between rounded-md border border-border p-3 gap-2">
+              <span>日次振り返りエンドポイント (/mcp/review) 有効化</span>
+              <Switch checked={reviewEnabled} onCheckedChange={setReviewEnabled} />
+            </label>
+            <label className="flex items-center justify-between rounded-md border border-border p-3 gap-2">
+              <span>JST 時間帯ロックを有効化 (日中 Webhook 隔離)</span>
+              <Switch checked={windowEnabled} onCheckedChange={setWindowEnabled} />
+            </label>
+            <label className="flex items-center justify-between rounded-md border border-border p-3 gap-2">
+              <span>Tier 1 全件一括スキップ検知時にコミットを遮断</span>
+              <Switch checked={blockBulkSkip} onCheckedChange={setBlockBulkSkip} />
+            </label>
+            <div className="rounded-md border border-border p-3 flex flex-wrap items-center gap-2">
+              <span className="text-muted-foreground">JST 開始/終了(分):</span>
+              <Input
+                type="number"
+                className="w-20"
+                value={windowStartMin}
+                onChange={(e) => setWindowStartMin(Number(e.target.value))}
+                aria-label="JST start minutes"
+              />
+              <span>〜</span>
+              <Input
+                type="number"
+                className="w-20"
+                value={windowEndMin}
+                onChange={(e) => setWindowEndMin(Number(e.target.value))}
+                aria-label="JST end minutes"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              disabled={updateReviewConfigMutation.isPending || !reviewConfigQuery.data}
+              onClick={() => updateReviewConfigMutation.mutate({ summary: 'Updated review.config' })}
+            >
+              <Save className="h-3.5 w-3.5" />
+              振り返り設定を保存
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={updateReviewConfigMutation.isPending || !reviewConfigQuery.data}
+              onClick={() =>
+                updateReviewConfigMutation.mutate({
+                  temporaryUnlockMinutes: 60,
+                  summary: 'Temporary 60m JST window unlock',
+                })
+              }
+            >
+              <Lock className="h-3.5 w-3.5" />
+              今だけ 60 分ロック解除
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={bootstrapReviewMutation.isPending}
+              onClick={() => bootstrapReviewMutation.mutate()}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              直近 04:00 JST で再ブートストラップ
+            </Button>
+          </div>
+
+          <div className="rounded-lg border border-border bg-muted/20 p-3 space-y-2">
+            <div className="font-semibold">カーソル巻き戻し / 再振り返りリセット</div>
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+              <NativeSelect
+                aria-label="Reset target bot"
+                value={resetBotId}
+                onChange={(e) => setResetBotId(e.target.value)}
+              >
+                {(reviewStatusQuery.data?.bots ?? []).map((b) => (
+                  <option key={b.botId} value={b.botId}>
+                    {b.botDisplayName}
+                  </option>
+                ))}
+              </NativeSelect>
+              <Input
+                value={resetConvKey}
+                onChange={(e) => setResetConvKey(e.target.value)}
+                placeholder="会話キー (空欄=Bot全体)"
+                aria-label="Reset conversation key"
+              />
+              <Input
+                value={resetSinceIso}
+                onChange={(e) => setResetSinceIso(e.target.value)}
+                placeholder="ISO8601 (例: 2026-12-11T19:00:00Z)"
+                aria-label="Reset since ISO"
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={resetReviewMutation.isPending || !resetBotId}
+                onClick={() => resetReviewMutation.mutate()}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                カーソルリセット実行
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Space / Conversation Crawl Policy (Tier 1 priority / default / excluded) */}
+      <Card data-testid="review-crawl-policy-card">
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
+            <CardTitle>スペース・会話別 Crawl Policy (Tier 分類制御)</CardTitle>
+            <CardDescription className="mt-1 break-words">
+              既存 DB の <code className="font-mono">crawl_policy</code> をそのままトリアージの SSOT として使用します（priority=Tier 1 必読 / excluded=Tier 3 除外）。
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <Input
+              className="w-full sm:w-44"
+              placeholder="サーバー / 会話検索..."
+              value={crawlSearch}
+              onChange={(e) => setCrawlSearch(e.target.value)}
+              aria-label="Search crawl policy"
+            />
+            <NativeSelect
+              className="w-full sm:w-36"
+              value={crawlPlatform}
+              onChange={(e) => setCrawlPlatform(e.target.value)}
+              aria-label="Filter crawl policy platform"
+            >
+              <option value="">All Platforms</option>
+              <option value="discord">discord</option>
+              <option value="google_chat">google_chat</option>
+              <option value="gmail">gmail</option>
+              <option value="cle">cle</option>
+            </NativeSelect>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs">
+          <div className="space-y-1.5">
+            <div className="font-semibold text-muted-foreground">
+              Spaces ({crawlPolicyQuery.data?.spaces?.length ?? 0})
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
+              {(Array.isArray(crawlPolicyQuery.data?.spaces) ? crawlPolicyQuery.data.spaces : []).map((sp) => (
+                <div
+                  key={`${sp.platform}:${sp.spaceId}`}
+                  className="flex items-center justify-between gap-2 rounded border border-border p-2 min-w-0"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">{sp.name || sp.spaceId}</div>
+                    <div className="font-mono text-[11px] text-muted-foreground truncate">
+                      {sp.platform} · {sp.spaceId}
+                    </div>
+                  </div>
+                  <NativeSelect
+                    className="w-28 shrink-0"
+                    value={sp.crawlPolicy}
+                    disabled={updateCrawlPolicyMutation.isPending}
+                    aria-label={`Policy for space ${sp.spaceId}`}
+                    onChange={(e) =>
+                      updateCrawlPolicyMutation.mutate({
+                        targetType: 'space',
+                        platform: sp.platform,
+                        spaceId: sp.spaceId,
+                        policy: e.target.value as 'default' | 'priority' | 'excluded',
+                      })
+                    }
+                  >
+                    <option value="default">default</option>
+                    <option value="priority">priority (Tier 1)</option>
+                    <option value="excluded">excluded (Tier 3)</option>
+                  </NativeSelect>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-1.5 pt-2 border-t border-border">
+            <div className="font-semibold text-muted-foreground">
+              Recent Conversations ({crawlPolicyQuery.data?.conversations?.length ?? 0})
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-64 overflow-y-auto pr-1">
+              {(Array.isArray(crawlPolicyQuery.data?.conversations) ? crawlPolicyQuery.data.conversations : []).slice(0, 40).map((conv) => (
+                <div
+                  key={conv.conversationKey}
+                  className="flex items-center justify-between gap-2 rounded border border-border p-2 min-w-0"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">
+                      {conv.spaceName ? `${conv.spaceName} / ` : ''}
+                      {conv.channelName ?? conv.conversationKey}
+                    </div>
+                    <div className="font-mono text-[11px] text-muted-foreground truncate">
+                      {conv.conversationKey}
+                    </div>
+                  </div>
+                  <NativeSelect
+                    className="w-28 shrink-0"
+                    value={conv.crawlPolicy}
+                    disabled={updateCrawlPolicyMutation.isPending}
+                    aria-label={`Policy for conversation ${conv.conversationKey}`}
+                    onChange={(e) =>
+                      updateCrawlPolicyMutation.mutate({
+                        targetType: 'conversation',
+                        conversationKey: conv.conversationKey,
+                        policy: e.target.value as 'default' | 'priority' | 'excluded',
+                      })
+                    }
+                  >
+                    <option value="default">default</option>
+                    <option value="priority">priority (Tier 1)</option>
+                    <option value="excluded">excluded (Tier 3)</option>
+                  </NativeSelect>
+                </div>
+              ))}
+            </div>
+          </div>
         </CardContent>
       </Card>
 

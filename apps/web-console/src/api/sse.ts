@@ -48,6 +48,20 @@ export function useSseLiveSync(authenticated: boolean): SseConnectionState {
         'topology',
         'webhooks',
         'auth-providers',
+        'review-status',
+        'review-config',
+        'review-crawl-policy',
+        'review-cursors',
+        'review-batches',
+      ]);
+    const onReview = () =>
+      invalidateKeys([
+        'review-status',
+        'review-config',
+        'review-cursors',
+        'review-batches',
+        'audit-events',
+        'topology',
       ]);
 
     es.addEventListener('open', onOpen);
@@ -58,6 +72,7 @@ export function useSseLiveSync(authenticated: boolean): SseConnectionState {
     es.addEventListener('extension', onExtension);
     es.addEventListener('metrics', onMetrics);
     es.addEventListener('config', onConfig);
+    es.addEventListener('review', onReview);
 
     return () => {
       es.removeEventListener('open', onOpen);
@@ -68,6 +83,7 @@ export function useSseLiveSync(authenticated: boolean): SseConnectionState {
       es.removeEventListener('extension', onExtension);
       es.removeEventListener('metrics', onMetrics);
       es.removeEventListener('config', onConfig);
+      es.removeEventListener('review', onReview);
       es.close();
       setStatus('disconnected');
     };

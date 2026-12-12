@@ -23,7 +23,15 @@ import {
   type CleSyncRpcClientOptions,
   type McpDataProvider,
   type McpJsonRpcHandler,
+  type McpToolProfile,
 } from './mcp-server.js';
+
+function resolveMcpRole(rawRole: string | undefined): McpToolProfile {
+  const clean = (rawRole ?? '').trim().toLowerCase();
+  if (clean === 'reviewer') return 'reviewer';
+  if (clean === 'readonly_external' || clean === 'readonly-external') return 'readonly_external';
+  return 'standard_reader';
+}
 
 function getArgValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -45,6 +53,7 @@ const botId =
   process.env.ORCA_BOT_ID ??
   process.env.ORCA_BOT_NAME ??
   'unknown';
+const mcpRole = resolveMcpRole(getArgValue(args, '--role') ?? process.env.ORCA_MCP_ROLE);
 const explicitDbFile = getArgValue(args, '--db-file') ?? process.env.DB_FILE;
 const explicitHistoryFile = getArgValue(args, '--history-file') ?? process.env.HISTORY_FILE;
 const resolvedDbFile = explicitDbFile ? resolve(explicitDbFile) : undefined;
@@ -84,13 +93,18 @@ if (resolvedDbFile) {
   fallbackProvider = createSqliteDataProvider(sqliteStore, cleSyncClient);
 }
 
-const fallbackServer = new McpHistoryServer(fallbackProvider, { cleSyncClient });
+const fallbackServer = new McpHistoryServer(fallbackProvider, {
+  cleSyncClient,
+  toolProfile: mcpRole,
+  defaultBotId: botId,
+});
 
 const handler: McpJsonRpcHandler = bridgeToken
   ? new McpDaemonProxyHandler({
       daemonUrl: bridgeDaemonUrl,
       token: bridgeToken,
       botId,
+      role: mcpRole,
       fallbackServer,
     })
   : fallbackServer;

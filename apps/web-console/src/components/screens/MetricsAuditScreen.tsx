@@ -76,6 +76,19 @@ export function MetricsAuditScreen() {
   const [pagination, setPagination] = React.useState({ pageIndex: 0, pageSize: 25 });
   const [selectedEvent, setSelectedEvent] = React.useState<DeliveryEventRecord | null>(null);
   const [selectedDlqIds, setSelectedDlqIds] = React.useState<Set<string>>(new Set());
+  const [selectedReviewBatchId, setSelectedReviewBatchId] = React.useState<string | null>(null);
+
+  const reviewBatchesQuery = useQuery({
+    queryKey: ['review-batches', botFilter],
+    queryFn: () => api.getReviewBatches({ botId: botFilter || undefined, limit: 30 }),
+    refetchInterval: 30_000,
+  });
+
+  const reviewBatchDetailQuery = useQuery({
+    queryKey: ['review-batch-detail', selectedReviewBatchId],
+    queryFn: () => api.getReviewBatchDetail(selectedReviewBatchId!),
+    enabled: Boolean(selectedReviewBatchId),
+  });
 
   const metricsQuery = useQuery({
     queryKey: ['metrics', hours],
@@ -536,6 +549,104 @@ export function MetricsAuditScreen() {
         </CardContent>
       </Card>
 
+      {/* Daily Review Batch History & Item Audit */}
+      <Card data-testid="review-batches-card">
+        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="min-w-0">
+            <CardTitle>
+              日次振り返りバッチ履歴 & スキップ監査 ({Array.isArray(reviewBatchesQuery.data?.batches) ? reviewBatchesQuery.data.batches.length : 0} 件)
+            </CardTitle>
+            <CardDescription className="mt-1">
+              Tier 1 / 2 / 3 判定・スキップ理由・閲覧済みフラグ・自動期限切れロールバックを会話単位で確認できます。
+            </CardDescription>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs">
+          {!Array.isArray(reviewBatchesQuery.data?.batches) || reviewBatchesQuery.data.batches.length === 0 ? (
+            <div className="rounded-md border border-dashed border-border py-5 text-center text-muted-foreground">
+              日次振り返りバッチの実行履歴はまだありません。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {reviewBatchesQuery.data.batches.map((b) => (
+                <div
+                  key={b.batchId}
+                  className="rounded-lg border border-border bg-background/60 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge
+                        variant={
+                          b.status === 'committed'
+                            ? 'ok'
+                            : b.status === 'in_progress'
+                              ? 'info'
+                              : 'warn'
+                        }
+                      >
+                        {b.status}
+                      </Badge>
+                      <span className="font-semibold">{formatBotLabel(b.botId, botDirectory)}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground truncate">
+                        {b.batchId}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-muted-foreground tabular-nums">
+                      開始: {formatDateTimeLocal(b.startedAt)} · 会話数:{b.totalConversations} (T1:{b.tier1Count} / T2:{b.tier2Count} / T3:{b.tier3SkippedCount})
+                    </div>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant={selectedReviewBatchId === b.batchId ? 'default' : 'outline'}
+                    onClick={() =>
+                      setSelectedReviewBatchId((prev) => (prev === b.batchId ? null : b.batchId))
+                    }
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    {selectedReviewBatchId === b.batchId ? '明細を閉じる' : '監査明細'}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedReviewBatchId && Array.isArray(reviewBatchDetailQuery.data?.items) && (
+            <div className="rounded-lg border border-border bg-muted/20 p-3 space-y-2">
+              <div className="font-semibold">
+                明細: {selectedReviewBatchId} ({reviewBatchDetailQuery.data.items.length} 会話)
+              </div>
+              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                {reviewBatchDetailQuery.data.items.map((item) => (
+                  <div
+                    key={item.conversationKey}
+                    className="rounded border border-border bg-background/80 p-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono text-[11px] font-semibold truncate">
+                        {item.spaceName ? `${item.spaceName} / ` : ''}
+                        {item.channelName ?? item.conversationKey}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground truncate">
+                        {item.platform} · {item.messageCount}通 · reason: {item.skipReason ?? item.triageReason}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Badge variant={item.tier === 'tier1' ? 'warn' : item.tier === 'tier2' ? 'info' : 'default'}>
+                        {item.tier}
+                      </Badge>
+                      <Badge variant={item.commitStatus === 'reviewed' ? 'ok' : 'default'}>
+                        {item.commitStatus}
+                      </Badge>
+                      {item.viewedDetail && <Badge variant="ok">viewed</Badge>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* Dead-Letter Queue (DLQ) & 1-Click Replay */}
       <Card>
         <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -733,6 +844,10 @@ export function MetricsAuditScreen() {
               <option value="store_only">store_only</option>
               <option value="poll_success">poll_success</option>
               <option value="poll_error">poll_error</option>
+              <option value="review_batch_committed">review_batch_committed</option>
+              <option value="review_batch_expired">review_batch_expired</option>
+              <option value="review_cursor_reset">review_cursor_reset</option>
+              <option value="review_suspicious_bulk_skip">review_suspicious_bulk_skip</option>
             </NativeSelect>
           </div>
         </CardHeader>

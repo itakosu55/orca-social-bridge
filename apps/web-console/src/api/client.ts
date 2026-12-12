@@ -24,6 +24,14 @@ import type {
   OutboxListResponse,
   PasskeyItem,
   PollerRuntimeState,
+  ReviewBatchItemRecord,
+  ReviewBatchRecord,
+  ReviewBotStatusSummary,
+  ReviewConfig,
+  ReviewCrawlPolicyConversation,
+  ReviewCrawlPolicySpace,
+  ReviewCursorRecord,
+  ReviewWindowCheck,
   RoutingRulesResponse,
   SecretMetadata,
   StoragePolicyItem,
@@ -372,4 +380,135 @@ export const api = {
       `/v2/audit-events?${params.toString()}`,
     );
   },
+
+  getReviewStatus: (botId?: string) => {
+    const qs = botId ? `?botId=${encodeURIComponent(botId)}` : '';
+    return apiFetch<{
+      ok: boolean;
+      config: ReviewConfig;
+      windowCheck: ReviewWindowCheck;
+      botDirectory: Record<string, BotDirectoryEntry>;
+      bots: ReviewBotStatusSummary[];
+    }>(`/v2/review/status${qs}`);
+  },
+
+  getReviewCursors: (opts: {
+    botId?: string;
+    platform?: string;
+    status?: string;
+    onlyPending?: boolean;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.botId) params.set('botId', opts.botId);
+    if (opts.platform) params.set('platform', opts.platform);
+    if (opts.status) params.set('status', opts.status);
+    if (opts.onlyPending) params.set('onlyPending', '1');
+    if (opts.search) params.set('search', opts.search);
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+    if (opts.offset !== undefined) params.set('offset', String(opts.offset));
+    return apiFetch<{ ok: boolean; total: number; cursors: ReviewCursorRecord[] }>(
+      `/v2/review/cursors?${params.toString()}`,
+    );
+  },
+
+  getReviewBatches: (opts: { botId?: string; status?: string; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.botId) params.set('botId', opts.botId);
+    if (opts.status) params.set('status', opts.status);
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+    return apiFetch<{ ok: boolean; total: number; batches: ReviewBatchRecord[] }>(
+      `/v2/review/batches?${params.toString()}`,
+    );
+  },
+
+  getReviewBatchDetail: (batchId: string) =>
+    apiFetch<{ ok: boolean; batch: ReviewBatchRecord; items: ReviewBatchItemRecord[] }>(
+      `/v2/review/batches/${encodeURIComponent(batchId)}`,
+    ),
+
+  bootstrapReview: (opts: {
+    botIds?: string[];
+    cutoffIso?: string;
+    overwriteExisting?: boolean;
+  } = {}) =>
+    apiFetch<{
+      ok: boolean;
+      result: {
+        cutoffIso: string;
+        bootstrapRowid: number;
+        botsInitialized: Array<{ botId: string; bootstrapRowid: number; bootstrapAt: string }>;
+      };
+    }>('/v2/review/bootstrap', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+
+  resetReviewCursors: (opts: {
+    botId: string;
+    conversationKey?: string;
+    sinceIso: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      result: {
+        botId: string;
+        conversationKey: string | null;
+        sinceIso: string;
+        targetRowid: number;
+        affectedCursors: number;
+      };
+    }>('/v2/review/reset', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
+
+  getReviewConfig: () =>
+    apiFetch<{
+      ok: boolean;
+      revisionId: number;
+      config: ReviewConfig;
+      isDefault: boolean;
+      botDirectory: Record<string, BotDirectoryEntry>;
+      routingDerivedBotIds: string[];
+    }>('/v2/review/config'),
+
+  updateReviewConfig: (payload: {
+    config: ReviewConfig;
+    expectedRevision?: number;
+    summary?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      revisionId: number;
+      config: ReviewConfig;
+      isDefault: boolean;
+    }>('/v2/review/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  getReviewCrawlPolicy: (opts: { platform?: string; query?: string; limit?: number } = {}) => {
+    const params = new URLSearchParams();
+    if (opts.platform) params.set('platform', opts.platform);
+    if (opts.query) params.set('query', opts.query);
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+    return apiFetch<{
+      ok: boolean;
+      spaces: ReviewCrawlPolicySpace[];
+      conversations: ReviewCrawlPolicyConversation[];
+    }>(`/v2/review/crawl-policy?${params.toString()}`);
+  },
+
+  updateReviewCrawlPolicy: (
+    payload:
+      | { targetType: 'space'; platform: string; spaceId: string; policy: 'default' | 'priority' | 'excluded' }
+      | { targetType: 'conversation'; conversationKey: string; policy: 'default' | 'priority' | 'excluded' },
+  ) =>
+    apiFetch<{ ok: boolean }>('/v2/review/crawl-policy', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 };

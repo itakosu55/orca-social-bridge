@@ -63,6 +63,13 @@ export class SqliteCommunicationRepository implements CommunicationRepositoryPor
     return { inserted: Number(info.changes) > 0 };
   }
 
+  updateEnvelopeJson(source: SourceType, itemKey: string, envelope: CanonicalEnvelope): boolean {
+    const info = this.db
+      .prepare('UPDATE v2_envelopes SET envelope_json = ? WHERE source = ? AND item_key = ?')
+      .run(JSON.stringify(envelope), source, itemKey);
+    return Number(info.changes) > 0;
+  }
+
   getEnvelopeByItemKey(source: SourceType, itemKey: string): CanonicalEnvelope | null {
     const row = this.db
       .prepare('SELECT envelope_json FROM v2_envelopes WHERE source = ? AND item_key = ?')

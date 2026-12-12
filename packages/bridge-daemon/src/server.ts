@@ -83,9 +83,11 @@ import {
   createWebhookDeliverer,
   extractSecretValuesForRedaction,
   McpHistoryServer,
+  type McpDataProvider,
   type WebhookDeliverer,
 } from '@orca-social-bridge/orca-sink';
 import {
+  DailyReviewService,
   EvaluateRoutingDryRunUseCase,
   FlushDueOutboxUseCase,
   InMemoryDomainEventBus,
@@ -124,6 +126,7 @@ import {
   SqliteConfigRepository,
   SqliteOutboxRepository,
   SqlitePollerCursorRepository,
+  SqliteReviewRepository,
   SqliteStoragePolicyRepository,
   SqliteTelemetryRepository,
   UnifiedSqliteCommunicationRepository,
@@ -345,6 +348,7 @@ export interface BridgeV2ControlPlane {
   readonly cursorRepo: SqlitePollerCursorRepository;
   readonly telemetryRepo: SqliteTelemetryRepository;
   readonly storagePolicyRepo: SqliteStoragePolicyRepository;
+  readonly reviewRepo: SqliteReviewRepository;
   readonly manifestRegistry: SourceManifestRegistry;
   readonly pollingScheduler: PollingScheduler;
   readonly extensionHeartbeat: ExtensionHeartbeatTracker;
@@ -359,6 +363,7 @@ export interface BridgeV2ControlPlane {
   readonly reconcileOutboxRoutingUseCase: ReconcileOutboxRoutingUseCase;
   readonly manageConfigUseCase: ManageConfigUseCase;
   readonly dryRunUseCase: EvaluateRoutingDryRunUseCase;
+  readonly dailyReviewService: DailyReviewService;
   issueAuthTicket(ttlMs?: number): { ticket: string; expiresAt: string };
 }
 
@@ -729,10 +734,19 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
   const v2ConfigRepo = new SqliteConfigRepository(v2Db);
   const v2CursorRepo = new SqlitePollerCursorRepository(v2Db);
   const v2TelemetryRepo = new SqliteTelemetryRepository(v2Db);
+  const v2ReviewRepo = new SqliteReviewRepository(v2Db);
   const v2CommRepo = new UnifiedSqliteCommunicationRepository({
     db: v2Db,
     historyStore: store,
     policyRepo: v2StoragePolicyRepo,
+  });
+  const v2DailyReviewService = new DailyReviewService({
+    configRepo: v2ConfigRepo,
+    telemetryRepo: v2TelemetryRepo,
+    reviewRepo: v2ReviewRepo,
+    idGenerator: v2IdGen,
+    eventBus: v2EventBus,
+    clock: { nowMs: v2NowMs },
   });
 
   const v2SseHub = new SseBroadcastHub(deps.sseHeartbeatIntervalMs ?? 15_000);
@@ -782,7 +796,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       ownerEmail: gcPollerConfig?.ownerEmail ?? gcConfig?.ownerEmail,
       includeMentionAll: gcPollerConfig?.includeMentionAll ?? gcConfig?.includeMentionAll,
       pollWindowMs: gcPollerConfig?.windowMs,
-      maxSpaces: gcPollerConfig?.maxSpaces,
+      maxSpaces: Math.max(100, gcPollerConfig?.maxSpaces ?? 100),
       fetch: deps.googleChatV2Fetch ?? pollerFetch,
       nowMs: v2NowMs,
     });
@@ -1041,7 +1055,23 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       return { ...res };
     };
   }
-  const v2McpServer = new McpHistoryServer(v2McpDataProvider);
+  const v2McpServer = new McpHistoryServer(v2McpDataProvider, {
+    toolProfile: 'standard_reader',
+  });
+  const v2McpReviewerDataProvider: McpDataProvider = {
+    ...v2McpDataProvider,
+    reviewBegin: async (args) =>
+      (await v2DailyReviewService.beginBatch(args)) as unknown as Record<string, unknown>,
+    reviewReadThread: async (args) =>
+      (await v2DailyReviewService.readThread(args)) as unknown as Record<string, unknown>,
+    reviewCommit: async (args) =>
+      (await v2DailyReviewService.commitBatch(args)) as unknown as Record<string, unknown>,
+    reviewStatus: async (opts) =>
+      (await v2DailyReviewService.getStatus(opts?.botId)) as unknown as Record<string, unknown>,
+  };
+  const v2McpReviewerServer = new McpHistoryServer(v2McpReviewerDataProvider, {
+    toolProfile: 'reviewer',
+  });
   const v2McpRegistry = new McpClientRegistry(v2TelemetryRepo, v2NowMs, (rawBotId) => {
     try {
       const rawDir = v2ConfigRepo.getEntry<unknown>(BOT_DIRECTORY_CONFIG_KEY);
@@ -1182,6 +1212,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     pollingScheduler: v2PollingScheduler,
     extensionHeartbeat: v2ExtensionHeartbeat,
     mcpHistoryServer: v2McpServer,
+    mcpReviewerServer: v2McpReviewerServer,
     mcpRegistry: v2McpRegistry,
     topologyInspector: v2TopologyInspector,
     sseHub: v2SseHub,
@@ -1190,6 +1221,8 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     flushOutboxUseCase: v2FlushOutboxUseCase,
     replayOutboxUseCase: v2ReplayOutboxUseCase,
     reconcileOutboxRoutingUseCase: v2ReconcileOutboxRoutingUseCase,
+    dailyReviewService: v2DailyReviewService,
+    historyStore: store,
     db: v2Db,
     dbFile: config.dbFile,
     commRepo: v2CommRepo,
@@ -1207,6 +1240,12 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
       v2SseHub.broadcast('config', event);
     } else if (event.type === 'poll.completed' || event.type === 'poll.failed' || event.type === 'source.sync_requested') {
       v2SseHub.broadcast('poller', event);
+    } else if (
+      event.type === 'review.batch_committed' ||
+      event.type === 'review.cursor_reset' ||
+      event.type === 'review.suspicious_bulk_skip'
+    ) {
+      v2SseHub.broadcast('review', event);
     }
   });
 
@@ -3379,6 +3418,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     cursorRepo: v2CursorRepo,
     telemetryRepo: v2TelemetryRepo,
     storagePolicyRepo: v2StoragePolicyRepo,
+    reviewRepo: v2ReviewRepo,
     manifestRegistry: v2ManifestRegistry,
     pollingScheduler: v2PollingScheduler,
     extensionHeartbeat: v2ExtensionHeartbeat,
@@ -3393,6 +3433,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
     reconcileOutboxRoutingUseCase: v2ReconcileOutboxRoutingUseCase,
     manageConfigUseCase: v2ManageConfigUseCase,
     dryRunUseCase: v2DryRunUseCase,
+    dailyReviewService: v2DailyReviewService,
     issueAuthTicket: (ttlMs) => v2Security.issueOneTimeTicket(ttlMs),
   };
 
@@ -3495,6 +3536,10 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServerHandle {
             );
           }
         }
+      }
+      const reviewBootstrapped = await v2DailyReviewService.ensureBootstrappedIfNeeded();
+      if (reviewBootstrapped) {
+        logger.info('v2 daily-review 初期ブートストラップ（直近 04:00 JST 境界）を完了しました');
       }
       attachmentManager.start();
       tracker.start();

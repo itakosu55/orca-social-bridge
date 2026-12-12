@@ -196,7 +196,11 @@ export type DeliveryEventType =
   | 'replayed'
   | 'canceled'
   | 'poll_success'
-  | 'poll_error';
+  | 'poll_error'
+  | 'review_batch_committed'
+  | 'review_batch_expired'
+  | 'review_cursor_reset'
+  | 'review_suspicious_bulk_skip';
 
 export interface DeliveryEventRecord {
   eventId: string;
@@ -273,6 +277,18 @@ export type DomainEvent =
   | { type: 'config.updated'; revisionId: number; summary: string }
   | { type: 'poll.completed'; source: SourceType; ingestedCount: number }
   | { type: 'poll.failed'; source: SourceType; error: string; consecutiveFailures: number }
+  | { type: 'review.batch_started'; batchId: string; botId: string; totalConversations: number }
+  | {
+      type: 'review.batch_committed';
+      batchId: string;
+      botId: string;
+      reviewedCount: number;
+      skippedCount: number;
+      deferredCount: number;
+    }
+  | { type: 'review.batch_expired'; batchId: string; botId: string }
+  | { type: 'review.cursor_reset'; botId: string; conversationKey: string | null; targetRowid: number }
+  | { type: 'review.suspicious_bulk_skip'; batchId: string; botId: string; error: string }
   | SourceSyncRequestedEvent;
 
 export interface DomainEventBusPort {

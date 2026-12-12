@@ -6,7 +6,8 @@ export type V2StreamEventType =
   | 'poller'
   | 'extension'
   | 'metrics'
-  | 'config';
+  | 'config'
+  | 'review';
 
 /**
  * Manages Server-Sent Events (SSE) clients on `GET /v2/stream` with periodic heartbeats
